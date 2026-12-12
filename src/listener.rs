@@ -80,6 +80,9 @@ pub async fn run(router: Arc<Router>, listener: TcpListener, kind: Kind) {
     }
 }
 
+/// Response bytes buffered per HTTP/2 stream.
+const H2_SEND_BUFFER: usize = 64 * 1024;
+
 fn h1_builder(router: &Router) -> http1::Builder {
     let config = &router.config;
     let mut builder = http1::Builder::new();
@@ -177,6 +180,9 @@ where
     builder
         .timer(TokioTimer::new())
         .max_concurrent_streams(config.h2_max_streams)
+        // What a client that does not read can make the router hold per
+        // stream (hyper's default is 400 KiB).
+        .max_send_buf_size(H2_SEND_BUFFER)
         .max_header_list_size(u32::try_from(config.max_head_bytes).unwrap_or(u32::MAX));
     let conn = builder.serve_connection(io, service);
     tokio::pin!(conn);
