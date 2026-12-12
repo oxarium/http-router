@@ -381,7 +381,9 @@ impl Body for RespBody {
         match self {
             Self::Empty => true,
             Self::Full(bytes) => bytes.as_ref().is_none_or(Bytes::is_empty),
-            Self::Streamed(_) => false,
+            // Lets HTTP/2 end the stream with the last DATA frame instead
+            // of an empty one; `Drop` returns the connection to the pool.
+            Self::Streamed(s) => s.inner.is_end_stream(),
         }
     }
 
