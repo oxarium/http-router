@@ -75,11 +75,15 @@ async fn sleeping_service(stack: &Stack, label: &str, app: &SleepingApp, agent: 
     host
 }
 
-/// `n` concurrent GETs, each on its own connection.
+/// `n` concurrent GETs, each on its own connection. The connections are
+/// opened first so that the requests start together.
 async fn concurrent_gets(stack: &Stack, host: &str, n: usize) -> Vec<Resp> {
+    let mut conns = Vec::new();
+    for _ in 0..n {
+        conns.push(stack.h1(host).await);
+    }
     let mut tasks = Vec::new();
-    for i in 0..n {
-        let mut conn = stack.h1(host).await;
+    for (i, mut conn) in conns.into_iter().enumerate() {
         let host = host.to_owned();
         tasks.push(tokio::spawn(async move { conn.get(&host, &format!("/{i}")).await.unwrap() }));
     }

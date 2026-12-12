@@ -193,7 +193,7 @@ enum Choice<'a> {
 }
 
 fn listed(list: &[Box<str>], upstream: &Upstream) -> bool {
-    list.iter().any(|id| *id == upstream.instance_id)
+    list.contains(&upstream.instance_id)
 }
 
 /// Picks what to do next for a request to `service`. `spread` allows

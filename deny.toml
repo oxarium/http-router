@@ -1,0 +1,52 @@
+# cargo-deny configuration: `cargo deny check` (advisories, bans, licenses, sources).
+# Same policy as backend/, node/ and router/: no copyleft licences, rustls
+# only, crates.io only.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+# RustSec advisory database; every vulnerability fails the check, as do
+# unmaintained and yanked crates in the dependency graph (dev-dependencies
+# included: the test kit is part of the repository).
+unmaintained = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.9
+# Permissive licences only: the project licence is still open, so nothing
+# copyleft (GPL, AGPL, LGPL, MPL) may enter the graph.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# The workspace crates are `publish = false` (no license chosen yet).
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The test kit is a private path dependency (publish = false).
+allow-wildcard-paths = true
+deny = [
+    { name = "openssl", reason = "rustls only" },
+    { name = "openssl-sys", reason = "rustls only" },
+    { name = "native-tls", reason = "rustls only" },
+    { name = "chrono", reason = "use `time`" },
+    # Unlike router/, `h2` is allowed: the public listener serves HTTP/2.
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
