@@ -359,10 +359,10 @@ loopback.
 The low end of each one-connection range is the run with the least load on
 the host (load average 6.4). With 8 connections the client, the upstream
 and the router compete for 4 CPUs that were already oversubscribed: the
-direct median itself is five to ten times its one-connection value, and
-the numbers say more about the host than about the router. Throughput in
-those runs was 2 900 to 12 200 requests/s through the router against
-10 000 to 26 500 direct.
+direct median itself is several times its one-connection value, and the
+numbers say more about the host than about the router. Throughput in those
+runs was 1 900 to 9 900 requests/s through the router against 10 200 to
+26 500 direct.
 
 Not measured here: wake latency with real app templates (the contract's
 p95 ≤ 3 s target needs a compute node; the router's part is the hold, which
