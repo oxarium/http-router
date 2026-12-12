@@ -1,0 +1,389 @@
+//! Bodies are streamed in both directions and never held whole; WebSocket
+//! connections pass through; idle streams are closed.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http::{Method, Response};
+use http_body_util::BodyExt;
+use oxarium_http_router_testkit::client::{self, H1, H2};
+use oxarium_http_router_testkit::routes::{ServiceSpec, UpstreamSpec};
+use oxarium_http_router_testkit::upstream::{
+    self, ChannelBody, RepeatBody, Upstream, echo, handler, ws_accept, ws_echo, ws_frame, ws_read_frame,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+use crate::harness::{Stack, app_host, eventually};
+
+const STEP: Duration = Duration::from_secs(5);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_reach_the_client_chunk_by_chunk() {
+    let stack = Stack::start(&[]).await;
+    // The upstream sends a chunk only when the test says so.
+    let (chunks_tx, chunks_rx) = mpsc::channel::<mpsc::Receiver<Bytes>>(1);
+    let chunks_rx = Arc::new(tokio::sync::Mutex::new(chunks_rx));
+    let app = Upstream::start(handler(move |_| {
+        let chunks_rx = chunks_rx.clone();
+        async move {
+            let (tx, body) = ChannelBody::new(1);
+            let mut source = chunks_rx.lock().await.recv().await.unwrap();
+            tokio::spawn(async move {
+                while let Some(chunk) = source.recv().await {
+                    if tx.send(chunk).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Response::builder().header("content-type", "text/event-stream").body(body.boxed()).unwrap()
+        }
+    }))
+    .await;
+    let host = stack.app("events", app.addr).await;
+
+    for h2 in [false, true] {
+        let (feed, source) = mpsc::channel::<Bytes>(1);
+        chunks_tx.send(source).await.unwrap();
+        let mut body = if h2 {
+            let mut conn = stack.h2(&host).await;
+            let resp =
+                conn.start(H2::request(Method::GET, &host, "/events").body(client::no_body()).unwrap()).await.unwrap();
+            std::mem::forget(conn);
+            resp.into_body()
+        } else {
+            let mut conn = stack.h1(&host).await;
+            let resp = conn
+                .start(client::request(Method::GET, &host, "/events").body(client::no_body()).unwrap())
+                .await
+                .unwrap();
+            std::mem::forget(conn);
+            resp.into_body()
+        };
+        // Each chunk arrives while the response is still open and before
+        // the upstream has produced the next one.
+        for i in 0..5 {
+            let chunk = Bytes::from(format!("data: event {i}\n\n"));
+            feed.send(chunk.clone()).await.unwrap();
+            let frame =
+                tokio::time::timeout(STEP, body.frame()).await.expect("a chunk was held back").unwrap().unwrap();
+            assert_eq!(frame.into_data().unwrap(), chunk);
+        }
+        drop(feed);
+        // The end of the upstream's body ends the response (HTTP/2 may
+        // carry it in an empty DATA frame).
+        loop {
+            match tokio::time::timeout(STEP, body.frame()).await.expect("the response did not end") {
+                None => break,
+                Some(frame) => assert!(frame.unwrap().into_data().unwrap().is_empty()),
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_bodies_reach_the_upstream_chunk_by_chunk() {
+    let stack = Stack::start(&[]).await;
+    // The upstream reports every chunk it receives.
+    let (seen_tx, mut seen_rx) = mpsc::channel::<usize>(16);
+    let app = Upstream::start(handler(move |req| {
+        let seen_tx = seen_tx.clone();
+        async move {
+            let mut body = req.into_body();
+            let mut total = 0;
+            while let Some(Ok(frame)) = body.frame().await {
+                if let Ok(data) = frame.into_data() {
+                    total += data.len();
+                    let _ = seen_tx.send(data.len()).await;
+                }
+            }
+            upstream::text(200, &total.to_string())
+        }
+    }))
+    .await;
+    let host = stack.app("ingest", app.addr).await;
+
+    for h2 in [false, true] {
+        let (feed, body) = ChannelBody::new(1);
+        let host2 = host.clone();
+        let pending = if h2 {
+            let mut conn = stack.h2(&host).await;
+            tokio::spawn(async move {
+                conn.send(H2::request(Method::POST, &host2, "/ingest").body(body.boxed()).unwrap()).await.unwrap()
+            })
+        } else {
+            let mut conn = stack.h1(&host).await;
+            tokio::spawn(async move {
+                conn.send(client::request(Method::POST, &host2, "/ingest").body(body.boxed()).unwrap()).await.unwrap()
+            })
+        };
+        // The upstream has each chunk before the client sends the next:
+        // the router cannot be waiting for the whole body.
+        for i in 1..=5usize {
+            feed.send(Bytes::from(vec![b'x'; 1000 * i])).await.unwrap();
+            let mut got = 0;
+            while got < 1000 * i {
+                got += tokio::time::timeout(STEP, seen_rx.recv()).await.expect("a chunk was held back").unwrap();
+            }
+            assert_eq!(got, 1000 * i);
+        }
+        drop(feed);
+        let r = pending.await.unwrap();
+        assert_eq!((r.status, r.text().as_str()), (200, "15000"));
+    }
+}
+
+/// Samples this process's resident memory until stopped; returns the peak.
+fn watch_rss() -> (Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
+    let peak = Arc::new(AtomicU64::new(0));
+    let p = peak.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            p.fetch_max(oxarium_http_router_testkit::rss_bytes(), Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    (peak, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_bodies_pass_in_bounded_memory() {
+    const SIZE: u64 = 192 << 20;
+    let stack = Stack::start(&[]).await;
+    let app = Upstream::start(handler(|req| async move {
+        if req.method() == Method::GET {
+            // A download produced on the fly.
+            return Response::new(RepeatBody::new(SIZE).boxed());
+        }
+        // An upload counted and thrown away.
+        let mut body = req.into_body();
+        let mut total = 0u64;
+        while let Some(Ok(frame)) = body.frame().await {
+            total += frame.data_ref().map_or(0, |d| d.len() as u64);
+        }
+        upstream::text(200, &total.to_string())
+    }))
+    .await;
+    let host = app_host("big");
+    stack
+        .update(|r| {
+            let mut service =
+                ServiceSpec::new("big", "env-a", "big").upstream(UpstreamSpec::running("big-1", app.addr));
+            service.max_body_bytes = Some(1 << 30);
+            r.service(service);
+            r.host(&host, "big", Some("wild"));
+        })
+        .await;
+
+    let before = oxarium_http_router_testkit::rss_bytes();
+    let (peak, sampler) = watch_rss();
+
+    // Upload, with a declared length and chunked.
+    let mut conn = stack.h1(&host).await;
+    let req = client::request(Method::POST, &host, "/up").body(RepeatBody::new(SIZE).boxed()).unwrap();
+    assert_eq!(conn.send(req).await.unwrap().text(), SIZE.to_string());
+    let (tx, body) = ChannelBody::new(2);
+    let feeder = tokio::spawn(async move {
+        let chunk = Bytes::from(vec![7u8; 64 * 1024]);
+        for _ in 0..(SIZE / (64 * 1024)) {
+            tx.send(chunk.clone()).await.unwrap();
+        }
+    });
+    let req = client::request(Method::POST, &host, "/up").body(body.boxed()).unwrap();
+    assert_eq!(conn.send(req).await.unwrap().text(), SIZE.to_string());
+    feeder.await.unwrap();
+
+    // Download over HTTP/1.1 and HTTP/2, read without keeping it.
+    let resp = conn.start(client::request(Method::GET, &host, "/down").body(client::no_body()).unwrap()).await.unwrap();
+    let mut h2 = stack.h2(&host).await;
+    let resp2 = h2.start(H2::request(Method::GET, &host, "/down").body(client::no_body()).unwrap()).await.unwrap();
+    for resp in [resp, resp2] {
+        assert_eq!(resp.status(), 200);
+        let mut body = resp.into_body();
+        let mut total = 0u64;
+        while let Some(frame) = body.frame().await {
+            total += frame.unwrap().data_ref().map_or(0, |d| d.len() as u64);
+        }
+        assert_eq!(total, SIZE);
+    }
+
+    sampler.abort();
+    let grown = peak.load(Ordering::Relaxed).saturating_sub(before);
+    // 768 MiB went through this process (client, router and upstream
+    // together). Holding even one body whole would add 192 MiB.
+    assert!(grown < 96 << 20, "memory grew by {} MiB while streaming", grown >> 20);
+
+    // A slow reader is not outrun either: with the client not reading, the
+    // router stops taking from the upstream.
+    let produced = Arc::new(AtomicU64::new(0));
+    let counting = {
+        let produced = produced.clone();
+        Upstream::start(handler(move |_| {
+            let produced = produced.clone();
+            async move {
+                let (tx, body) = ChannelBody::new(1);
+                tokio::spawn(async move {
+                    let chunk = Bytes::from(vec![1u8; 64 * 1024]);
+                    while tx.send(chunk.clone()).await.is_ok() {
+                        produced.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    }
+                });
+                Response::new(body.boxed())
+            }
+        }))
+        .await
+    };
+    let host = stack.app("endless", counting.addr).await;
+    let mut conn = stack.h1(&host).await;
+    let resp = conn.start(client::request(Method::GET, &host, "/").body(client::no_body()).unwrap()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let stalled_at = produced.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        produced.load(Ordering::Relaxed),
+        stalled_at,
+        "the upstream kept producing for a client that does not read"
+    );
+    assert!(
+        stalled_at < 64 << 20,
+        "{} MiB were taken from the upstream for a client that does not read",
+        stalled_at >> 20
+    );
+    drop(resp);
+}
+
+async fn ws_handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, host: &str) -> String {
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let request = format!(
+        "GET /socket HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nOrigin: https://{host}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let head = tokio::time::timeout(STEP, client::read_head(stream)).await.unwrap().unwrap();
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("upgrade: websocket"), "{head}");
+    assert!(lower.contains("connection: upgrade"), "{head}");
+    assert!(head.contains(&ws_accept(key)), "{head}");
+    head
+}
+
+async fn ws_roundtrip<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, payload: &[u8]) {
+    stream.write_all(&ws_frame(payload, Some([0x12, 0x34, 0x56, 0x78]))).await.unwrap();
+    let (opcode, echoed) = tokio::time::timeout(STEP, ws_read_frame(stream)).await.unwrap().unwrap();
+    assert_eq!(opcode, 0x1);
+    assert_eq!(echoed, payload);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_echo_through_both_listeners() {
+    let stack = Stack::start(&[]).await;
+    let app = Upstream::start(ws_echo("ws")).await;
+    let host = stack.app("chat", app.addr).await;
+    stack
+        .update(|r| {
+            r.environment("env-a", &["127.0.0.2"]);
+        })
+        .await;
+
+    // Public listener.
+    let mut tls = client::tls_connect(stack.https, &host, &stack.tls()).await.unwrap();
+    let head = ws_handshake(&mut tls, &host).await;
+    assert!(head.to_ascii_lowercase().contains("x-seen-forwarded-for: 127.0.0.1"), "{head}");
+    ws_roundtrip(&mut tls, b"hello").await;
+    ws_roundtrip(&mut tls, &vec![b'z'; 70_000]).await;
+    // Messages in both directions keep working after a pause.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ws_roundtrip(&mut tls, b"still here").await;
+    let state = stack.router.services.get("chat");
+    assert_eq!(state.in_flight.load(Ordering::Relaxed), 1);
+
+    // Internal listener (plain HTTP/1.1).
+    let mut tcp = client::tcp_connect(stack.internal, Some("127.0.0.2".parse().unwrap())).await.unwrap();
+    ws_handshake(&mut tcp, "chat.internal").await;
+    ws_roundtrip(&mut tcp, b"from another service").await;
+    assert_eq!(state.in_flight.load(Ordering::Relaxed), 2);
+
+    // Closing either end closes the tunnel and frees the request slot.
+    tls.write_all(
+        &ws_frame(b"", Some([0; 4]))
+            .iter()
+            .enumerate()
+            .map(|(i, b)| if i == 0 { 0x88 } else { *b })
+            .collect::<Vec<_>>(),
+    )
+    .await
+    .unwrap();
+    let mut rest = Vec::new();
+    assert!(tokio::time::timeout(STEP, tls.read_to_end(&mut rest)).await.is_ok(), "the tunnel stayed open");
+    drop(tcp);
+    // `tls` is still open on the client's side: a peer that never closes
+    // does not keep the slot.
+    eventually("the tunnels to close", STEP, || async { state.in_flight.load(Ordering::Relaxed) == 0 }).await;
+    drop(tls);
+
+    // The tunnel's bytes are counted for the service.
+    eventually("the tunnel bytes to be reported", STEP, || async {
+        let reports = stack.reports_for("chat");
+        let sum = |field: &str| reports.iter().map(|s| s[field].as_u64().unwrap()).sum::<u64>();
+        sum("bytes_in") > 70_000 && sum("bytes_out") > 70_000 && sum("status_2xx") == 2
+    })
+    .await;
+
+    // The same service still answers ordinary requests, and an upgrade the
+    // app does not accept is an ordinary response.
+    let plain = Upstream::start(echo("plain")).await;
+    let host = stack.app("plain", plain.addr).await;
+    let mut tls = client::tls_connect(stack.https, &host, &stack.tls()).await.unwrap();
+    let request = format!(
+        "GET /socket HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let head = tokio::time::timeout(STEP, client::read_head(&mut tls)).await.unwrap().unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_streams_are_closed() {
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_IDLE_STREAM_TIMEOUT_MS", "600")]).await;
+    let app = Upstream::start(ws_echo("ws")).await;
+    let host = stack.app("chat", app.addr).await;
+
+    // A WebSocket with traffic stays; a silent one is closed.
+    let mut tls = client::tls_connect(stack.https, &host, &stack.tls()).await.unwrap();
+    ws_handshake(&mut tls, &host).await;
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        ws_roundtrip(&mut tls, b"ping").await;
+    }
+    let started = Instant::now();
+    let mut rest = Vec::new();
+    assert!(tokio::time::timeout(STEP, tls.read_to_end(&mut rest)).await.is_ok(), "the idle tunnel stayed open");
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(3), "{elapsed:?}");
+
+    // A response body that stalls is cut off.
+    let stalling = Upstream::start(handler(|_| async {
+        let (tx, body) = ChannelBody::new(1);
+        tokio::spawn(async move {
+            let _ = tx.send(Bytes::from_static(b"first")).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(tx);
+        });
+        Response::new(body.boxed())
+    }))
+    .await;
+    let host = stack.app("stall", stalling.addr).await;
+    let mut conn = H1::tls(stack.https, &host, &stack.tls()).await.unwrap();
+    let started = Instant::now();
+    let resp = conn.start(client::request(Method::GET, &host, "/").body(client::no_body()).unwrap()).await.unwrap();
+    let mut body = resp.into_body();
+    assert_eq!(body.frame().await.unwrap().unwrap().into_data().unwrap(), "first");
+    let end = tokio::time::timeout(STEP, body.frame()).await.expect("the stalled response stayed open");
+    assert!(matches!(end, Some(Err(_))), "a stalled body must not look complete");
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(3), "{elapsed:?}");
+}

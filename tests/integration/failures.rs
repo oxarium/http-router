@@ -1,0 +1,336 @@
+//! The failure mapping and the limits of `compute.md`.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use http::Method;
+use http_body_util::BodyExt;
+use oxarium_http_router_testkit::client::{self, H1, Resp};
+use oxarium_http_router_testkit::routes::{ServiceSpec, UpstreamSpec};
+use oxarium_http_router_testkit::upstream::{self, ChannelBody, Reserved, Resetting, Upstream, echo, handler};
+
+use crate::harness::{Stack, app_host, eventually};
+
+async fn post(conn: &mut H1, host: &str, path: &str) -> Resp {
+    let req = client::request(Method::POST, host, path).body(client::body("x=1")).unwrap();
+    conn.send(req).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_is_retried_once_on_another_replica() {
+    let stack = Stack::start(&[]).await;
+    let good = Upstream::start(echo("good")).await;
+    let resetting = Resetting::start().await;
+    let host = app_host("web");
+    stack
+        .update(|r| {
+            r.service(
+                ServiceSpec::new("web", "env-a", "web")
+                    .upstream(UpstreamSpec::running("web-bad", resetting.addr))
+                    .upstream(UpstreamSpec::running("web-good", good.addr)),
+            );
+            r.host(&host, "web", Some("wild"));
+        })
+        .await;
+    let mut conn = stack.h1(&host).await;
+
+    // Whichever replica is tried first, GET and HEAD succeed.
+    for i in 0..6 {
+        let r = conn.get(&host, &format!("/{i}")).await.unwrap();
+        assert_eq!(r.status, 200, "GET {i}: {:?}", r.header("x-oxarium-error"));
+        assert_eq!(r.json()["name"], "good");
+    }
+    let head = client::request(Method::HEAD, &host, "/").body(client::no_body()).unwrap();
+    assert_eq!(conn.send(head).await.unwrap().status, 200);
+    assert!(resetting.connections() >= 1, "the failing replica was never tried");
+
+    // Other methods are not retried: the request may have been acted on.
+    let before = resetting.connections();
+    let statuses: Vec<u16> =
+        [post(&mut conn, &host, "/a").await, post(&mut conn, &host, "/b").await].iter().map(|r| r.status).collect();
+    assert!(statuses.contains(&502) && statuses.contains(&200), "{statuses:?}");
+    assert_eq!(resetting.connections(), before + 1);
+    let mut failed = None;
+    for _ in 0..2 {
+        let r = post(&mut conn, &host, "/c").await;
+        if r.status == 502 {
+            failed = Some(r);
+        }
+    }
+    let failed = failed.expect("one of two POSTs goes to the failing replica");
+    assert_eq!(failed.header("x-oxarium-error"), Some("upstream_failed"));
+    assert!(failed.text().contains("502 Bad Gateway"));
+
+    // A GET with a body is not retried either.
+    let mut statuses = Vec::new();
+    for _ in 0..2 {
+        let req = client::request(Method::GET, &host, "/").body(client::body("q")).unwrap();
+        statuses.push(conn.send(req).await.unwrap().status);
+    }
+    assert!(statuses.contains(&502), "{statuses:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_connections_follow_the_same_rule() {
+    let stack = Stack::start(&[]).await;
+    let good = Upstream::start(echo("good")).await;
+    let refused = Reserved::new();
+    let host = app_host("web");
+    stack
+        .update(|r| {
+            r.service(
+                ServiceSpec::new("web", "env-a", "web")
+                    .upstream(UpstreamSpec::running("web-bad", refused.addr))
+                    .upstream(UpstreamSpec::running("web-good", good.addr)),
+            );
+            r.host(&host, "web", Some("wild"));
+        })
+        .await;
+    let mut conn = stack.h1(&host).await;
+    for _ in 0..4 {
+        assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
+    }
+    let statuses = [post(&mut conn, &host, "/a").await.status, post(&mut conn, &host, "/b").await.status];
+    assert!(statuses.contains(&502) && statuses.contains(&200), "{statuses:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_single_failing_replica_gives_502_after_one_retry() {
+    let stack = Stack::start(&[]).await;
+    let resetting = Resetting::start().await;
+    let host = stack.app("alone", resetting.addr).await;
+    let mut conn = stack.h1(&host).await;
+    let r = conn.get(&host, "/").await.unwrap();
+    assert_eq!(r.status, 502);
+    assert_eq!(r.header("x-oxarium-error"), Some("upstream_failed"));
+    assert_eq!(resetting.connections(), 2, "one attempt and one retry");
+    let r = post(&mut conn, &host, "/").await;
+    assert_eq!(r.status, 502);
+    assert_eq!(resetting.connections(), 3, "a POST is sent once");
+
+    // An upstream that answers something that is not HTTP is a failed
+    // upstream too.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let garbage = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { continue };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(b"SSH-2.0-OpenSSH_9.9\r\n\r\n").await;
+            });
+        }
+    });
+    let host = stack.app("garbage", garbage).await;
+    let mut conn = stack.h1(&host).await;
+    let r = post(&mut conn, &host, "/").await;
+    assert_eq!(r.status, 502);
+    assert_eq!(r.header("x-oxarium-error"), Some("upstream_failed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_deployment_and_suspended_answer_503() {
+    let stack = Stack::start(&[]).await;
+    let a = Upstream::start(echo("a")).await;
+    let (pending, empty, suspended) = (app_host("pending"), app_host("empty"), app_host("suspended"));
+    stack
+        .update(|r| {
+            // A host whose service is not in the snapshot yet.
+            r.host(&pending, "svc-not-deployed", Some("wild"));
+            // A service without instances.
+            r.service(ServiceSpec::new("empty", "env-a", "empty"));
+            r.host(&empty, "empty", Some("wild"));
+            // A suspended environment: 503 even with a running instance.
+            r.service(
+                ServiceSpec::new("suspended", "env-a", "suspended")
+                    .status("suspended")
+                    .upstream(UpstreamSpec::running("s-1", a.addr)),
+            );
+            r.host(&suspended, "suspended", Some("wild"));
+        })
+        .await;
+    for (host, reason, retry) in
+        [(&pending, "no_upstream", true), (&empty, "no_upstream", true), (&suspended, "suspended", false)]
+    {
+        let mut conn = stack.h1(host).await;
+        let started = Instant::now();
+        let r = conn.get(host, "/").await.unwrap();
+        assert_eq!(r.status, 503, "{host}");
+        assert_eq!(r.header("x-oxarium-error"), Some(reason), "{host}");
+        assert_eq!(r.header("retry-after").is_some(), retry, "{host}");
+        assert!(r.header("content-type").unwrap().starts_with("text/html"));
+        assert!(r.text().contains("503 Service Unavailable"));
+        assert_eq!(r.header("cache-control"), Some("no-store"));
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+    assert_eq!(a.requests(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_bodies_over_the_limit_get_413() {
+    let stack = Stack::start(&[]).await;
+    let a = Upstream::start(echo("a")).await;
+    let host = app_host("upload");
+    stack
+        .update(|r| {
+            let mut service =
+                ServiceSpec::new("upload", "env-a", "upload").upstream(UpstreamSpec::running("u-1", a.addr));
+            service.max_body_bytes = Some(10_000);
+            r.service(service);
+            r.host(&host, "upload", Some("wild"));
+        })
+        .await;
+
+    // At the limit: accepted.
+    let mut conn = stack.h1(&host).await;
+    let req = client::request(Method::POST, &host, "/").body(client::body(vec![0u8; 10_000])).unwrap();
+    assert_eq!(conn.send(req).await.unwrap().json()["body_len"], 10_000);
+    assert_eq!(a.requests(), 1);
+
+    // A declared length over the limit is refused before the upstream is
+    // contacted.
+    let req = client::request(Method::POST, &host, "/").body(client::body(vec![0u8; 10_001])).unwrap();
+    let r = conn.send(req).await.unwrap();
+    assert_eq!(r.status, 413);
+    assert_eq!(r.header("x-oxarium-error"), Some("body_too_large"));
+    assert_eq!(a.requests(), 1);
+
+    // A chunked body is cut off when it passes the limit.
+    let mut conn = stack.h1(&host).await;
+    let (tx, body) = ChannelBody::new(4);
+    let req = client::request(Method::POST, &host, "/").body(body.boxed()).unwrap();
+    let feeder = tokio::spawn(async move {
+        for _ in 0..8 {
+            if tx.send(bytes::Bytes::from(vec![0u8; 4_000])).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let r = conn.send(req).await.unwrap();
+    assert_eq!(r.status, 413);
+    assert_eq!(r.header("x-oxarium-error"), Some("body_too_large"));
+    feeder.abort();
+
+    // The same over HTTP/2.
+    let mut h2 = stack.h2(&host).await;
+    let req = client::H2::request(Method::POST, &host, "/").body(client::body(vec![0u8; 20_000])).unwrap();
+    assert_eq!(h2.send(req).await.unwrap().status, 413);
+
+    // The default limit applies when the routes give none.
+    assert_eq!(stack.router.config.max_body_bytes, 100 << 20);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_response_head_gets_504() {
+    let stack = Stack::start(&[]).await;
+    let slow = Upstream::start(handler(|req| async move {
+        if req.uri().path() == "/slow" {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        }
+        upstream::text(200, "done")
+    }))
+    .await;
+    let host = app_host("slow");
+    stack
+        .update(|r| {
+            let mut service =
+                ServiceSpec::new("slow", "env-a", "slow").upstream(UpstreamSpec::running("s-1", slow.addr));
+            service.response_head_timeout_s = Some(1);
+            r.service(service);
+            r.host(&host, "slow", Some("wild"));
+        })
+        .await;
+    let mut conn = stack.h1(&host).await;
+    assert_eq!(conn.get(&host, "/fast").await.unwrap().status, 200);
+    let started = Instant::now();
+    let r = conn.get(&host, "/slow").await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(r.status, 504);
+    assert_eq!(r.header("x-oxarium-error"), Some("upstream_timeout"));
+    assert!(elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(3), "{elapsed:?}");
+    // A timed-out GET is not sent again.
+    assert_eq!(slow.requests(), 2);
+    // The client connection is still good.
+    assert_eq!(conn.get(&host, "/fast").await.unwrap().status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_requests_over_the_service_limit_get_503() {
+    let stack = Stack::start(&[]).await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let blocked = {
+        let gate = gate.clone();
+        Upstream::start(handler(move |_| {
+            let gate = gate.clone();
+            async move {
+                let _permit = gate.acquire().await;
+                upstream::text(200, "done")
+            }
+        }))
+        .await
+    };
+    let host = app_host("limited");
+    stack
+        .update(|r| {
+            let mut service =
+                ServiceSpec::new("limited", "env-a", "limited").upstream(UpstreamSpec::running("l-1", blocked.addr));
+            service.max_requests = Some(2);
+            r.service(service);
+            r.host(&host, "limited", Some("wild"));
+        })
+        .await;
+
+    let mut waiting = Vec::new();
+    for _ in 0..2 {
+        let mut conn = stack.h1(&host).await;
+        let host = host.clone();
+        waiting.push(tokio::spawn(async move { conn.get(&host, "/").await.unwrap() }));
+    }
+    eventually("two requests to reach the upstream", Duration::from_secs(5), || async { blocked.requests() == 2 })
+        .await;
+
+    // The third concurrent request is shed.
+    let mut conn = stack.h1(&host).await;
+    let r = conn.get(&host, "/").await.unwrap();
+    assert_eq!(r.status, 503);
+    assert_eq!(r.header("x-oxarium-error"), Some("too_many_requests"));
+    assert_eq!(r.header("retry-after"), Some("2"));
+    assert_eq!(blocked.requests(), 2);
+
+    gate.add_permits(10);
+    for w in waiting {
+        assert_eq!(w.await.unwrap().status, 200);
+    }
+    // With the two finished there is room again.
+    assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_connections_are_capped() {
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MAX_CLIENT_CONNECTIONS", "3")]).await;
+    let a = Upstream::start(echo("a")).await;
+    let host = stack.app("alpha", a.addr).await;
+    let mut open = Vec::new();
+    for _ in 0..3 {
+        let mut conn = stack.h1(&host).await;
+        assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
+        open.push(conn);
+    }
+    // Over the cap (the listeners share it): closed at once.
+    assert!(H1::tls(stack.https, &host, &stack.tls()).await.is_err());
+    let mut plain = H1::plain(stack.http, None).await.unwrap();
+    assert!(plain.get(&host, "/").await.is_err());
+    // A closed connection makes room.
+    open.pop();
+    drop(plain);
+    eventually("a connection slot to free up", Duration::from_secs(5), || async {
+        match H1::tls(stack.https, &host, &stack.tls()).await {
+            Ok(mut conn) => conn.get(&host, "/").await.is_ok_and(|r| r.status == 200),
+            Err(_) => false,
+        }
+    })
+    .await;
+}

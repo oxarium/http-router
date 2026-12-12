@@ -1,0 +1,400 @@
+//! Sleeping instances: wake through the agent, hold, coalescing, the limits
+//! on held requests, and holding for new routes during a release.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use http::Method;
+use oxarium_http_router_testkit::client::{self, Resp};
+use oxarium_http_router_testkit::fakeagent::{FakeAgent, WakeFn, WakeReply};
+use oxarium_http_router_testkit::pki::TestPki;
+use oxarium_http_router_testkit::routes::{ServiceSpec, UpstreamSpec};
+use oxarium_http_router_testkit::upstream::{Reserved, Upstream, echo};
+
+use crate::harness::{Stack, app_host, eventually};
+
+/// An app instance that is asleep: its address refuses connections until
+/// the agent "starts the container".
+struct SleepingApp {
+    addr: std::net::SocketAddr,
+    reserved: Arc<Mutex<Option<Reserved>>>,
+    running: Arc<Mutex<Option<Upstream>>>,
+}
+
+impl SleepingApp {
+    fn new() -> Self {
+        let reserved = Reserved::new();
+        Self {
+            addr: reserved.addr,
+            reserved: Arc::new(Mutex::new(Some(reserved))),
+            running: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// A wake function that starts the app after `delay` and answers like
+    /// the agent does.
+    fn waker(&self, delay: Duration) -> WakeFn {
+        let (addr, reserved, running) = (self.addr, self.reserved.clone(), self.running.clone());
+        Arc::new(move |_instance| {
+            let (reserved, running) = (reserved.clone(), running.clone());
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                let woke = match reserved.lock().unwrap().take() {
+                    Some(r) => {
+                        *running.lock().unwrap() = Some(r.start(echo("app")));
+                        true
+                    }
+                    None => false,
+                };
+                WakeReply::Ready { addr, woke }
+            })
+        })
+    }
+
+    fn requests(&self) -> usize {
+        self.running.lock().unwrap().as_ref().map_or(0, Upstream::requests)
+    }
+}
+
+/// Routes `<label>.apps…` to a service with one sleeping instance on
+/// `agent`'s node.
+async fn sleeping_service(stack: &Stack, label: &str, app: &SleepingApp, agent: &FakeAgent) -> String {
+    let host = app_host(label);
+    let instance = format!("{label}-1");
+    stack
+        .update(|r| {
+            r.service(ServiceSpec::new(label, "env-a", label).upstream(UpstreamSpec::sleeping(
+                &instance,
+                &agent.node_id,
+                app.addr,
+                agent.wake_url(&instance),
+            )));
+            r.host(&host, label, Some("wild"));
+        })
+        .await;
+    host
+}
+
+/// `n` concurrent GETs, each on its own connection.
+async fn concurrent_gets(stack: &Stack, host: &str, n: usize) -> Vec<Resp> {
+    let mut tasks = Vec::new();
+    for i in 0..n {
+        let mut conn = stack.h1(host).await;
+        let host = host.to_owned();
+        tasks.push(tokio::spawn(async move { conn.get(&host, &format!("/{i}")).await.unwrap() }));
+    }
+    let mut out = Vec::new();
+    for t in tasks {
+        out.push(t.await.unwrap());
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_holds_requests_and_coalesces_into_one_call() {
+    let stack = Stack::start(&[]).await;
+    let app = SleepingApp::new();
+    let agent = FakeAgent::start(&stack.fleet, "node-7", app.waker(Duration::from_millis(400))).await;
+    let host = sleeping_service(&stack, "napper", &app, &agent).await;
+
+    let started = Instant::now();
+    let responses = concurrent_gets(&stack, &host, 20).await;
+    let elapsed = started.elapsed();
+    for r in &responses {
+        assert_eq!(r.status, 200, "{:?}", r.header("x-oxarium-error"));
+        assert_eq!(r.json()["name"], "app");
+    }
+    assert!(elapsed >= Duration::from_millis(400), "answered before the wake finished: {elapsed:?}");
+    assert_eq!(agent.calls(), 1, "concurrent requests must share one wake call");
+    assert_eq!(app.requests(), 20);
+    // The wake API was called with the router's service certificate.
+    assert!(agent.caller_uris().iter().all(|u| *u == format!("urn:oxarium:service:http-router:{}", stack.instance_id)));
+
+    // The routes still say `sleeping`; the router remembers the wake.
+    let mut conn = stack.h1(&host).await;
+    assert_eq!(conn.get(&host, "/after").await.unwrap().status, 200);
+    let req = client::request(Method::POST, &host, "/post").body(client::body("x")).unwrap();
+    assert_eq!(conn.send(req).await.unwrap().status, 200);
+    assert_eq!(agent.calls(), 1);
+
+    // The report counts one wake and the held requests.
+    eventually("the wake to be reported", Duration::from_secs(5), || async {
+        stack.reports_for("napper").iter().any(|s| s["wakes"]["count"] == 1)
+    })
+    .await;
+    let reports = stack.reports_for("napper");
+    let held: u64 = reports.iter().map(|s| s["held"].as_u64().unwrap()).sum();
+    assert_eq!(held, 20);
+    let wake = reports.iter().find(|s| s["wakes"]["count"] == 1).unwrap()["wakes"].clone();
+    for field in ["p50_ms", "p95_ms", "max_ms"] {
+        let ms = wake[field].as_u64().unwrap();
+        assert!((400..5_000).contains(&ms), "{field} = {ms}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remembered_wake_expires() {
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_WAKE_CACHE_MS", "300")]).await;
+    let app = SleepingApp::new();
+    let agent = FakeAgent::start(&stack.fleet, "node-7", app.waker(Duration::from_millis(10))).await;
+    let host = sleeping_service(&stack, "napper", &app, &agent).await;
+    let mut conn = stack.h1(&host).await;
+    assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
+    assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
+    assert_eq!(agent.calls(), 1);
+    // The routes keep saying `sleeping`: the agent is asked again.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
+    assert_eq!(agent.calls(), 2);
+    // Once the routes say `running`, nobody asks the agent.
+    stack.update(|r| r.service_mut("napper").upstreams[0].state = "running").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
+    assert_eq!(agent.calls(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waking_timeout_answers_503_with_retry_after() {
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_WAKE_HOLD_MS", "500")]).await;
+    let app = SleepingApp::new();
+    let agent = FakeAgent::start(&stack.fleet, "node-7", app.waker(Duration::from_secs(5))).await;
+    let host = sleeping_service(&stack, "slow", &app, &agent).await;
+
+    let started = Instant::now();
+    let responses = concurrent_gets(&stack, &host, 3).await;
+    let elapsed = started.elapsed();
+    for r in &responses {
+        assert_eq!(r.status, 503);
+        assert_eq!(r.header("x-oxarium-error"), Some("waking_timeout"));
+        assert_eq!(r.header("retry-after"), Some("2"));
+        assert!(r.header("content-type").unwrap().starts_with("text/html"));
+    }
+    assert!(elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert_eq!(agent.calls(), 1);
+    assert_eq!(app.requests(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_most_max_held_requests_wait_for_a_wake() {
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MAX_HELD", "3")]).await;
+    let app = SleepingApp::new();
+    let agent = FakeAgent::start(&stack.fleet, "node-7", app.waker(Duration::from_millis(800))).await;
+    let host = sleeping_service(&stack, "busy", &app, &agent).await;
+
+    let started = Instant::now();
+    let responses = concurrent_gets(&stack, &host, 8).await;
+    let ok = responses.iter().filter(|r| r.status == 200).count();
+    let shed: Vec<&Resp> = responses.iter().filter(|r| r.status == 503).collect();
+    assert_eq!(ok, 3, "{:?}", responses.iter().map(|r| r.status).collect::<Vec<_>>());
+    assert_eq!(shed.len(), 5);
+    for r in shed {
+        assert_eq!(r.header("x-oxarium-error"), Some("too_many_requests"));
+        assert_eq!(r.header("retry-after"), Some("2"));
+    }
+    assert!(started.elapsed() >= Duration::from_millis(800));
+    assert_eq!(agent.calls(), 1);
+
+    eventually("held and shed requests to be reported", Duration::from_secs(5), || async {
+        let reports = stack.reports_for("busy");
+        let sum = |field: &str| reports.iter().map(|s| s[field].as_u64().unwrap()).sum::<u64>();
+        sum("held") == 3 && sum("shed") == 5 && sum("status_5xx") == 5 && sum("requests") == 8
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_errors_are_retried_or_wait_for_routes() {
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_WAKE_HOLD_MS", "2000")]).await;
+
+    // `503 wake_timeout` once, then success: the router asks again.
+    let app = SleepingApp::new();
+    let ready = app.waker(Duration::from_millis(10));
+    let failures = Arc::new(Mutex::new(1u32));
+    let flaky: WakeFn = {
+        let failures = failures.clone();
+        Arc::new(move |id| {
+            let (failures, ready) = (failures.clone(), ready.clone());
+            Box::pin(async move {
+                let fail = {
+                    let mut left = failures.lock().unwrap();
+                    let fail = *left > 0;
+                    *left = left.saturating_sub(1);
+                    fail
+                };
+                if fail { WakeReply::Error(503, "wake_timeout") } else { ready(id).await }
+            })
+        })
+    };
+    let agent = FakeAgent::start(&stack.fleet, "node-7", flaky).await;
+    let host = sleeping_service(&stack, "flaky", &app, &agent).await;
+    let mut conn = stack.h1(&host).await;
+    assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
+    assert_eq!(agent.calls(), 2);
+
+    // `409 instance_not_wakeable`: the routes are stale. New routes within
+    // the hold are used ...
+    let replacement = Upstream::start(echo("replacement")).await;
+    let refusing: WakeFn = Arc::new(|_| Box::pin(async { WakeReply::Error(409, "instance_not_wakeable") }));
+    let agent = FakeAgent::start(&stack.fleet, "node-8", refusing).await;
+    let gone = SleepingApp::new();
+    let host = sleeping_service(&stack, "moved", &gone, &agent).await;
+    let mut conn = stack.h1(&host).await;
+    let pending = {
+        let host = host.clone();
+        tokio::spawn(async move { conn.get(&host, "/").await.unwrap() })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stack.update(|r| r.service_mut("moved").upstreams = vec![UpstreamSpec::running("moved-2", replacement.addr)]).await;
+    let r = pending.await.unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["name"], "replacement");
+
+    // ... and without new routes the answer is `no_upstream`.
+    let host = sleeping_service(&stack, "stuck", &gone, &agent).await;
+    let mut conn = stack.h1(&host).await;
+    let started = Instant::now();
+    let r = conn.get(&host, "/").await.unwrap();
+    assert_eq!(r.status, 503);
+    assert_eq!(r.header("x-oxarium-error"), Some("no_upstream"));
+    assert_eq!(r.header("retry-after"), Some("2"));
+    assert!(started.elapsed() >= Duration::from_millis(1900), "{:?}", started.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_requires_the_node_certificate_of_the_route() {
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_WAKE_HOLD_MS", "700")]).await;
+
+    // The agent presents the certificate of another node than the routes
+    // name: the router does not talk to it.
+    let app = SleepingApp::new();
+    let agent = FakeAgent::start(&stack.fleet, "node-7", app.waker(Duration::from_millis(10))).await;
+    let host = app_host("spoofed");
+    stack
+        .update(|r| {
+            r.service(ServiceSpec::new("spoofed", "env-a", "spoofed").upstream(UpstreamSpec::sleeping(
+                "spoofed-1",
+                "node-other",
+                app.addr,
+                agent.wake_url("spoofed-1"),
+            )));
+            r.host(&host, "spoofed", Some("wild"));
+        })
+        .await;
+    let mut conn = stack.h1(&host).await;
+    let r = conn.get(&host, "/").await.unwrap();
+    assert_eq!(r.status, 503);
+    assert_eq!(r.header("x-oxarium-error"), Some("waking_timeout"));
+    assert_eq!(agent.calls(), 0);
+
+    // An agent whose certificate comes from another CA is refused too.
+    let rogue_ca = TestPki::with_name("Rogue CA");
+    let app = SleepingApp::new();
+    let rogue = FakeAgent::start(&rogue_ca, "node-7", app.waker(Duration::from_millis(10))).await;
+    let host = sleeping_service(&stack, "rogue", &app, &rogue).await;
+    let mut conn = stack.h1(&host).await;
+    assert_eq!(conn.get(&host, "/").await.unwrap().status, 503);
+    assert_eq!(rogue.calls(), 0);
+    assert_eq!(app.requests(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_instance_that_fell_asleep_after_the_routes_is_woken() {
+    let stack = Stack::start(&[]).await;
+    let app = SleepingApp::new();
+    let agent = FakeAgent::start(&stack.fleet, "node-7", app.waker(Duration::from_millis(100))).await;
+    let host = app_host("dozed");
+    stack
+        .update(|r| {
+            // The routes still say `running`.
+            r.service(
+                ServiceSpec::new("dozed", "env-a", "dozed").upstream(
+                    UpstreamSpec::running("dozed-1", app.addr).wake(&agent.node_id, agent.wake_url("dozed-1")),
+                ),
+            );
+            r.host(&host, "dozed", Some("wild"));
+        })
+        .await;
+    let mut conn = stack.h1(&host).await;
+    // Nothing was sent before the refusal, so even a POST is safe to send
+    // after the wake.
+    let req = client::request(Method::POST, &host, "/order").body(client::body("x=1")).unwrap();
+    let r = conn.send(req).await.unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["body_len"], 3);
+    assert_eq!(agent.calls(), 1);
+    assert_eq!(app.requests(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_holds_requests_for_new_routes() {
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_RELEASE_HOLD_MS", "1500")]).await;
+    let old = Upstream::start(echo("old")).await;
+    let new = Upstream::start(echo("new")).await;
+    let host = app_host("web");
+    stack
+        .update(|r| {
+            // A `recreate` release: the old instance is draining, the new
+            // one is not up yet.
+            r.service(
+                ServiceSpec::new("web", "env-a", "web")
+                    .status("releasing")
+                    .upstream(UpstreamSpec::running("web-1", old.addr).state("draining")),
+            );
+            r.host(&host, "web", Some("wild"));
+        })
+        .await;
+
+    let started = Instant::now();
+    let pending: Vec<_> = {
+        let mut tasks = Vec::new();
+        for i in 0..5 {
+            let mut conn = stack.h1(&host).await;
+            let host = host.clone();
+            tasks.push(tokio::spawn(async move {
+                let req = client::request(Method::POST, &host, &format!("/{i}")).body(client::body("payload")).unwrap();
+                conn.send(req).await.unwrap()
+            }));
+        }
+        tasks
+    };
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(old.requests() + new.requests(), 0, "requests were not held");
+    stack
+        .update(|r| {
+            let service = r.service_mut("web");
+            service.status = "active";
+            service.upstreams = vec![UpstreamSpec::running("web-2", new.addr)];
+        })
+        .await;
+    for task in pending {
+        let r = task.await.unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.json()["name"], "new");
+        assert_eq!(r.json()["body_len"], 7);
+    }
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    assert_eq!(old.requests(), 0);
+
+    // No new routes within the hold: 503.
+    stack
+        .update(|r| {
+            let service = r.service_mut("web");
+            service.status = "releasing";
+            service.upstreams.clear();
+        })
+        .await;
+    let mut conn = stack.h1(&host).await;
+    let started = Instant::now();
+    let r = conn.get(&host, "/").await.unwrap();
+    assert_eq!(r.status, 503);
+    assert_eq!(r.header("x-oxarium-error"), Some("no_upstream"));
+    assert_eq!(r.header("retry-after"), Some("2"));
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(1500) && elapsed < Duration::from_secs(4), "{elapsed:?}");
+
+    // An `active` service without upstreams does not hold.
+    stack.update(|r| r.service_mut("web").status = "active").await;
+    let started = Instant::now();
+    assert_eq!(conn.get(&host, "/").await.unwrap().status, 503);
+    assert!(started.elapsed() < Duration::from_millis(500));
+}

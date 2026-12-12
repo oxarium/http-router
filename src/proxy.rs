@@ -13,11 +13,12 @@ use http_body::Body;
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::body::{ReqProgress, RespBody, Track, UpBody};
 use crate::headers::{self, Forwarding, RequestHost};
-use crate::io::{Counted, IdleStream};
+use crate::io::{Counted, EofSignal, IdleStream};
 use crate::pages::{self, Reason};
 use crate::pool::Conn;
 use crate::router::Router;
@@ -39,6 +40,9 @@ pub struct ConnInfo {
     pub listener: Listener,
 }
 
+/// How long an upgraded connection stays open after one side closed it.
+const TUNNEL_LINGER: Duration = Duration::from_secs(2);
+
 /// Pause between attempts to reach an agent whose wake call failed.
 const WAKE_RETRY_PAUSE: Duration = Duration::from_millis(250);
 
@@ -50,6 +54,12 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
     let refuse = |reason: Reason| pages::error(reason, Some(&request_id), config.retry_after_s);
 
     let (parts, body) = request.into_parts();
+    // hyper's own limit is the size of its read buffer, which a head that
+    // arrives in few large reads can exceed; this one is exact.
+    let head_len = headers::request_head_len(&parts);
+    if head_len > config.max_head_bytes as u64 {
+        return refuse(Reason::HeadTooLarge);
+    }
     if parts.method == Method::CONNECT || !headers::transfer_encoding_ok(&parts.headers) {
         return refuse(Reason::BadRequest);
     }
@@ -117,6 +127,9 @@ pub fn https_location(host: &str, port: u16, uri: &Uri) -> String {
 /// redirect to `https` for everything else.
 pub async fn handle_http(router: &Arc<Router>, request: Request<Incoming>) -> Response<RespBody> {
     let (parts, _body) = request.into_parts();
+    if headers::request_head_len(&parts) > router.config.max_head_bytes as u64 {
+        return pages::error(Reason::HeadTooLarge, None, 0);
+    }
     let Some(host) = headers::request_host(&parts) else {
         return pages::error(Reason::BadRequest, None, 0);
     };
@@ -543,9 +556,21 @@ async fn tunnel(client: OnUpgrade, upstream: OnUpgrade, track: Track, idle: Dura
         }
     };
     // The client side already runs over the connection's idle timeout.
-    let mut client = TokioIo::new(client);
-    let mut upstream = IdleStream::new(Counted::new(TokioIo::new(upstream), track.state().clone()), idle);
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    let closing = Arc::new(Notify::new());
+    let mut client = EofSignal::new(TokioIo::new(client), closing.clone());
+    let upstream = IdleStream::new(Counted::new(TokioIo::new(upstream), track.state().clone()), idle);
+    let mut upstream = EofSignal::new(upstream, closing.clone());
+    // A WebSocket has no half-open state: once one side has closed, the
+    // other gets a moment to finish and then the tunnel ends, so a peer
+    // that never closes cannot keep the request slot.
+    let linger = async {
+        closing.notified().await;
+        tokio::time::sleep(TUNNEL_LINGER).await;
+    };
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+        () = linger => {}
+    }
     drop(track);
 }
 

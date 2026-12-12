@@ -258,6 +258,12 @@ pub fn strip_response_headers(headers: &mut HeaderMap, switching_protocols: bool
     }
 }
 
+/// Approximate size of a request head on the wire.
+pub fn request_head_len(parts: &request::Parts) -> u64 {
+    let target = parts.uri.path_and_query().map_or(1, |p| p.as_str().len());
+    head_len(parts.method.as_str().len() + target + 12, &parts.headers)
+}
+
 /// Approximate size of a message head on the wire, for byte accounting.
 pub fn head_len(start_line: usize, headers: &HeaderMap) -> u64 {
     let fields: usize = headers.iter().map(|(n, v)| n.as_str().len() + v.len() + 4).sum();

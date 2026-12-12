@@ -23,6 +23,8 @@ pub enum Reason {
     Misdirected,
     /// The request body is over the service's limit.
     BodyTooLarge,
+    /// The request line and headers are over the limit.
+    HeadTooLarge,
     /// The instance did not wake within the hold time.
     WakingTimeout,
     /// No instance can serve the request (no deployment, or none came up
@@ -46,6 +48,7 @@ impl Reason {
             Self::UnknownHost => "unknown_host",
             Self::Misdirected => "misdirected_request",
             Self::BodyTooLarge => "body_too_large",
+            Self::HeadTooLarge => "head_too_large",
             Self::WakingTimeout => "waking_timeout",
             Self::NoUpstream => "no_upstream",
             Self::Suspended => "suspended",
@@ -62,6 +65,7 @@ impl Reason {
             Self::UnknownHost => StatusCode::NOT_FOUND,
             Self::Misdirected => StatusCode::MISDIRECTED_REQUEST,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::HeadTooLarge => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
             Self::WakingTimeout | Self::NoUpstream | Self::Suspended | Self::TooManyRequests => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -82,6 +86,7 @@ impl Reason {
             Self::UnknownHost => "There is no application at this address.",
             Self::Misdirected => "This connection cannot be used for this hostname.",
             Self::BodyTooLarge => "The request body is too large.",
+            Self::HeadTooLarge => "The request headers are too large.",
             Self::WakingTimeout => "The application is starting. Try again in a moment.",
             Self::NoUpstream => "The application is not running right now.",
             Self::Suspended => "This application is suspended.",

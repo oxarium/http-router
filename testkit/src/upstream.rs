@@ -71,6 +71,37 @@ impl Body for ChannelBody {
     }
 }
 
+/// A body of `total` bytes produced 64 KiB at a time without ever holding
+/// more than one chunk.
+pub struct RepeatBody {
+    chunk: Bytes,
+    remaining: u64,
+}
+
+impl RepeatBody {
+    pub fn new(total: u64) -> Self {
+        Self { chunk: Bytes::from(vec![0xa5u8; 64 * 1024]), remaining: total }
+    }
+}
+
+impl Body for RepeatBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        if self.remaining == 0 {
+            return Poll::Ready(None);
+        }
+        let n = self.remaining.min(self.chunk.len() as u64);
+        self.remaining -= n;
+        Poll::Ready(Some(Ok(Frame::data(self.chunk.slice(..n as usize)))))
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.remaining)
+    }
+}
+
 /// Answers with a JSON description of the request: method, path, headers
 /// (name → list of values), body length. `name` tells replicas apart.
 pub fn echo(name: &'static str) -> Handler {
@@ -124,14 +155,6 @@ impl Upstream {
         Self::serve(listener, handler)
     }
 
-    /// Serves `handler` on an address that was reserved earlier.
-    pub async fn start_at(addr: SocketAddr, handler: Handler) -> Self {
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.set_reuseaddr(true).unwrap();
-        socket.bind(addr).unwrap();
-        Self::serve(socket.listen(128).unwrap(), handler)
-    }
-
     fn serve(listener: TcpListener, handler: Handler) -> Self {
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
@@ -174,10 +197,30 @@ impl Upstream {
     }
 }
 
-/// A loopback address nothing listens on (connections are refused).
-pub async fn refused_addr() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap()
+/// A loopback address that is bound but not listening: connections are
+/// refused, like those to a stopped instance, until [`Reserved::start`].
+pub struct Reserved {
+    pub addr: SocketAddr,
+    socket: TcpSocket,
+}
+
+impl Default for Reserved {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Reserved {
+    pub fn new() -> Self {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        Self { addr: socket.local_addr().unwrap(), socket }
+    }
+
+    /// Starts serving `handler` on the reserved address.
+    pub fn start(self, handler: Handler) -> Upstream {
+        Upstream::serve(self.socket.listen(128).unwrap(), handler)
+    }
 }
 
 /// A server that accepts connections, reads the request head and closes
