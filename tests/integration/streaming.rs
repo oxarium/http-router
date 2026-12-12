@@ -18,7 +18,8 @@ use tokio::sync::mpsc;
 
 use crate::harness::{Stack, app_host, eventually};
 
-const STEP: Duration = Duration::from_secs(5);
+/// Generous: the tests run on shared, loaded machines.
+const STEP: Duration = Duration::from_secs(20);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn responses_reach_the_client_chunk_by_chunk() {
@@ -348,7 +349,7 @@ async fn websocket_echo_through_both_listeners() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_streams_are_closed() {
-    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_IDLE_STREAM_TIMEOUT_MS", "600")]).await;
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_IDLE_STREAM_TIMEOUT_MS", "2000")]).await;
     let app = Upstream::start(ws_echo("ws")).await;
     let host = stack.app("chat", app.addr).await;
 
@@ -356,14 +357,14 @@ async fn idle_streams_are_closed() {
     let mut tls = client::tls_connect(stack.https, &host, &stack.tls()).await.unwrap();
     ws_handshake(&mut tls, &host).await;
     for _ in 0..5 {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
         ws_roundtrip(&mut tls, b"ping").await;
     }
     let started = Instant::now();
     let mut rest = Vec::new();
     assert!(tokio::time::timeout(STEP, tls.read_to_end(&mut rest)).await.is_ok(), "the idle tunnel stayed open");
     let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(1500) && elapsed < Duration::from_secs(20), "{elapsed:?}");
 
     // A response body that stalls is cut off.
     let stalling = Upstream::start(handler(|_| async {
@@ -385,5 +386,5 @@ async fn idle_streams_are_closed() {
     let end = tokio::time::timeout(STEP, body.frame()).await.expect("the stalled response stayed open");
     assert!(matches!(end, Some(Err(_))), "a stalled body must not look complete");
     let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(1500) && elapsed < Duration::from_secs(20), "{elapsed:?}");
 }

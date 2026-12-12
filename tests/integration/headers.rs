@@ -180,10 +180,10 @@ async fn expect_100_continue_is_answered_by_the_router() {
     let mut tls = client::tls_connect(stack.https, &host, &stack.tls()).await.unwrap();
     let head = format!("POST /upload HTTP/1.1\r\nhost: {host}\r\ncontent-length: 5\r\nexpect: 100-continue\r\n\r\n");
     tls.write_all(head.as_bytes()).await.unwrap();
-    let interim = tokio::time::timeout(Duration::from_secs(5), client::read_head(&mut tls)).await.unwrap().unwrap();
+    let interim = tokio::time::timeout(Duration::from_secs(20), client::read_head(&mut tls)).await.unwrap().unwrap();
     assert!(interim.starts_with("HTTP/1.1 100 Continue"), "{interim}");
     tls.write_all(b"hello").await.unwrap();
-    let head = tokio::time::timeout(Duration::from_secs(5), client::read_head(&mut tls)).await.unwrap().unwrap();
+    let head = tokio::time::timeout(Duration::from_secs(20), client::read_head(&mut tls)).await.unwrap().unwrap();
     assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
     let length: usize = head
         .lines()

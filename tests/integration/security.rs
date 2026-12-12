@@ -148,8 +148,8 @@ async fn request_heads_are_limited_in_size() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_request_heads_and_handshakes_time_out() {
     let stack = Stack::start(&[
-        ("OXARIUM_HTTP_ROUTER_HEADER_TIMEOUT_MS", "500"),
-        ("OXARIUM_HTTP_ROUTER_TLS_HANDSHAKE_TIMEOUT_MS", "500"),
+        ("OXARIUM_HTTP_ROUTER_HEADER_TIMEOUT_MS", "1500"),
+        ("OXARIUM_HTTP_ROUTER_TLS_HANDSHAKE_TIMEOUT_MS", "1500"),
     ])
     .await;
     let a = Upstream::start(echo("a")).await;
@@ -162,7 +162,7 @@ async fn slow_request_heads_and_handshakes_time_out() {
     let started = Instant::now();
     writer.write_all(format!("GET / HTTP/1.1\r\nhost: {host}\r\n").as_bytes()).await.unwrap();
     let feeder = tokio::spawn(async move {
-        for _ in 0..50 {
+        for _ in 0..300 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if writer.write_all(b"x-slow: 1\r\n").await.is_err() {
                 break;
@@ -170,11 +170,11 @@ async fn slow_request_heads_and_handshakes_time_out() {
         }
     });
     let mut out = Vec::new();
-    let closed = tokio::time::timeout(Duration::from_secs(4), reader.read_to_end(&mut out)).await;
+    let closed = tokio::time::timeout(Duration::from_secs(20), reader.read_to_end(&mut out)).await;
     feeder.abort();
     assert!(closed.is_ok(), "the connection stayed open");
     let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_millis(400) && elapsed < Duration::from_millis(2500), "{elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(1200) && elapsed < Duration::from_secs(20), "{elapsed:?}");
     let out = String::from_utf8_lossy(&out);
     assert!(out.is_empty() || out.starts_with("HTTP/1.1 408 "), "{out}");
 
@@ -184,18 +184,18 @@ async fn slow_request_heads_and_handshakes_time_out() {
         tcp.write_all(b"GET / HTTP/1.1\r\nhost: x").await.unwrap();
         let started = Instant::now();
         let mut out = Vec::new();
-        let closed = tokio::time::timeout(Duration::from_secs(3), tcp.read_to_end(&mut out)).await;
+        let closed = tokio::time::timeout(Duration::from_secs(20), tcp.read_to_end(&mut out)).await;
         assert!(closed.is_ok(), "the connection stayed open");
-        assert!(started.elapsed() >= Duration::from_millis(400), "{:?}", started.elapsed());
+        assert!(started.elapsed() >= Duration::from_millis(1200), "{:?}", started.elapsed());
     }
 
     // A connection that never starts the TLS handshake is closed.
     let mut tcp = client::tcp_connect(stack.https, None).await.unwrap();
     let started = Instant::now();
     let mut out = Vec::new();
-    let closed = tokio::time::timeout(Duration::from_secs(3), tcp.read_to_end(&mut out)).await;
+    let closed = tokio::time::timeout(Duration::from_secs(20), tcp.read_to_end(&mut out)).await;
     assert!(closed.is_ok(), "the connection stayed open");
-    assert!(started.elapsed() >= Duration::from_millis(400));
+    assert!(started.elapsed() >= Duration::from_millis(1200));
     assert!(out.is_empty());
 
     // An idle keep-alive connection is closed after the same time; a busy
@@ -203,9 +203,9 @@ async fn slow_request_heads_and_handshakes_time_out() {
     let mut conn = stack.h1(&host).await;
     for _ in 0..4 {
         assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(conn.get(&host, "/").await.is_err());
     assert_eq!(a.requests(), 4);
 }

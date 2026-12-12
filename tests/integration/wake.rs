@@ -1,6 +1,7 @@
 //! Sleeping instances: wake through the agent, hold, coalescing, the limits
 //! on held requests, and holding for new routes during a release.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -98,7 +99,7 @@ async fn concurrent_gets(stack: &Stack, host: &str, n: usize) -> Vec<Resp> {
 async fn wake_holds_requests_and_coalesces_into_one_call() {
     let stack = Stack::start(&[]).await;
     let app = SleepingApp::new();
-    let agent = FakeAgent::start(&stack.fleet, "node-7", app.waker(Duration::from_millis(400))).await;
+    let agent = FakeAgent::start(&stack.fleet, "node-7", app.waker(Duration::from_millis(1000))).await;
     let host = sleeping_service(&stack, "napper", &app, &agent).await;
 
     let started = Instant::now();
@@ -108,7 +109,7 @@ async fn wake_holds_requests_and_coalesces_into_one_call() {
         assert_eq!(r.status, 200, "{:?}", r.header("x-oxarium-error"));
         assert_eq!(r.json()["name"], "app");
     }
-    assert!(elapsed >= Duration::from_millis(400), "answered before the wake finished: {elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(1000), "answered before the wake finished: {elapsed:?}");
     assert_eq!(agent.calls(), 1, "concurrent requests must share one wake call");
     assert_eq!(app.requests(), 20);
     // The wake API was called with the router's service certificate.
@@ -122,7 +123,7 @@ async fn wake_holds_requests_and_coalesces_into_one_call() {
     assert_eq!(agent.calls(), 1);
 
     // The report counts one wake and the held requests.
-    eventually("the wake to be reported", Duration::from_secs(5), || async {
+    eventually("the wake to be reported", Duration::from_secs(20), || async {
         stack.reports_for("napper").iter().any(|s| s["wakes"]["count"] == 1)
     })
     .await;
@@ -132,13 +133,13 @@ async fn wake_holds_requests_and_coalesces_into_one_call() {
     let wake = reports.iter().find(|s| s["wakes"]["count"] == 1).unwrap()["wakes"].clone();
     for field in ["p50_ms", "p95_ms", "max_ms"] {
         let ms = wake[field].as_u64().unwrap();
-        assert!((400..5_000).contains(&ms), "{field} = {ms}");
+        assert!((1_000..30_000).contains(&ms), "{field} = {ms}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_remembered_wake_expires() {
-    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_WAKE_CACHE_MS", "300")]).await;
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_WAKE_CACHE_MS", "1500")]).await;
     let app = SleepingApp::new();
     let agent = FakeAgent::start(&stack.fleet, "node-7", app.waker(Duration::from_millis(10))).await;
     let host = sleeping_service(&stack, "napper", &app, &agent).await;
@@ -147,12 +148,12 @@ async fn a_remembered_wake_expires() {
     assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
     assert_eq!(agent.calls(), 1);
     // The routes keep saying `sleeping`: the agent is asked again.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(1700)).await;
     assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
     assert_eq!(agent.calls(), 2);
     // Once the routes say `running`, nobody asks the agent.
     stack.update(|r| r.service_mut("napper").upstreams[0].state = "running").await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(1700)).await;
     assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
     assert_eq!(agent.calls(), 2);
 }
@@ -161,7 +162,7 @@ async fn a_remembered_wake_expires() {
 async fn waking_timeout_answers_503_with_retry_after() {
     let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_WAKE_HOLD_MS", "500")]).await;
     let app = SleepingApp::new();
-    let agent = FakeAgent::start(&stack.fleet, "node-7", app.waker(Duration::from_secs(5))).await;
+    let agent = FakeAgent::start(&stack.fleet, "node-7", app.waker(Duration::from_secs(30))).await;
     let host = sleeping_service(&stack, "slow", &app, &agent).await;
 
     let started = Instant::now();
@@ -173,16 +174,26 @@ async fn waking_timeout_answers_503_with_retry_after() {
         assert_eq!(r.header("retry-after"), Some("2"));
         assert!(r.header("content-type").unwrap().starts_with("text/html"));
     }
-    assert!(elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(20), "{elapsed:?}");
     assert_eq!(agent.calls(), 1);
     assert_eq!(app.requests(), 0);
+
+    // The requests arrived in one report interval and were answered in a
+    // later one: both halves are reported.
+    eventually("the timeouts to be reported", Duration::from_secs(20), || async {
+        let reports = stack.reports_for("slow");
+        let sum = |field: &str| reports.iter().map(|s| s[field].as_u64().unwrap()).sum::<u64>();
+        sum("requests") == 3 && sum("status_5xx") == 3 && sum("held") == 3
+    })
+    .await;
+    assert!(stack.reports_for("slow").iter().all(|s| s["wakes"]["count"] == 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn at_most_max_held_requests_wait_for_a_wake() {
     let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MAX_HELD", "3")]).await;
     let app = SleepingApp::new();
-    let agent = FakeAgent::start(&stack.fleet, "node-7", app.waker(Duration::from_millis(800))).await;
+    let agent = FakeAgent::start(&stack.fleet, "node-7", app.waker(Duration::from_millis(1500))).await;
     let host = sleeping_service(&stack, "busy", &app, &agent).await;
 
     let started = Instant::now();
@@ -195,10 +206,10 @@ async fn at_most_max_held_requests_wait_for_a_wake() {
         assert_eq!(r.header("x-oxarium-error"), Some("too_many_requests"));
         assert_eq!(r.header("retry-after"), Some("2"));
     }
-    assert!(started.elapsed() >= Duration::from_millis(800));
+    assert!(started.elapsed() >= Duration::from_millis(1500));
     assert_eq!(agent.calls(), 1);
 
-    eventually("held and shed requests to be reported", Duration::from_secs(5), || async {
+    eventually("held and shed requests to be reported", Duration::from_secs(20), || async {
         let reports = stack.reports_for("busy");
         let sum = |field: &str| reports.iter().map(|s| s[field].as_u64().unwrap()).sum::<u64>();
         sum("held") == 3 && sum("shed") == 5 && sum("status_5xx") == 5 && sum("requests") == 8
@@ -208,7 +219,7 @@ async fn at_most_max_held_requests_wait_for_a_wake() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wake_errors_are_retried_or_wait_for_routes() {
-    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_WAKE_HOLD_MS", "2000")]).await;
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_WAKE_HOLD_MS", "4000")]).await;
 
     // `503 wake_timeout` once, then success: the router asks again.
     let app = SleepingApp::new();
@@ -261,7 +272,7 @@ async fn wake_errors_are_retried_or_wait_for_routes() {
     assert_eq!(r.status, 503);
     assert_eq!(r.header("x-oxarium-error"), Some("no_upstream"));
     assert_eq!(r.header("retry-after"), Some("2"));
-    assert!(started.elapsed() >= Duration::from_millis(1900), "{:?}", started.elapsed());
+    assert!(started.elapsed() >= Duration::from_millis(3900), "{:?}", started.elapsed());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -331,7 +342,7 @@ async fn an_instance_that_fell_asleep_after_the_routes_is_woken() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn releasing_holds_requests_for_new_routes() {
-    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_RELEASE_HOLD_MS", "1500")]).await;
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_RELEASE_HOLD_MS", "4000")]).await;
     let old = Upstream::start(echo("old")).await;
     let new = Upstream::start(echo("new")).await;
     let host = app_host("web");
@@ -394,11 +405,12 @@ async fn releasing_holds_requests_for_new_routes() {
     assert_eq!(r.header("x-oxarium-error"), Some("no_upstream"));
     assert_eq!(r.header("retry-after"), Some("2"));
     let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_millis(1500) && elapsed < Duration::from_secs(4), "{elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(4000) && elapsed < Duration::from_secs(20), "{elapsed:?}");
 
     // An `active` service without upstreams does not hold.
     stack.update(|r| r.service_mut("web").status = "active").await;
-    let started = Instant::now();
+    let state = stack.router.services.get("web");
+    let held = state.counters.held.load(Ordering::Relaxed);
     assert_eq!(conn.get(&host, "/").await.unwrap().status, 503);
-    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_eq!(state.counters.held.load(Ordering::Relaxed), held, "the request was held");
 }

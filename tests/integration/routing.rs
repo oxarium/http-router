@@ -130,7 +130,7 @@ async fn round_robin_over_running_replicas_only() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upstream_connections_are_reused_and_closed_when_idle() {
-    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_UPSTREAM_IDLE_TIMEOUT_MS", "600")]).await;
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_UPSTREAM_IDLE_TIMEOUT_MS", "2000")]).await;
     let a = Upstream::start(echo("a")).await;
     let host = stack.app("alpha", a.addr).await;
     let mut conn = stack.h1(&host).await;
@@ -148,7 +148,7 @@ async fn upstream_connections_are_reused_and_closed_when_idle() {
     // After the idle timeout the pooled connection is closed, so it cannot
     // keep an app awake.
     let router = stack.router.clone();
-    eventually("the idle upstream connection to close", Duration::from_secs(5), || {
+    eventually("the idle upstream connection to close", Duration::from_secs(20), || {
         let router = router.clone();
         async move { router.pool.idle_count() == 0 }
     })

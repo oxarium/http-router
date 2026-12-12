@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! loadtest --router-bin <path> [--requests 20000] [--connections 8] [--warmup 2000]
+//!          [--extra-hosts 0]
 //! ```
 //!
 //! Starts a fake control plane, an upstream and the given router binary on
@@ -12,6 +13,9 @@
 //! * the upstream directly (plain HTTP/1.1),
 //! * the router's `internal` listener (plain HTTP/1.1 on both sides),
 //! * the router's `https` listener over HTTP/1.1 and over HTTP/2.
+//!
+//! `--extra-hosts N` adds N more services (one sleeping instance and one
+//! hostname each) to the routes, to see what a populated snapshot costs.
 //!
 //! "Added" is the difference of the medians. The router's resident memory is
 //! read from `/proc/<pid>/status` before any request (idle) and after the
@@ -37,10 +41,11 @@ struct Args {
     requests: usize,
     connections: usize,
     warmup: usize,
+    extra_hosts: usize,
 }
 
 fn args() -> Args {
-    let mut out = Args { router_bin: String::new(), requests: 20_000, connections: 8, warmup: 2_000 };
+    let mut out = Args { router_bin: String::new(), requests: 20_000, connections: 8, warmup: 2_000, extra_hosts: 0 };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let value = it.next().unwrap_or_else(|| panic!("{flag} needs a value"));
@@ -49,6 +54,7 @@ fn args() -> Args {
             "--requests" => out.requests = value.parse().expect("--requests"),
             "--connections" => out.connections = value.parse().expect("--connections"),
             "--warmup" => out.warmup = value.parse().expect("--warmup"),
+            "--extra-hosts" => out.extra_hosts = value.parse().expect("--extra-hosts"),
             other => panic!("unknown argument {other}"),
         }
     }
@@ -172,6 +178,15 @@ async fn main() {
         r.service(ServiceSpec::new("bench", "env-a", "bench").upstream(UpstreamSpec::running("bench-1", app.addr)));
         r.host(HOST, "bench", Some("wild"));
         r.environment("env-a", &["127.0.0.1"]);
+        for i in 0..args.extra_hosts {
+            let (id, instance) = (format!("svc-{i}"), format!("inst-{i}"));
+            let address = SocketAddr::from(([10, 96, (i / 250) as u8, (i % 250) as u8 + 1], 8080));
+            let wake_url = format!("https://10.90.0.7:8491/node/v1/instances/{instance}/wake");
+            let upstream = UpstreamSpec::sleeping(&instance, "node-bench", address, wake_url);
+            r.service(ServiceSpec::new(&id, &format!("env-{}", i / 3), &format!("web{i}")).upstream(upstream));
+            r.host(&format!("web{i}-p4k9x2m7qa.apps.oxarium.test"), &id, Some("wild"));
+            r.environment(&format!("env-{}", i / 3), &[&address.ip().to_string()]);
+        }
     });
 
     let dir = std::env::temp_dir().join(format!("oxarium-http-router-loadtest-{}", std::process::id()));
@@ -211,7 +226,7 @@ async fn main() {
     // for one report interval so every background task has run.
     tokio::time::sleep(Duration::from_secs(12)).await;
     let (idle_rss, idle_hwm) = memory(pid);
-    println!("router: {}", args.router_bin);
+    println!("router: {} ({} hosts in the routes)", args.router_bin, args.extra_hosts + 1);
     println!("idle RSS: {:.2} MiB (peak {:.2} MiB)", idle_rss as f64 / 1024.0, idle_hwm as f64 / 1024.0);
 
     let tls = TlsOptions::new(sites.roots());

@@ -123,6 +123,24 @@ impl Counters {
         }
     }
 
+    /// Nothing was counted since the last [`Counters::take`]. Cheap, so a
+    /// report does not touch the histograms of idle services.
+    fn untouched(&self) -> bool {
+        [
+            &self.requests,
+            &self.status_2xx,
+            &self.status_3xx,
+            &self.status_4xx,
+            &self.status_5xx,
+            &self.bytes_in,
+            &self.bytes_out,
+            &self.held,
+            &self.shed,
+        ]
+        .iter()
+        .all(|c| c.load(Ordering::Relaxed) == 0)
+    }
+
     fn take(&self) -> Taken {
         let take = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
         Taken {
@@ -173,12 +191,6 @@ pub struct Taken {
     shed: u64,
     latency: Vec<u32>,
     wakes: Vec<u32>,
-}
-
-impl Taken {
-    fn is_empty(&self) -> bool {
-        self.requests == 0 && self.bytes_in == 0 && self.bytes_out == 0 && self.wakes.is_empty()
-    }
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -313,13 +325,16 @@ impl ServiceRegistry {
         let mut collected = Vec::new();
         let mut gone = Vec::new();
         for state in all {
-            let taken = state.counters.take();
-            if taken.is_empty() {
+            // A request that arrived before the last report and is answered
+            // after it has no `requests` count in this one, only a status
+            // (or bytes): that still makes a report entry.
+            if state.counters.untouched() {
                 if state.idle() && !live(&state.id) {
                     gone.push(state.id.clone());
                 }
                 continue;
             }
+            let taken = state.counters.take();
             reports.push(ServiceReport {
                 id: state.id.to_string(),
                 requests: taken.requests,

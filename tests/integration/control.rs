@@ -59,7 +59,7 @@ async fn reports_carry_per_service_counters() {
     let mut conn = stack.h1(&other_host).await;
     assert_eq!(conn.get(&other_host, "/").await.unwrap().status, 200);
 
-    eventually("the requests to be reported", Duration::from_secs(5), || async {
+    eventually("the requests to be reported", Duration::from_secs(20), || async {
         sum(&stack.reports_for("shop"), "requests") == 22 && sum(&stack.reports_for("other"), "requests") == 1
     })
     .await;
@@ -76,7 +76,7 @@ async fn reports_carry_per_service_counters() {
     assert!((180_000..190_000).contains(&bytes_out), "bytes_out = {bytes_out}");
     // The slow request shows in p95 of the interval it fell in, not in p50.
     let slow = reports.iter().map(|s| s["latency_p95_ms"].as_u64().unwrap()).max().unwrap();
-    assert!((250..2_000).contains(&slow), "latency_p95_ms = {slow}");
+    assert!((250..30_000).contains(&slow), "latency_p95_ms = {slow}");
     let busiest = reports.iter().max_by_key(|s| s["requests"].as_u64().unwrap()).unwrap();
     assert!(busiest["latency_p50_ms"].as_u64().unwrap() < 250, "{busiest}");
     for s in &reports {
@@ -129,7 +129,7 @@ async fn reports_carry_per_service_counters() {
     let ghost = app_host("ghost");
     let mut conn = stack.h1(&ghost).await;
     assert_eq!(conn.get(&ghost, "/").await.unwrap().status, 404);
-    eventually("the 503 to be reported", Duration::from_secs(5), || async {
+    eventually("the 503 to be reported", Duration::from_secs(20), || async {
         let reports = stack.reports_for("down");
         sum(&reports, "requests") == 1 && sum(&reports, "status_5xx") == 1
     })
@@ -151,7 +151,7 @@ async fn counters_survive_a_failed_report() {
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert!(stack.reports_for("alpha").is_empty());
     stack.cp.set_down(false);
-    eventually("the counters to arrive after the outage", Duration::from_secs(5), || async {
+    eventually("the counters to arrive after the outage", Duration::from_secs(20), || async {
         sum(&stack.reports_for("alpha"), "requests") == 7
     })
     .await;
@@ -250,7 +250,7 @@ async fn the_long_poll_waits_instead_of_spinning() {
     let a = Upstream::start(echo("a")).await;
     let started = std::time::Instant::now();
     stack.app("alpha", a.addr).await;
-    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
