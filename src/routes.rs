@@ -1,0 +1,713 @@
+//! The routes snapshot (`GET /agent/v1/http-router/routes`,
+//! `fleet-protocol.md`, "HTTP router endpoints").
+//!
+//! The JSON is parsed into validated, immutable [`Snapshot`]s that live in
+//! memory only. Private keys are parsed straight into signing keys; the PEM
+//! text is held in wiped-on-drop buffers and never logged. An entry that
+//! fails validation is skipped (and counted in [`Skipped`]); the rest of the
+//! snapshot still applies.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
+use http::Uri;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use serde::Deserialize;
+use tokio::sync::watch;
+use zeroize::Zeroizing;
+
+use crate::config::Cidr;
+use crate::stats::{ServiceRegistry, ServiceState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceStatus {
+    Active,
+    /// Hold requests while there is no `running` upstream.
+    Releasing,
+    /// Answer `503`.
+    Suspended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamState {
+    Running,
+    Sleeping,
+    /// No new requests.
+    Draining,
+}
+
+/// The agent's wake endpoint for an instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeTarget {
+    pub host: IpAddr,
+    pub port: u16,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upstream {
+    pub instance_id: Box<str>,
+    pub node_id: Box<str>,
+    pub addr: SocketAddr,
+    pub state: UpstreamState,
+    pub wake: Option<WakeTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Concurrent requests (`None`: unlimited).
+    pub max_requests: Option<usize>,
+    pub max_body_bytes: Option<u64>,
+    pub response_head_timeout: Option<Duration>,
+}
+
+pub struct Service {
+    pub id: Box<str>,
+    pub environment_id: Box<str>,
+    pub name: Box<str>,
+    pub status: ServiceStatus,
+    pub limits: Limits,
+    pub upstreams: Vec<Upstream>,
+    /// Counters and gauges, shared by every snapshot that routes this
+    /// service.
+    pub state: Arc<ServiceState>,
+}
+
+impl std::fmt::Debug for Service {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Service")
+            .field("id", &self.id)
+            .field("status", &self.status)
+            .field("upstreams", &self.upstreams)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A public hostname.
+pub struct Host {
+    /// `None`: the routes name a service that is not in the snapshot (it
+    /// has no deployment yet).
+    pub service: Option<Arc<Service>>,
+    /// Answer `308` to this hostname instead of proxying.
+    pub redirect_to: Option<Box<str>>,
+    certificate: Option<Arc<CertifiedKey>>,
+}
+
+/// A certificate with what identifies its source text, so an unchanged one
+/// is not parsed again for every snapshot.
+struct Certificate {
+    fingerprint: [u8; 32],
+    names: Vec<Box<str>>,
+    key: Arc<CertifiedKey>,
+}
+
+/// A pending ACME HTTP-01 challenge.
+pub struct Challenge {
+    pub hostname: Box<str>,
+    pub key_authorization: Box<str>,
+}
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub generation: u64,
+    pub hosts: HashMap<Box<str>, Host>,
+    pub services: HashMap<Box<str>, Arc<Service>>,
+    /// Environment id → `internal_name` → service.
+    internal: HashMap<Box<str>, HashMap<Box<str>, Arc<Service>>>,
+    /// Instance address → environment id.
+    sources: HashMap<IpAddr, Box<str>>,
+    /// ACME challenges by token.
+    challenges: HashMap<Box<str>, Challenge>,
+    pub trusted_proxies: Vec<Cidr>,
+    certificates: HashMap<Box<str>, Certificate>,
+    /// Certificates by exact name, and by the parent domain of wildcard
+    /// names (`*.apps.example.com` is stored under `apps.example.com`).
+    exact_names: HashMap<Box<str>, Arc<CertifiedKey>>,
+    wildcard_names: HashMap<Box<str>, Arc<CertifiedKey>>,
+}
+
+impl Snapshot {
+    /// The certificate for an SNI name: the one the host's route names,
+    /// otherwise one whose names cover it (exact before wildcard).
+    pub fn certificate_for(&self, sni: &str) -> Option<Arc<CertifiedKey>> {
+        if let Some(key) = self.hosts.get(sni).and_then(|h| h.certificate.as_ref()) {
+            return Some(key.clone());
+        }
+        if let Some(key) = self.exact_names.get(sni) {
+            return Some(key.clone());
+        }
+        let (_, parent) = sni.split_once('.')?;
+        self.wildcard_names.get(parent).cloned()
+    }
+
+    /// The environment an instance address belongs to.
+    pub fn environment_of(&self, source: IpAddr) -> Option<&str> {
+        self.sources.get(&source.to_canonical()).map(|e| &**e)
+    }
+
+    /// The service `internal_name` (`api.internal`) of an environment.
+    pub fn internal_service(&self, environment_id: &str, internal_name: &str) -> Option<&Arc<Service>> {
+        self.internal.get(environment_id)?.get(internal_name)
+    }
+
+    pub fn challenge(&self, token: &str) -> Option<&Challenge> {
+        self.challenges.get(token)
+    }
+
+    pub fn certificate_count(&self) -> usize {
+        self.certificates.len()
+    }
+}
+
+// ---- wire format -------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct RawSnapshot {
+    generation: u64,
+    #[serde(default)]
+    trusted_proxies: Vec<String>,
+    #[serde(default)]
+    certificates: Vec<RawCertificate>,
+    #[serde(default)]
+    acme_challenges: Vec<RawChallenge>,
+    #[serde(default)]
+    hosts: Vec<RawHost>,
+    #[serde(default)]
+    services: Vec<RawService>,
+    #[serde(default)]
+    environments: Vec<RawEnvironment>,
+}
+
+// No `Debug`: `key_pem` is a secret.
+#[derive(Deserialize)]
+struct RawCertificate {
+    id: String,
+    #[serde(default)]
+    names: Vec<String>,
+    chain_pem: String,
+    key_pem: Zeroizing<String>,
+}
+
+#[derive(Deserialize)]
+struct RawChallenge {
+    hostname: String,
+    token: String,
+    key_authorization: String,
+}
+
+#[derive(Deserialize)]
+struct RawHost {
+    hostname: String,
+    #[serde(default)]
+    service_id: Option<String>,
+    #[serde(default)]
+    certificate_id: Option<String>,
+    #[serde(default)]
+    redirect_to: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawService {
+    id: String,
+    environment_id: String,
+    #[serde(default)]
+    name: String,
+    status: String,
+    #[serde(default)]
+    internal_name: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    limits: RawLimits,
+    #[serde(default)]
+    upstreams: Vec<RawUpstream>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawLimits {
+    #[serde(default)]
+    max_requests: Option<u64>,
+    #[serde(default)]
+    max_body_bytes: Option<u64>,
+    #[serde(default)]
+    response_head_timeout_s: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RawUpstream {
+    #[serde(default)]
+    instance_id: String,
+    #[serde(default)]
+    node_id: String,
+    address: String,
+    #[serde(default)]
+    port: Option<u16>,
+    state: String,
+    #[serde(default)]
+    wake_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawEnvironment {
+    id: String,
+    #[serde(default)]
+    sources: Vec<String>,
+}
+
+/// Why a snapshot (or one entry in it) was refused. Never carries snapshot
+/// content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteError(pub String);
+
+impl std::fmt::Display for RouteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RouteError {}
+
+fn err(msg: impl Into<String>) -> RouteError {
+    RouteError(msg.into())
+}
+
+/// Entries of a snapshot that were skipped, by kind and identifier.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Skipped(pub Vec<String>);
+
+/// Lowercases a DNS name and drops a trailing dot. `None` if it is not a
+/// hostname (letters, digits, `-`, `_` and dots, at most 253 bytes; a
+/// leading `*.` when `wildcard` is allowed).
+pub fn normalize_hostname(name: &str, wildcard: bool) -> Option<String> {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let rest = match name.strip_prefix("*.") {
+        Some(rest) if wildcard => rest,
+        Some(_) => return None,
+        None => name,
+    };
+    if rest.is_empty() || name.len() > 253 {
+        return None;
+    }
+    let label_ok = |l: &str| {
+        !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    if !rest.split('.').all(label_ok) {
+        return None;
+    }
+    Some(name.to_ascii_lowercase())
+}
+
+fn parse_wake_url(url: &str) -> Result<WakeTarget, RouteError> {
+    let uri: Uri = url.parse().map_err(|_| err("wake_url: invalid URL"))?;
+    if uri.scheme_str() != Some("https") {
+        return Err(err("wake_url: must be https"));
+    }
+    let host = uri.host().ok_or_else(|| err("wake_url: missing host"))?;
+    let host: IpAddr = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .map_err(|_| err("wake_url: host must be an IP address"))?;
+    let port = uri.port_u16().unwrap_or(443);
+    let path = uri.path_and_query().map(|p| p.as_str().to_owned()).unwrap_or_else(|| "/".to_owned());
+    Ok(WakeTarget { host, port, path })
+}
+
+fn fingerprint(chain_pem: &str, key_pem: &str) -> [u8; 32] {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(&(chain_pem.len() as u64).to_be_bytes());
+    ctx.update(chain_pem.as_bytes());
+    ctx.update(key_pem.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.finish().as_ref());
+    out
+}
+
+fn parse_certificate(raw: &RawCertificate, previous: &Snapshot) -> Result<Certificate, RouteError> {
+    let names: Vec<Box<str>> = raw
+        .names
+        .iter()
+        .map(|n| normalize_hostname(n, true).map(String::into_boxed_str).ok_or_else(|| err("invalid name")))
+        .collect::<Result<_, _>>()?;
+    if names.is_empty() {
+        return Err(err("no names"));
+    }
+    let fingerprint = fingerprint(&raw.chain_pem, &raw.key_pem);
+    if let Some(prev) = previous.certificates.get(raw.id.as_str())
+        && prev.fingerprint == fingerprint
+    {
+        return Ok(Certificate { fingerprint, names, key: prev.key.clone() });
+    }
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(raw.chain_pem.as_bytes())
+        .collect::<Result<_, _>>()
+        .map_err(|_| err("invalid chain_pem"))?;
+    if chain.is_empty() {
+        return Err(err("chain_pem holds no certificate"));
+    }
+    let key = PrivateKeyDer::from_pem_slice(raw.key_pem.as_bytes()).map_err(|_| err("invalid key_pem"))?;
+    let signing_key =
+        crate::tls::provider().key_provider.load_private_key(key).map_err(|_| err("unsupported private key"))?;
+    let certified = CertifiedKey::new(chain, signing_key);
+    match certified.keys_match() {
+        // `Unknown`: the key type cannot be compared; the handshake will tell.
+        Ok(()) | Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => {}
+        Err(_) => return Err(err("key_pem does not match the certificate")),
+    }
+    Ok(Certificate { fingerprint, names, key: Arc::new(certified) })
+}
+
+fn parse_service(raw: RawService, registry: &ServiceRegistry) -> Result<(Service, Option<String>), RouteError> {
+    if raw.id.is_empty() || raw.environment_id.is_empty() {
+        return Err(err("missing id or environment_id"));
+    }
+    let status = match raw.status.as_str() {
+        "active" => ServiceStatus::Active,
+        "releasing" => ServiceStatus::Releasing,
+        "suspended" => ServiceStatus::Suspended,
+        // A status this version does not know must not route traffic.
+        _ => return Err(err("unknown status")),
+    };
+    let mut upstreams = Vec::with_capacity(raw.upstreams.len());
+    for u in raw.upstreams {
+        let ip: IpAddr = u.address.parse().map_err(|_| err("upstream.address must be an IP address"))?;
+        let port = u.port.or(raw.port).filter(|p| *p != 0).ok_or_else(|| err("upstream without a port"))?;
+        let state = match u.state.as_str() {
+            "running" => UpstreamState::Running,
+            "sleeping" => UpstreamState::Sleeping,
+            // Unknown states get no new requests, like `draining`.
+            _ => UpstreamState::Draining,
+        };
+        let wake = u.wake_url.as_deref().map(parse_wake_url).transpose()?;
+        upstreams.push(Upstream {
+            instance_id: u.instance_id.into(),
+            node_id: u.node_id.into(),
+            addr: SocketAddr::new(ip, port),
+            state,
+            wake,
+        });
+    }
+    let internal_name = match raw.internal_name {
+        Some(n) => Some(normalize_hostname(&n, false).ok_or_else(|| err("invalid internal_name"))?),
+        None => None,
+    };
+    let limits = Limits {
+        max_requests: raw.limits.max_requests.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+        max_body_bytes: raw.limits.max_body_bytes,
+        response_head_timeout: raw.limits.response_head_timeout_s.filter(|s| *s > 0).map(Duration::from_secs),
+    };
+    let state = registry.get(&raw.id);
+    Ok((
+        Service {
+            id: raw.id.into(),
+            environment_id: raw.environment_id.into(),
+            name: raw.name.into(),
+            status,
+            limits,
+            upstreams,
+            state,
+        },
+        internal_name,
+    ))
+}
+
+/// Parses a snapshot body. `previous` lends its parsed certificates;
+/// `registry` provides the per-service state.
+pub fn parse_snapshot(
+    body: &[u8],
+    previous: &Snapshot,
+    registry: &ServiceRegistry,
+) -> Result<(Snapshot, Skipped), RouteError> {
+    // serde's message may quote input, and the input holds private keys:
+    // report only where parsing stopped.
+    let raw: RawSnapshot = serde_json::from_slice(body).map_err(|e| {
+        err(format!("invalid snapshot JSON ({:?} error at line {}, column {})", e.classify(), e.line(), e.column()))
+    })?;
+    let mut skipped = Vec::new();
+    let mut snapshot = Snapshot { generation: raw.generation, ..Snapshot::default() };
+
+    for p in &raw.trusted_proxies {
+        match p.parse::<Cidr>() {
+            Ok(c) => snapshot.trusted_proxies.push(c),
+            Err(_) => skipped.push("trusted_proxies entry: invalid CIDR".to_owned()),
+        }
+    }
+
+    for raw_cert in &raw.certificates {
+        match parse_certificate(raw_cert, previous) {
+            Ok(cert) => {
+                for name in &cert.names {
+                    match name.strip_prefix("*.") {
+                        Some(parent) => snapshot.wildcard_names.insert(parent.into(), cert.key.clone()),
+                        None => snapshot.exact_names.insert(name.clone(), cert.key.clone()),
+                    };
+                }
+                snapshot.certificates.insert(raw_cert.id.as_str().into(), cert);
+            }
+            Err(e) => skipped.push(format!("certificate {}: {e}", printable(&raw_cert.id))),
+        }
+    }
+
+    for raw_service in raw.services {
+        let id = printable(&raw_service.id);
+        match parse_service(raw_service, registry) {
+            Ok((service, internal_name)) => {
+                let service = Arc::new(service);
+                if let Some(name) = internal_name {
+                    snapshot
+                        .internal
+                        .entry(service.environment_id.clone())
+                        .or_default()
+                        .insert(name.into(), service.clone());
+                }
+                snapshot.services.insert(service.id.clone(), service);
+            }
+            Err(e) => skipped.push(format!("service {id}: {e}")),
+        }
+    }
+
+    for h in raw.hosts {
+        let Some(hostname) = normalize_hostname(&h.hostname, false) else {
+            skipped.push(format!("host {}: invalid hostname", printable(&h.hostname)));
+            continue;
+        };
+        let redirect_to = match h.redirect_to {
+            None => None,
+            Some(target) => match normalize_hostname(&target, false) {
+                Some(t) => Some(t.into_boxed_str()),
+                None => {
+                    skipped.push(format!("host {hostname}: invalid redirect_to"));
+                    continue;
+                }
+            },
+        };
+        let service = h.service_id.as_deref().and_then(|id| snapshot.services.get(id)).cloned();
+        let certificate =
+            h.certificate_id.as_deref().and_then(|id| snapshot.certificates.get(id)).map(|c| c.key.clone());
+        snapshot.hosts.insert(hostname.into(), Host { service, redirect_to, certificate });
+    }
+
+    for env in raw.environments {
+        for source in &env.sources {
+            match source.parse::<IpAddr>() {
+                Ok(ip) => {
+                    snapshot.sources.insert(ip.to_canonical(), env.id.as_str().into());
+                }
+                Err(_) => skipped.push(format!("environment {}: invalid source address", printable(&env.id))),
+            }
+        }
+    }
+
+    for c in raw.acme_challenges {
+        let Some(hostname) = normalize_hostname(&c.hostname, false) else {
+            skipped.push("acme challenge: invalid hostname".to_owned());
+            continue;
+        };
+        // Tokens are base64url (RFC 8555); anything else cannot be asked for.
+        let token_ok = !c.token.is_empty()
+            && c.token.len() <= 512
+            && c.token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !token_ok || c.key_authorization.is_empty() || !c.key_authorization.is_ascii() {
+            skipped.push(format!("acme challenge for {hostname}: invalid token"));
+            continue;
+        }
+        snapshot.challenges.insert(
+            c.token.into(),
+            Challenge { hostname: hostname.into(), key_authorization: c.key_authorization.into() },
+        );
+    }
+
+    Ok((snapshot, Skipped(skipped)))
+}
+
+/// An identifier from the control plane, made safe for a log line.
+fn printable(id: &str) -> String {
+    id.chars().take(64).map(|c| if c.is_ascii_graphic() { c } else { '?' }).collect()
+}
+
+// ---- store -------------------------------------------------------------------
+
+/// The current snapshot, shared by every connection and by the TLS
+/// certificate resolver.
+pub struct RouteStore {
+    current: RwLock<Arc<Snapshot>>,
+    loaded: AtomicBool,
+    changed: watch::Sender<u64>,
+}
+
+impl Default for RouteStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RouteStore {
+    pub fn new() -> Self {
+        let (changed, _) = watch::channel(0);
+        Self { current: RwLock::new(Arc::new(Snapshot::default())), loaded: AtomicBool::new(false), changed }
+    }
+
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.current.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Whether any snapshot has been received since the process started.
+    pub fn has_snapshot(&self) -> bool {
+        self.loaded.load(Ordering::Acquire)
+    }
+
+    pub fn replace(&self, snapshot: Snapshot) {
+        let generation = snapshot.generation;
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
+        self.loaded.store(true, Ordering::Release);
+        self.changed.send_replace(generation);
+    }
+
+    /// Notified with the generation whenever a snapshot is installed.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+}
+
+impl std::fmt::Debug for RouteStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RouteStore").field("generation", &self.snapshot().generation).finish_non_exhaustive()
+    }
+}
+
+/// Picks the `https` listener's certificate by SNI from the current
+/// snapshot. No SNI or no matching certificate: the handshake is refused.
+#[derive(Debug)]
+pub struct CertificateResolver(pub Arc<RouteStore>);
+
+impl ResolvesServerCert for CertificateResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let sni = client_hello.server_name()?;
+        self.0.snapshot().certificate_for(sni)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(json: serde_json::Value) -> (Snapshot, Skipped) {
+        parse_snapshot(json.to_string().as_bytes(), &Snapshot::default(), &ServiceRegistry::default()).unwrap()
+    }
+
+    #[test]
+    fn hostnames() {
+        assert_eq!(
+            normalize_hostname("Web-P4K9.Apps.Example.COM.", false).as_deref(),
+            Some("web-p4k9.apps.example.com")
+        );
+        assert_eq!(normalize_hostname("*.apps.example.com", true).as_deref(), Some("*.apps.example.com"));
+        assert_eq!(normalize_hostname("*.apps.example.com", false), None);
+        for bad in ["", ".", "a..b", "a b", "a/b", "exa\u{301}mple.com", "host:80", "*.", "a.*.b"] {
+            assert_eq!(normalize_hostname(bad, true), None, "{bad:?}");
+        }
+        assert_eq!(normalize_hostname(&"a".repeat(64), false), None);
+        assert_eq!(normalize_hostname(&format!("{}.com", "a.".repeat(130)), false), None);
+    }
+
+    #[test]
+    fn services_hosts_and_environments() {
+        let (s, skipped) = parse(serde_json::json!({
+            "generation": 7,
+            "apps_domain": "apps.example.com",
+            "trusted_proxies": ["173.245.48.0/20", "bogus"],
+            "certificates": [],
+            "acme_challenges": [
+                { "hostname": "Shop.example.com", "token": "tok_1-A", "key_authorization": "tok_1-A.thumb" },
+                { "hostname": "shop.example.com", "token": "../etc", "key_authorization": "x" }
+            ],
+            "hosts": [
+                { "hostname": "web-p4k9.apps.example.com", "service_id": "svc-1", "certificate_id": null, "redirect_to": null },
+                { "hostname": "www.example.com", "service_id": "svc-1", "redirect_to": "example.com" },
+                { "hostname": "new.example.com", "service_id": "svc-none" },
+                { "hostname": "bad host", "service_id": "svc-1" }
+            ],
+            "services": [
+                { "id": "svc-1", "environment_id": "env-a", "name": "web", "status": "active",
+                  "internal_name": "web.internal", "port": 8080,
+                  "limits": { "max_requests": 200, "max_body_bytes": 104857600, "response_head_timeout_s": 60 },
+                  "upstreams": [
+                    { "instance_id": "i-1", "node_id": "n-1", "address": "10.96.7.21", "port": 8080, "state": "running",
+                      "wake_url": "https://10.90.0.7:8491/node/v1/instances/i-1/wake" },
+                    { "instance_id": "i-2", "node_id": "n-1", "address": "10.96.7.22", "state": "sleeping" },
+                    { "instance_id": "i-3", "node_id": "n-1", "address": "10.96.7.23", "state": "weird" }
+                  ] },
+                { "id": "svc-2", "environment_id": "env-b", "name": "api", "status": "paused", "upstreams": [] },
+                { "id": "svc-3", "environment_id": "env-b", "name": "api", "status": "releasing",
+                  "internal_name": "api.internal", "upstreams": [ { "address": "not-an-ip", "port": 1, "state": "running" } ] }
+            ],
+            "environments": [ { "id": "env-a", "sources": ["10.96.7.21", "::ffff:10.96.7.22", "x"] } ]
+        }));
+        assert_eq!(s.generation, 7);
+        assert_eq!(skipped.0.len(), 6, "{skipped:?}");
+        assert_eq!(s.trusted_proxies.len(), 1);
+        let svc = &s.services["svc-1"];
+        assert_eq!(svc.status, ServiceStatus::Active);
+        assert_eq!(svc.limits.max_requests, Some(200));
+        assert_eq!(svc.limits.response_head_timeout, Some(Duration::from_secs(60)));
+        assert_eq!(svc.upstreams.len(), 3);
+        assert_eq!(svc.upstreams[0].wake.as_ref().unwrap().port, 8491);
+        // The service port is the default for upstreams without one.
+        assert_eq!(svc.upstreams[1].addr, "10.96.7.22:8080".parse().unwrap());
+        assert_eq!(svc.upstreams[2].state, UpstreamState::Draining);
+        assert!(!s.services.contains_key("svc-2"));
+        assert!(!s.services.contains_key("svc-3"));
+
+        assert!(s.hosts["web-p4k9.apps.example.com"].service.is_some());
+        assert_eq!(s.hosts["www.example.com"].redirect_to.as_deref(), Some("example.com"));
+        assert!(s.hosts["new.example.com"].service.is_none());
+
+        assert_eq!(s.environment_of("10.96.7.21".parse().unwrap()), Some("env-a"));
+        assert_eq!(s.environment_of("::ffff:10.96.7.21".parse().unwrap()), Some("env-a"));
+        assert_eq!(s.environment_of("10.96.7.22".parse().unwrap()), Some("env-a"));
+        assert_eq!(s.environment_of("10.96.7.99".parse().unwrap()), None);
+        assert!(s.internal_service("env-a", "web.internal").is_some());
+        assert!(s.internal_service("env-b", "web.internal").is_none());
+
+        assert_eq!(&*s.challenge("tok_1-A").unwrap().hostname, "shop.example.com");
+        assert!(s.challenge("../etc").is_none());
+    }
+
+    #[test]
+    fn invalid_json_reports_no_content() {
+        let body = br#"{ "generation": 1, "certificates": [ { "id": "c", "names": "-----BEGIN PRIVATE KEY-----", "chain_pem": "", "key_pem": "" } ] }"#;
+        let e = parse_snapshot(body, &Snapshot::default(), &ServiceRegistry::default()).err().unwrap();
+        assert!(!e.0.contains("PRIVATE"), "{e}");
+        assert!(e.0.contains("line 1"));
+    }
+
+    #[test]
+    fn bad_certificates_are_skipped_without_echoing_them() {
+        let (s, skipped) = parse(serde_json::json!({
+            "generation": 1,
+            "certificates": [
+                { "id": "c1", "names": ["a.example.com"], "chain_pem": "nope", "key_pem": "SECRET-KEY-TEXT" }
+            ],
+            "hosts": [ { "hostname": "a.example.com", "service_id": "s", "certificate_id": "c1" } ]
+        }));
+        assert_eq!(s.certificate_count(), 0);
+        assert!(s.certificate_for("a.example.com").is_none());
+        assert_eq!(skipped.0.len(), 1);
+        assert!(!skipped.0[0].contains("SECRET"));
+    }
+
+    #[test]
+    fn wake_urls() {
+        let w = parse_wake_url("https://10.90.0.7:8491/node/v1/instances/abc/wake").unwrap();
+        assert_eq!((w.host, w.port), ("10.90.0.7".parse().unwrap(), 8491));
+        assert_eq!(w.path, "/node/v1/instances/abc/wake");
+        assert!(parse_wake_url("http://10.90.0.7:8491/x").is_err());
+        assert!(parse_wake_url("https://node.example.com:8491/x").is_err());
+        assert_eq!(parse_wake_url("https://[fd00::7]:8491/x").unwrap().host, "fd00::7".parse::<IpAddr>().unwrap());
+    }
+}

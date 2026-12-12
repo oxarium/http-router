@@ -1,0 +1,259 @@
+//! Accept loops of the `https`, `http` and `internal` listeners and the
+//! health endpoint.
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use hyper::server::conn::{http1, http2};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
+
+use crate::io::IdleStream;
+use crate::proxy::{self, ConnInfo, Listener};
+use crate::router::Router;
+
+/// What a listener serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Https,
+    Http,
+    Internal,
+}
+
+/// Counts a client connection for its lifetime.
+struct ConnSlot(Arc<Router>);
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn take_slot(router: &Arc<Router>) -> Option<ConnSlot> {
+    let n = router.connections.fetch_add(1, Ordering::AcqRel) + 1;
+    let slot = ConnSlot(router.clone());
+    (n <= router.config.max_client_connections).then_some(slot)
+}
+
+/// Resolves when shutdown begins.
+async fn stopping(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|stopping| *stopping).await;
+}
+
+/// Accepts connections until shutdown begins. Over the connection cap, new
+/// connections are closed at once.
+pub async fn run(router: Arc<Router>, listener: TcpListener, kind: Kind) {
+    let mut shutdown = router.subscribe_shutdown();
+    loop {
+        let (stream, peer) = tokio::select! {
+            r = listener.accept() => match r {
+                Ok(x) => x,
+                Err(e) => {
+                    // EMFILE and the like: pause instead of spinning.
+                    tracing::warn!(error = %e, "accept failed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+            () = stopping(&mut shutdown) => return,
+        };
+        let Some(slot) = take_slot(&router) else {
+            tracing::debug!(%peer, "connection refused: too many client connections");
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let router = router.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            match kind {
+                Kind::Https => https_connection(router, stream, peer).await,
+                Kind::Http | Kind::Internal => plain_connection(router, stream, peer, kind).await,
+            }
+        });
+    }
+}
+
+fn h1_builder(router: &Router) -> http1::Builder {
+    let config = &router.config;
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        // A complete request head must arrive within this time, also on an
+        // idle keep-alive connection (slow-header attacks, idle sockets).
+        .header_read_timeout(config.header_timeout)
+        // The read buffer bounds the request head: a larger one is refused
+        // with `431`.
+        .max_buf_size(config.max_head_bytes)
+        .max_headers(128);
+    builder
+}
+
+async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAddr) {
+    let config = &router.config;
+    let acceptor = TlsAcceptor::from(router.tls.clone());
+    let tls = match tokio::time::timeout(config.tls_handshake_timeout, acceptor.accept(stream)).await {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(error)) => {
+            // Includes clients without SNI and names without a certificate.
+            tracing::debug!(%peer, %error, "TLS handshake failed");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(%peer, "TLS handshake timed out");
+            return;
+        }
+    };
+    let (_, session) = tls.get_ref();
+    let Some(sni) = session.server_name() else {
+        return;
+    };
+    let h2 = session.alpn_protocol() == Some(b"h2");
+    let info = Arc::new(ConnInfo { peer, listener: Listener::Https { sni: sni.to_ascii_lowercase().into() } });
+    let io = TokioIo::new(IdleStream::new(tls, config.idle_stream_timeout));
+    if h2 { serve_h2(router, io, info).await } else { serve_h1(router, io, info, Kind::Https).await }
+}
+
+async fn plain_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAddr, kind: Kind) {
+    let info = Arc::new(ConnInfo { peer, listener: Listener::Internal });
+    let io = TokioIo::new(IdleStream::new(stream, router.config.idle_stream_timeout));
+    serve_h1(router, io, info, kind).await;
+}
+
+async fn serve_h1<S>(router: Arc<Router>, io: TokioIo<IdleStream<S>>, info: Arc<ConnInfo>, kind: Kind)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let service = {
+        let router = router.clone();
+        service_fn(move |request| {
+            let router = router.clone();
+            let info = info.clone();
+            async move {
+                let response = match kind {
+                    Kind::Http => proxy::handle_http(&router, request).await,
+                    Kind::Https | Kind::Internal => proxy::handle(&router, &info, request).await,
+                };
+                Ok::<_, Infallible>(response)
+            }
+        })
+    };
+    let conn = h1_builder(&router).serve_connection(io, service).with_upgrades();
+    tokio::pin!(conn);
+    let mut shutdown = router.subscribe_shutdown();
+    let result = tokio::select! {
+        r = conn.as_mut() => r,
+        () = stopping(&mut shutdown) => {
+            // Finish the request in flight, then close.
+            conn.as_mut().graceful_shutdown();
+            conn.await
+        }
+    };
+    if let Err(error) = result {
+        tracing::trace!(%error, "client connection ended");
+    }
+}
+
+async fn serve_h2<S>(router: Arc<Router>, io: TokioIo<IdleStream<S>>, info: Arc<ConnInfo>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let config = &router.config;
+    let service = {
+        let router = router.clone();
+        service_fn(move |request| {
+            let router = router.clone();
+            let info = info.clone();
+            async move { Ok::<_, Infallible>(proxy::handle(&router, &info, request).await) }
+        })
+    };
+    let mut builder = http2::Builder::new(TokioExecutor::new());
+    builder
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(config.h2_max_streams)
+        .max_header_list_size(u32::try_from(config.max_head_bytes).unwrap_or(u32::MAX));
+    let conn = builder.serve_connection(io, service);
+    tokio::pin!(conn);
+    let mut shutdown = router.subscribe_shutdown();
+    let result = tokio::select! {
+        r = conn.as_mut() => r,
+        () = stopping(&mut shutdown) => {
+            conn.as_mut().graceful_shutdown();
+            conn.await
+        }
+    };
+    if let Err(error) = result {
+        tracing::trace!(%error, "client connection ended");
+    }
+}
+
+/// `GET /healthz` on loopback.
+pub async fn run_health(router: Arc<Router>, listener: TcpListener) {
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let router = router.clone();
+        tokio::spawn(async move {
+            let mut buf = Vec::with_capacity(512);
+            let read = async {
+                let mut chunk = [0u8; 512];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 4096 {
+                    let n = stream.read(&mut chunk).await.ok()?;
+                    if n == 0 {
+                        return None;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Some(())
+            };
+            if tokio::time::timeout(Duration::from_secs(2), read).await.ok().flatten().is_none() {
+                return;
+            }
+            let healthz = buf.starts_with(b"GET /healthz ") || buf.starts_with(b"GET /healthz?");
+            let response = if healthz {
+                let snapshot = router.routes.snapshot();
+                let body = serde_json::json!({
+                    "status": if router.shutting_down() { "stopping" } else { "ok" },
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "routes_loaded": router.routes.has_snapshot(),
+                    "routes_generation": snapshot.generation,
+                    "hosts": snapshot.hosts.len(),
+                    "services": snapshot.services.len(),
+                    "certificates": snapshot.certificate_count(),
+                    "connections": router.connections.load(Ordering::Relaxed),
+                    "upstream_idle_connections": router.pool.idle_count(),
+                })
+                .to_string();
+                let status = if router.shutting_down() { "503 Service Unavailable" } else { "200 OK" };
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned()
+            };
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+    }
+}
+
+/// The `healthcheck` subcommand: exit status 0 when `/healthz` answers 200.
+pub async fn healthcheck(addr: SocketAddr) -> bool {
+    let check = async {
+        let mut s = TcpStream::connect(addr).await.ok()?;
+        s.write_all(b"GET /healthz HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n").await.ok()?;
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf).await;
+        Some(buf.starts_with(b"HTTP/1.1 200 "))
+    };
+    matches!(tokio::time::timeout(Duration::from_secs(3), check).await, Ok(Some(true)))
+}

@@ -1,0 +1,173 @@
+//! I/O wrappers: the idle timeout of client connections and byte counting
+//! for upgraded (WebSocket) streams.
+
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::{Instant, Sleep};
+
+use crate::stats::ServiceState;
+
+/// Fails reads and writes with `TimedOut` once the stream has carried no
+/// byte in either direction for `idle`. The timer is only touched when the
+/// stream would block, so a busy stream pays one clock read per operation.
+pub struct IdleStream<S> {
+    inner: S,
+    idle: Duration,
+    last: Instant,
+    sleep: Pin<Box<Sleep>>,
+}
+
+impl<S> IdleStream<S> {
+    pub fn new(inner: S, idle: Duration) -> Self {
+        let now = Instant::now();
+        Self { inner, idle, last: now, sleep: Box::pin(tokio::time::sleep_until(now + idle)) }
+    }
+
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
+    /// Pending until the idle deadline passes; then the timeout error.
+    fn poll_idle(&mut self, cx: &mut Context<'_>) -> Poll<io::Error> {
+        loop {
+            ready!(self.sleep.as_mut().poll(cx));
+            let deadline = self.last + self.idle;
+            if Instant::now() >= deadline {
+                return Poll::Ready(io::Error::new(io::ErrorKind::TimedOut, "idle timeout"));
+            }
+            // There was traffic since the timer was armed: arm it again.
+            self.sleep.as_mut().reset(deadline);
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for IdleStream<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(r) => {
+                this.last = Instant::now();
+                Poll::Ready(r)
+            }
+            Poll::Pending => this.poll_idle(cx).map(Err),
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for IdleStream<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(r) => {
+                this.last = Instant::now();
+                Poll::Ready(r)
+            }
+            Poll::Pending => this.poll_idle(cx).map(Err),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_write_vectored(cx, bufs) {
+            Poll::Ready(r) => {
+                this.last = Instant::now();
+                Poll::Ready(r)
+            }
+            Poll::Pending => this.poll_idle(cx).map(Err),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// The upstream side of an upgraded stream: what is written to it counts as
+/// the service's `bytes_in`, what is read from it as `bytes_out`.
+pub struct Counted<S> {
+    inner: S,
+    state: Arc<ServiceState>,
+}
+
+impl<S> Counted<S> {
+    pub fn new(inner: S, state: Arc<ServiceState>) -> Self {
+        Self { inner, state }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let r = ready!(Pin::new(&mut this.inner).poll_read(cx, buf));
+        let n = buf.filled().len() - before;
+        this.state.counters.bytes_out.fetch_add(n as u64, Ordering::Relaxed);
+        Poll::Ready(r)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let r = ready!(Pin::new(&mut this.inner).poll_write(cx, buf));
+        if let Ok(n) = &r {
+            this.state.counters.bytes_in.fetch_add(*n as u64, Ordering::Relaxed);
+        }
+        Poll::Ready(r)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_stream_times_out_only_when_quiet() {
+        let (a, mut b) = tokio::io::duplex(64);
+        let mut a = IdleStream::new(a, Duration::from_secs(300));
+        // Traffic every 200 s for 1000 s: never idle for 300 s.
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_secs(200)).await;
+            b.write_all(b"x").await.unwrap();
+            let mut byte = [0u8; 1];
+            a.read_exact(&mut byte).await.unwrap();
+        }
+        // Writes count as traffic too.
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        a.write_all(b"y").await.unwrap();
+        let started = Instant::now();
+        let mut byte = [0u8; 1];
+        let e = a.read_exact(&mut byte).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_secs(299) && waited <= Duration::from_secs(301), "{waited:?}");
+    }
+}

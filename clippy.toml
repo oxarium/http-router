@@ -1,0 +1,4 @@
+# `unwrap`/`expect` are denied in production code (workspace lints) and
+# allowed in `#[cfg(test)]` code.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

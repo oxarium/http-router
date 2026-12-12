@@ -1,0 +1,91 @@
+[workspace]
+members = [".", "testkit"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+[package]
+name = "oxarium-http-router"
+version = "0.4.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "HTTP router: TLS, host routing, wake and internal service names for Oxarium apps"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "oxarium-http-router"
+path = "src/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+[dependencies]
+# Async runtime and buffers.
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+bytes = "1.12.2"
+
+# HTTP: hyper serves the listeners (HTTP/1.1 and HTTP/2) and speaks
+# HTTP/1.1 to upstreams, the control plane and the wake API.
+hyper = { version = "1.13.1", default-features = false, features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+http = "1.6.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+
+# TLS: rustls with ring. TLS 1.2+ on the public listener, TLS 1.3 only
+# towards the control plane and the agents.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
+webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std", "ring"] }
+x509-parser = { version = "0.18.1", default-features = false }
+
+# Randomness (request ids, jitter), digests, secret wiping.
+ring = "0.17.14"
+zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "serde"] }
+
+# Serialisation, observability, process limits, allocator.
+serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "json", "std", "ansi"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
+mimalloc = { version = "0.1.52", default-features = false }
+
+[dev-dependencies]
+oxarium-http-router-testkit = { path = "testkit" }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "test-util"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+debug = false
+panic = "abort"
+
+[lints]
+workspace = true
+
+# Dependencies (TLS, certificate generation) optimised in test builds.
+[profile.dev.package."*"]
+opt-level = 2

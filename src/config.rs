@@ -1,0 +1,421 @@
+//! Configuration from the environment.
+//!
+//! The node agent injects `OXARIUM_*` for every service instance (see
+//! `fleet-protocol.md`, "Service identity and host network"). Everything
+//! else has a default from `compute.md` ("The HTTP router") and an
+//! `OXARIUM_HTTP_ROUTER_*` override, documented in README.md.
+
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::Duration;
+
+use http::Uri;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub node_id: String,
+    pub instance_id: String,
+    pub control_plane_url: Uri,
+    pub identity_dir: PathBuf,
+
+    /// `https` listener(s): TLS, HTTP/1.1 and HTTP/2, the internet.
+    pub https_listen: Vec<SocketAddr>,
+    /// `http` listener(s): ACME HTTP-01 answers and redirects to `https`.
+    pub http_listen: Vec<SocketAddr>,
+    /// `internal` listener: plain HTTP/1.1 for instances on the fleet.
+    pub internal_listen: SocketAddr,
+    /// Health endpoint (loopback).
+    pub health_listen: SocketAddr,
+    /// Port in the `Location` of redirects to `https` (443 is left out).
+    pub public_https_port: u16,
+    /// Peers whose `X-Forwarded-For` and `CF-Connecting-IP` are believed,
+    /// in addition to `trusted_proxies` of the routes snapshot.
+    pub trusted_proxies: Vec<Cidr>,
+
+    /// Client connections on all listeners together.
+    pub max_client_connections: usize,
+    /// Largest request head.
+    pub max_head_bytes: usize,
+    /// Largest request body when the route carries no limit.
+    pub max_body_bytes: u64,
+    /// Time for the upstream to send its response head when the route
+    /// carries no limit.
+    pub response_head_timeout: Duration,
+    /// A connection or body with no byte in either direction for this long
+    /// is closed.
+    pub idle_stream_timeout: Duration,
+    /// Time to receive a complete request head; also how long an idle
+    /// keep-alive HTTP/1.1 connection is kept.
+    pub header_timeout: Duration,
+    pub tls_handshake_timeout: Duration,
+    /// Concurrent streams per HTTP/2 connection.
+    pub h2_max_streams: u32,
+
+    pub upstream_connect_timeout: Duration,
+    /// Pooled upstream connections idle for this long are closed, so they
+    /// never keep an app awake.
+    pub upstream_idle_timeout: Duration,
+    /// Idle connections kept per upstream address.
+    pub upstream_idle_per_addr: usize,
+
+    /// How long a request is held while its instance wakes.
+    pub wake_hold: Duration,
+    /// How long a request is held for new routes (`releasing`).
+    pub release_hold: Duration,
+    /// Held requests per service.
+    pub max_held: usize,
+    /// How long a successful wake is trusted while the routes still say
+    /// `sleeping`.
+    pub wake_cache: Duration,
+    /// `Retry-After` of `503` answers, in seconds.
+    pub retry_after_s: u32,
+
+    pub report_interval: Duration,
+    pub routes_wait_s: u32,
+    pub shutdown_grace: Duration,
+    pub worker_threads: Option<usize>,
+    pub log_json: bool,
+    pub log_level: tracing::Level,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError(pub String);
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// An IPv4/IPv6 network in CIDR notation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl Cidr {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip.to_canonical()) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = if self.prefix == 0 { 0 } else { u32::MAX << (32 - self.prefix) };
+                u32::from(net) & mask == u32::from(ip) & mask
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = if self.prefix == 0 { 0 } else { u128::MAX << (128 - self.prefix) };
+                u128::from(net) & mask == u128::from(ip) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+impl FromStr for Cidr {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bad = || ConfigError(format!("invalid CIDR `{s}`"));
+        let (addr, prefix) = match s.split_once('/') {
+            Some((a, p)) => (a.parse::<IpAddr>().map_err(|_| bad())?, Some(p.parse::<u8>().map_err(|_| bad())?)),
+            None => (s.parse::<IpAddr>().map_err(|_| bad())?, None),
+        };
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = prefix.unwrap_or(max);
+        if prefix > max {
+            return Err(bad());
+        }
+        Ok(Self { addr, prefix })
+    }
+}
+
+/// Source of variables (the process environment, or a map in tests).
+pub trait Env {
+    fn var(&self, name: &str) -> Option<String>;
+}
+
+pub struct ProcessEnv;
+
+impl Env for ProcessEnv {
+    fn var(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok().filter(|v| !v.is_empty())
+    }
+}
+
+impl<const N: usize> Env for [(&str, &str); N] {
+    fn var(&self, name: &str) -> Option<String> {
+        self.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned())
+    }
+}
+
+impl Env for std::collections::HashMap<String, String> {
+    fn var(&self, name: &str) -> Option<String> {
+        self.get(name).filter(|v| !v.is_empty()).cloned()
+    }
+}
+
+fn parse<T: FromStr>(env: &dyn Env, name: &str) -> Result<Option<T>, ConfigError> {
+    match env.var(name) {
+        None => Ok(None),
+        Some(v) => v.trim().parse::<T>().map(Some).map_err(|_| ConfigError(format!("{name}: invalid value `{v}`"))),
+    }
+}
+
+fn millis(env: &dyn Env, name: &str, default_ms: u64) -> Result<Duration, ConfigError> {
+    Ok(Duration::from_millis(parse::<u64>(env, name)?.unwrap_or(default_ms)))
+}
+
+fn required(env: &dyn Env, name: &str) -> Result<String, ConfigError> {
+    env.var(name).ok_or_else(|| ConfigError(format!("{name} is required")))
+}
+
+fn list<T: FromStr>(env: &dyn Env, name: &str) -> Result<Option<Vec<T>>, ConfigError> {
+    match env.var(name) {
+        None => Ok(None),
+        Some(v) => v
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<T>().map_err(|_| ConfigError(format!("{name}: invalid value `{s}`"))))
+            .collect::<Result<Vec<T>, _>>()
+            .map(Some),
+    }
+}
+
+/// Listen addresses from `name`, or `address:port` of the given node
+/// address.
+fn listen(
+    env: &dyn Env,
+    name: &str,
+    address: Option<IpAddr>,
+    address_name: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, ConfigError> {
+    match list::<SocketAddr>(env, name)? {
+        Some(addrs) if !addrs.is_empty() => Ok(addrs),
+        _ => match address {
+            Some(ip) => Ok(vec![SocketAddr::new(ip, port)]),
+            None => Err(ConfigError(format!("{address_name} (or {name}) is required"))),
+        },
+    }
+}
+
+impl Config {
+    pub fn from_env(env: &dyn Env) -> Result<Self, ConfigError> {
+        const P: &str = "OXARIUM_HTTP_ROUTER_";
+        let name = |suffix: &str| format!("{P}{suffix}");
+
+        let control_plane_url: Uri = required(env, "OXARIUM_CONTROL_PLANE_URL")?
+            .parse()
+            .map_err(|_| ConfigError("OXARIUM_CONTROL_PLANE_URL: invalid URL".to_owned()))?;
+        if control_plane_url.scheme_str() != Some("https") || control_plane_url.host().is_none() {
+            return Err(ConfigError("OXARIUM_CONTROL_PLANE_URL must be an https:// URL".to_owned()));
+        }
+        let identity_dir =
+            PathBuf::from(env.var("OXARIUM_IDENTITY_DIR").unwrap_or_else(|| "/run/oxarium/identity".to_owned()));
+
+        let overlay: Option<IpAddr> = parse(env, "OXARIUM_OVERLAY_ADDRESS")?;
+        let advertise: Option<IpAddr> = parse(env, "OXARIUM_ADVERTISE_ADDRESS")?;
+        let https_listen = listen(env, &name("HTTPS_LISTEN"), advertise, "OXARIUM_ADVERTISE_ADDRESS", 443)?;
+        let http_listen = listen(env, &name("HTTP_LISTEN"), advertise, "OXARIUM_ADVERTISE_ADDRESS", 80)?;
+        let internal_listen = match parse::<SocketAddr>(env, &name("INTERNAL_LISTEN"))? {
+            Some(a) => a,
+            None => SocketAddr::new(
+                overlay.ok_or_else(|| {
+                    ConfigError(format!("OXARIUM_OVERLAY_ADDRESS (or {}) is required", name("INTERNAL_LISTEN")))
+                })?,
+                80,
+            ),
+        };
+        let health_listen =
+            parse::<SocketAddr>(env, &name("HEALTH_LISTEN"))?.unwrap_or(SocketAddr::from(([127, 0, 0, 1], 9480)));
+
+        let mut trusted_proxies = list::<Cidr>(env, &name("TRUSTED_PROXIES"))?.unwrap_or_default();
+        trusted_proxies.extend(list::<Cidr>(env, "TRUSTED_PROXIES")?.unwrap_or_default());
+
+        let log_level = match env.var(&name("LOG")).as_deref().unwrap_or("info") {
+            "error" => tracing::Level::ERROR,
+            "warn" => tracing::Level::WARN,
+            "info" => tracing::Level::INFO,
+            "debug" => tracing::Level::DEBUG,
+            "trace" => tracing::Level::TRACE,
+            other => return Err(ConfigError(format!("{}: unknown level `{other}`", name("LOG")))),
+        };
+        let log_json = match env.var(&name("LOG_FORMAT")).as_deref().unwrap_or("json") {
+            "json" => true,
+            "text" => false,
+            other => return Err(ConfigError(format!("{}: unknown format `{other}`", name("LOG_FORMAT")))),
+        };
+
+        let config = Self {
+            node_id: env.var("OXARIUM_NODE_ID").unwrap_or_default(),
+            instance_id: env.var("OXARIUM_INSTANCE_ID").unwrap_or_default(),
+            control_plane_url,
+            identity_dir,
+            https_listen,
+            http_listen,
+            internal_listen,
+            health_listen,
+            public_https_port: parse(env, &name("PUBLIC_HTTPS_PORT"))?.unwrap_or(443),
+            trusted_proxies,
+            max_client_connections: parse(env, &name("MAX_CLIENT_CONNECTIONS"))?.unwrap_or(20_000),
+            max_head_bytes: parse(env, &name("MAX_HEAD_BYTES"))?.unwrap_or(32 * 1024),
+            max_body_bytes: parse(env, &name("MAX_BODY_BYTES"))?.unwrap_or(100 << 20),
+            response_head_timeout: millis(env, &name("RESPONSE_HEAD_TIMEOUT_MS"), 60_000)?,
+            idle_stream_timeout: millis(env, &name("IDLE_STREAM_TIMEOUT_MS"), 300_000)?,
+            header_timeout: millis(env, &name("HEADER_TIMEOUT_MS"), 30_000)?,
+            tls_handshake_timeout: millis(env, &name("TLS_HANDSHAKE_TIMEOUT_MS"), 10_000)?,
+            h2_max_streams: parse(env, &name("H2_MAX_STREAMS"))?.unwrap_or(100),
+            upstream_connect_timeout: millis(env, &name("UPSTREAM_CONNECT_TIMEOUT_MS"), 2_000)?,
+            upstream_idle_timeout: millis(env, &name("UPSTREAM_IDLE_TIMEOUT_MS"), 30_000)?,
+            upstream_idle_per_addr: parse(env, &name("UPSTREAM_IDLE_PER_ADDRESS"))?.unwrap_or(32),
+            wake_hold: millis(env, &name("WAKE_HOLD_MS"), 10_000)?,
+            release_hold: millis(env, &name("RELEASE_HOLD_MS"), 30_000)?,
+            max_held: parse(env, &name("MAX_HELD"))?.unwrap_or(100),
+            wake_cache: millis(env, &name("WAKE_CACHE_MS"), 15_000)?,
+            retry_after_s: parse(env, &name("RETRY_AFTER_S"))?.unwrap_or(2),
+            report_interval: millis(env, &name("REPORT_INTERVAL_MS"), 10_000)?,
+            routes_wait_s: parse(env, &name("ROUTES_WAIT_S"))?.unwrap_or(55),
+            shutdown_grace: millis(env, &name("SHUTDOWN_GRACE_MS"), 10_000)?,
+            worker_threads: parse(env, &name("WORKER_THREADS"))?,
+            log_json,
+            log_level,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        const P: &str = "OXARIUM_HTTP_ROUTER_";
+        let positive = [
+            ("MAX_CLIENT_CONNECTIONS", self.max_client_connections),
+            ("H2_MAX_STREAMS", self.h2_max_streams as usize),
+            ("MAX_HELD", self.max_held),
+        ];
+        for (name, v) in positive {
+            if v == 0 {
+                return Err(ConfigError(format!("{P}{name} must be positive")));
+            }
+        }
+        // hyper's read buffer cannot be smaller than 8 KiB.
+        if self.max_head_bytes < 8 * 1024 || self.max_head_bytes > (1 << 20) {
+            return Err(ConfigError(format!("{P}MAX_HEAD_BYTES must be between 8 KiB and 1 MiB")));
+        }
+        let durations = [
+            ("RESPONSE_HEAD_TIMEOUT_MS", self.response_head_timeout),
+            ("IDLE_STREAM_TIMEOUT_MS", self.idle_stream_timeout),
+            ("HEADER_TIMEOUT_MS", self.header_timeout),
+            ("TLS_HANDSHAKE_TIMEOUT_MS", self.tls_handshake_timeout),
+            ("UPSTREAM_CONNECT_TIMEOUT_MS", self.upstream_connect_timeout),
+            ("REPORT_INTERVAL_MS", self.report_interval),
+        ];
+        for (name, d) in durations {
+            if d.is_zero() {
+                return Err(ConfigError(format!("{P}{name} must be positive")));
+            }
+        }
+        if self.routes_wait_s > 60 {
+            return Err(ConfigError(format!("{P}ROUTES_WAIT_S must be at most 60")));
+        }
+        if self.worker_threads == Some(0) {
+            return Err(ConfigError(format!("{P}WORKER_THREADS must be positive")));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_follow_the_contract() {
+        let env = [
+            ("OXARIUM_CONTROL_PLANE_URL", "https://cp.internal:8443"),
+            ("OXARIUM_OVERLAY_ADDRESS", "10.90.0.7"),
+            ("OXARIUM_ADVERTISE_ADDRESS", "203.0.113.5"),
+        ];
+        let c = Config::from_env(&env).unwrap();
+        assert_eq!(c.https_listen, vec!["203.0.113.5:443".parse().unwrap()]);
+        assert_eq!(c.http_listen, vec!["203.0.113.5:80".parse().unwrap()]);
+        assert_eq!(c.internal_listen, "10.90.0.7:80".parse().unwrap());
+        assert_eq!(c.health_listen, "127.0.0.1:9480".parse().unwrap());
+        assert_eq!(c.max_head_bytes, 32 * 1024);
+        assert_eq!(c.max_body_bytes, 100 << 20);
+        assert_eq!(c.response_head_timeout, Duration::from_secs(60));
+        assert_eq!(c.idle_stream_timeout, Duration::from_secs(300));
+        assert_eq!(c.max_client_connections, 20_000);
+        assert_eq!(c.upstream_idle_timeout, Duration::from_secs(30));
+        assert_eq!(c.wake_hold, Duration::from_secs(10));
+        assert_eq!(c.release_hold, Duration::from_secs(30));
+        assert_eq!(c.max_held, 100);
+        assert_eq!(c.retry_after_s, 2);
+        assert_eq!(c.report_interval, Duration::from_secs(10));
+        assert_eq!(c.identity_dir, PathBuf::from("/run/oxarium/identity"));
+        assert!(c.trusted_proxies.is_empty());
+    }
+
+    #[test]
+    fn requires_control_plane_and_addresses() {
+        assert!(Config::from_env(&[("OXARIUM_OVERLAY_ADDRESS", "10.90.0.7")]).is_err());
+        assert!(Config::from_env(&[("OXARIUM_CONTROL_PLANE_URL", "https://cp:8443")]).is_err());
+        assert!(
+            Config::from_env(&[
+                ("OXARIUM_CONTROL_PLANE_URL", "https://cp:8443"),
+                ("OXARIUM_ADVERTISE_ADDRESS", "203.0.113.5"),
+            ])
+            .is_err()
+        );
+        assert!(
+            Config::from_env(&[
+                ("OXARIUM_CONTROL_PLANE_URL", "http://cp:8443"),
+                ("OXARIUM_OVERLAY_ADDRESS", "10.90.0.7"),
+                ("OXARIUM_ADVERTISE_ADDRESS", "203.0.113.5"),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn overrides_and_validation() {
+        let env = [
+            ("OXARIUM_CONTROL_PLANE_URL", "https://127.0.0.1:1"),
+            ("OXARIUM_HTTP_ROUTER_HTTPS_LISTEN", "127.0.0.1:8443, [::1]:8443"),
+            ("OXARIUM_HTTP_ROUTER_HTTP_LISTEN", "127.0.0.1:8080"),
+            ("OXARIUM_HTTP_ROUTER_INTERNAL_LISTEN", "127.0.0.1:8081"),
+            ("OXARIUM_HTTP_ROUTER_TRUSTED_PROXIES", "173.245.48.0/20"),
+            ("TRUSTED_PROXIES", "2400:cb00::/32, 10.0.0.1"),
+            ("OXARIUM_HTTP_ROUTER_WAKE_HOLD_MS", "500"),
+        ];
+        let c = Config::from_env(&env).unwrap();
+        assert_eq!(c.https_listen.len(), 2);
+        assert_eq!(c.wake_hold, Duration::from_millis(500));
+        assert_eq!(c.trusted_proxies.len(), 3);
+        assert!(c.trusted_proxies[0].contains("173.245.50.1".parse().unwrap()));
+        assert!(c.trusted_proxies[0].contains("::ffff:173.245.50.1".parse().unwrap()));
+        assert!(!c.trusted_proxies[0].contains("173.245.64.1".parse().unwrap()));
+        assert!(c.trusted_proxies[1].contains("2400:cb00:1::1".parse().unwrap()));
+        assert!(c.trusted_proxies[2].contains("10.0.0.1".parse().unwrap()));
+        let bad = [
+            ("OXARIUM_CONTROL_PLANE_URL", "https://127.0.0.1:1"),
+            ("OXARIUM_OVERLAY_ADDRESS", "10.90.0.7"),
+            ("OXARIUM_ADVERTISE_ADDRESS", "203.0.113.5"),
+            ("OXARIUM_HTTP_ROUTER_MAX_HEAD_BYTES", "10"),
+        ];
+        assert!(Config::from_env(&bad).is_err());
+    }
+
+    #[test]
+    fn cidr_parsing() {
+        assert!("10.0.0.0/33".parse::<Cidr>().is_err());
+        assert!("nonsense".parse::<Cidr>().is_err());
+        let any: Cidr = "0.0.0.0/0".parse().unwrap();
+        assert!(any.contains("1.2.3.4".parse().unwrap()));
+        let v6: Cidr = "fd00::/8".parse().unwrap();
+        assert!(v6.contains("fd12::1".parse().unwrap()));
+        assert!(!v6.contains("10.0.0.1".parse().unwrap()));
+    }
+}

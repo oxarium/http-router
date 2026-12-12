@@ -1,0 +1,659 @@
+//! One request through the router: find the service, apply its limits,
+//! pick an upstream (waking or holding when there is none), forward the
+//! request and stream the answer back. `compute.md`, "The HTTP router".
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use http::header::HeaderValue;
+use http::{Method, Request, Response, StatusCode, Uri};
+use http_body::Body;
+use hyper::body::Incoming;
+use hyper::upgrade::OnUpgrade;
+use hyper_util::rt::TokioIo;
+use tokio::time::Instant;
+
+use crate::body::{ReqProgress, RespBody, Track, UpBody};
+use crate::headers::{self, Forwarding, RequestHost};
+use crate::io::{Counted, IdleStream};
+use crate::pages::{self, Reason};
+use crate::pool::Conn;
+use crate::router::Router;
+use crate::routes::{Service, ServiceStatus, Upstream, UpstreamState};
+use crate::stats::ServiceState;
+use crate::wake::WakeOutcome;
+
+/// Which listener a connection arrived on.
+pub enum Listener {
+    /// The public TLS listener; `sni` is the server name of the handshake.
+    Https { sni: Box<str> },
+    /// The overlay listener for `<service>.internal`.
+    Internal,
+}
+
+/// What is known about a client connection.
+pub struct ConnInfo {
+    pub peer: SocketAddr,
+    pub listener: Listener,
+}
+
+/// Pause between attempts to reach an agent whose wake call failed.
+const WAKE_RETRY_PAUSE: Duration = Duration::from_millis(250);
+
+/// Serves one request of the `https` or `internal` listener.
+pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Incoming>) -> Response<RespBody> {
+    let started = Instant::now();
+    let request_id = HeaderValue::from_bytes(&crate::rand::request_id()).unwrap_or(HeaderValue::from_static("-"));
+    let config = &router.config;
+    let refuse = |reason: Reason| pages::error(reason, Some(&request_id), config.retry_after_s);
+
+    let (parts, body) = request.into_parts();
+    if parts.method == Method::CONNECT || !headers::transfer_encoding_ok(&parts.headers) {
+        return refuse(Reason::BadRequest);
+    }
+    let Some(host) = headers::request_host(&parts) else {
+        return refuse(Reason::BadRequest);
+    };
+    let peer = conn.peer.ip().to_canonical();
+    let snapshot = router.routes.snapshot();
+    let (service, proto, trusted) = match &conn.listener {
+        Listener::Https { sni } => {
+            if host.name != **sni {
+                return refuse(Reason::Misdirected);
+            }
+            let Some(route) = snapshot.hosts.get(host.name.as_str()) else {
+                return refuse(Reason::UnknownHost);
+            };
+            if let Some(target) = &route.redirect_to {
+                return pages::redirect(&https_location(target, config.public_https_port, &parts.uri));
+            }
+            let Some(service) = &route.service else {
+                return refuse(Reason::NoUpstream);
+            };
+            let trusted = config.trusted_proxies.iter().chain(&snapshot.trusted_proxies).any(|net| net.contains(peer));
+            (service.clone(), "https", trusted)
+        }
+        Listener::Internal => {
+            let Some(environment) = snapshot.environment_of(peer) else {
+                return refuse(Reason::UnknownSource);
+            };
+            let Some(service) = snapshot.internal_service(environment, &host.name) else {
+                return refuse(Reason::UnknownHost);
+            };
+            (service.clone(), "http", false)
+        }
+    };
+    drop(snapshot);
+
+    let forwarding = Forwarding { peer, trusted, proto, host: &host.raw, request_id: &request_id };
+    let method = parts.method.clone();
+    let response = forward(router, service.clone(), parts, body, &forwarding, started).await;
+    tracing::debug!(
+        service = %service.id,
+        host = %host_for_log(&host),
+        %method,
+        status = response.status().as_u16(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        request_id = request_id.to_str().unwrap_or("-"),
+        "request"
+    );
+    response
+}
+
+fn host_for_log(host: &RequestHost) -> &str {
+    &host.name
+}
+
+/// `https://<host>[:port]<path and query>`.
+pub fn https_location(host: &str, port: u16, uri: &Uri) -> String {
+    let path = uri.path_and_query().map_or("/", |p| p.as_str());
+    let path = if path.starts_with('/') { path } else { "/" };
+    if port == 443 { format!("https://{host}{path}") } else { format!("https://{host}:{port}{path}") }
+}
+
+/// Serves one request of the `http` listener: ACME HTTP-01 answers, and a
+/// redirect to `https` for everything else.
+pub async fn handle_http(router: &Arc<Router>, request: Request<Incoming>) -> Response<RespBody> {
+    let (parts, _body) = request.into_parts();
+    let Some(host) = headers::request_host(&parts) else {
+        return pages::error(Reason::BadRequest, None, 0);
+    };
+    if let Some(token) = parts.uri.path().strip_prefix("/.well-known/acme-challenge/") {
+        let snapshot = router.routes.snapshot();
+        let read = parts.method == Method::GET || parts.method == Method::HEAD;
+        return match snapshot.challenge(token) {
+            Some(challenge) if read && *challenge.hostname == *host.name => {
+                let mut response = pages::text(StatusCode::OK, &challenge.key_authorization);
+                response
+                    .headers_mut()
+                    .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+                response
+            }
+            _ => pages::text(StatusCode::NOT_FOUND, "not found\n"),
+        };
+    }
+    pages::redirect(&https_location(&host.name, router.config.public_https_port, &parts.uri))
+}
+
+/// A request counted against the cap on held requests.
+struct Hold(Arc<ServiceState>);
+
+impl Hold {
+    fn begin(state: &Arc<ServiceState>, max: usize) -> Option<Self> {
+        let holding = state.holding.fetch_add(1, Ordering::AcqRel) + 1;
+        let hold = Self(state.clone());
+        if holding > max {
+            return None;
+        }
+        state.counters.held.fetch_add(1, Ordering::Relaxed);
+        Some(hold)
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.holding.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// What has happened to this request's upstreams so far.
+#[derive(Default)]
+struct Attempts {
+    /// Instances that failed and are not asked again.
+    failed: Vec<Box<str>>,
+    /// Instances the routes call `running` that refused the connection:
+    /// they may have gone to sleep since.
+    asleep: Vec<Box<str>>,
+    /// Instances this request has already woken.
+    woken: Vec<Box<str>>,
+    /// The one retry (`GET`/`HEAD`) has been used.
+    retried: bool,
+}
+
+enum Choice<'a> {
+    Send(SocketAddr, &'a Upstream),
+    Wake(&'a Upstream),
+    Hold,
+    None,
+}
+
+fn listed(list: &[Box<str>], upstream: &Upstream) -> bool {
+    list.iter().any(|id| *id == upstream.instance_id)
+}
+
+/// Picks what to do next for a request to `service`. `spread` allows
+/// another replica after a failure (only `GET`/`HEAD` are retried).
+fn choose<'a>(service: &'a Service, attempts: &Attempts, spread: bool, wake_cache: Duration) -> Choice<'a> {
+    let running = || service.upstreams.iter().filter(|u| u.state == UpstreamState::Running);
+
+    // 1. Round robin over the running replicas that have not failed.
+    if attempts.asleep.is_empty() && attempts.failed.is_empty() || spread {
+        let fresh: Vec<&Upstream> =
+            running().filter(|u| !listed(&attempts.failed, u) && !listed(&attempts.asleep, u)).collect();
+        if !fresh.is_empty() {
+            let turn = service.state.cursor.fetch_add(1, Ordering::Relaxed);
+            let upstream = fresh[turn % fresh.len()];
+            return Choice::Send(upstream.addr, upstream);
+        }
+    }
+
+    // 2. A sleeping instance: where a recent wake found it, or wake it now.
+    let sleeping = service
+        .upstreams
+        .iter()
+        .filter(|u| u.state == UpstreamState::Sleeping || listed(&attempts.asleep, u))
+        .filter(|u| !listed(&attempts.failed, u));
+    for upstream in sleeping {
+        if let Some(addr) = service.state.awake_addr(&upstream.instance_id, wake_cache) {
+            return Choice::Send(addr, upstream);
+        }
+        if upstream.wake.is_some() && !listed(&attempts.woken, upstream) {
+            return Choice::Wake(upstream);
+        }
+    }
+
+    // 3. The retry of a `GET`/`HEAD` when there is no other replica: the
+    //    same one, on a new connection.
+    if spread
+        && attempts.retried
+        && let Some(upstream) = running().find(|u| listed(&attempts.failed, u))
+    {
+        return Choice::Send(upstream.addr, upstream);
+    }
+
+    // 4. Nothing to send to: wait for new routes during a release.
+    if service.status == ServiceStatus::Releasing && attempts.failed.is_empty() {
+        return Choice::Hold;
+    }
+    Choice::None
+}
+
+/// Resolves when new routes arrive, or returns `false` at `deadline`.
+async fn routes_changed(rx: &mut tokio::sync::watch::Receiver<u64>, deadline: Instant) -> bool {
+    matches!(tokio::time::timeout_at(deadline, rx.changed()).await, Ok(Ok(())))
+}
+
+enum SendError {
+    /// The upstream refused, reset or answered garbage before a response
+    /// head.
+    Failed(String),
+    /// No response head within the limit.
+    HeadTimeout,
+}
+
+/// The parts of the upstream request that are the same for every attempt.
+struct UpstreamHead {
+    method: Method,
+    uri: Uri,
+    headers: http::HeaderMap,
+}
+
+impl UpstreamHead {
+    fn request(&self, body: UpBody) -> Request<UpBody> {
+        let mut request = Request::new(body);
+        *request.method_mut() = self.method.clone();
+        *request.uri_mut() = self.uri.clone();
+        *request.headers_mut() = self.headers.clone();
+        request
+    }
+}
+
+/// Sends `request` on `conn` and waits for the response head. The clock
+/// for the head starts when the request body has been sent completely.
+async fn send(
+    router: &Router,
+    mut conn: Conn,
+    mut request: Request<UpBody>,
+    progress: &ReqProgress,
+    head_timeout: Duration,
+) -> Result<(Response<Incoming>, Conn), SendError> {
+    loop {
+        let attempt = conn.sender.try_send_request(request);
+        let deadline = async {
+            progress.wait_done().await;
+            tokio::time::sleep(head_timeout).await;
+        };
+        tokio::select! {
+            result = attempt => match result {
+                Ok(response) => return Ok((response, conn)),
+                Err(mut error) => match error.take_message() {
+                    // A pooled connection the upstream closed in the
+                    // meantime: nothing was sent, use a new one.
+                    Some(unsent) if conn.reused => {
+                        conn = router.pool.connect(conn.addr).await.map_err(|e| SendError::Failed(e.to_string()))?;
+                        request = unsent;
+                    }
+                    _ => return Err(SendError::Failed(error.into_error().to_string())),
+                },
+            },
+            () = deadline => return Err(SendError::HeadTimeout),
+        }
+    }
+}
+
+/// Forwards a request to `service` and returns what goes back to the
+/// client.
+async fn forward(
+    router: &Arc<Router>,
+    mut service: Arc<Service>,
+    mut parts: http::request::Parts,
+    body: Incoming,
+    forwarding: &Forwarding<'_>,
+    started: Instant,
+) -> Response<RespBody> {
+    let config = &router.config;
+    let state = service.state.clone();
+    let counters = &state.counters;
+    counters.requests.fetch_add(1, Ordering::Relaxed);
+    counters.bytes_in.fetch_add(
+        headers::head_len(parts.method.as_str().len() + parts.uri.path().len() + 12, &parts.headers),
+        Ordering::Relaxed,
+    );
+    let mut track = Track::start(state.clone());
+
+    // Every answer the router gives itself goes through here.
+    let refuse = |reason: Reason| {
+        let response = pages::error(reason, Some(forwarding.request_id), config.retry_after_s);
+        counters.record_status(response.status().as_u16());
+        counters.latency.record(started.elapsed());
+        response
+    };
+    let shed = |reason: Reason| {
+        counters.shed.fetch_add(1, Ordering::Relaxed);
+        refuse(reason)
+    };
+
+    if service.status == ServiceStatus::Suspended {
+        return refuse(Reason::Suspended);
+    }
+    if let Some(max) = service.limits.max_requests
+        && state.in_flight.load(Ordering::Acquire) > max
+    {
+        return shed(Reason::TooManyRequests);
+    }
+    let max_body = service.limits.max_body_bytes.unwrap_or(config.max_body_bytes);
+    if body.size_hint().lower() > max_body {
+        return refuse(Reason::BodyTooLarge);
+    }
+    let head_timeout = service.limits.response_head_timeout.unwrap_or(config.response_head_timeout);
+
+    let mut client_upgrade =
+        if headers::wants_websocket(&parts) { parts.extensions.remove::<OnUpgrade>() } else { None };
+    let websocket = client_upgrade.is_some();
+    let has_body = !body.is_end_stream();
+    let mut body = Some(body);
+    // Only requests that are safe to send twice are retried.
+    let retryable = !has_body && (parts.method == Method::GET || parts.method == Method::HEAD);
+    let head = UpstreamHead {
+        method: parts.method.clone(),
+        uri: parts.uri.path_and_query().map_or(Uri::from_static("/"), |p| Uri::from(p.clone())),
+        headers: headers::upstream_headers(&parts.headers, forwarding, websocket),
+    };
+    drop(parts);
+
+    let mut attempts = Attempts::default();
+    let mut hold: Option<Hold> = None;
+    let mut led_wake = false;
+    let mut routes = router.routes.subscribe();
+
+    loop {
+        // ---- pick an upstream, waking or holding if there is none ----------
+        let (addr, upstream) = match choose(&service, &attempts, retryable, config.wake_cache) {
+            Choice::Send(addr, upstream) => (addr, upstream.clone()),
+            Choice::Wake(upstream) => {
+                let upstream = upstream.clone();
+                if hold.is_none() {
+                    match Hold::begin(&state, config.max_held) {
+                        Some(h) => hold = Some(h),
+                        None => return shed(Reason::TooManyRequests),
+                    }
+                }
+                let deadline = started + config.wake_hold;
+                match tokio::time::timeout_at(deadline, router.waker.wake(&upstream)).await {
+                    Err(_) => return refuse(Reason::WakingTimeout),
+                    Ok((WakeOutcome::Ready { addr, woke }, leader)) => {
+                        state.set_awake(&upstream.instance_id, addr);
+                        attempts.woken.push(upstream.instance_id.clone());
+                        led_wake |= leader && woke;
+                        (addr, upstream)
+                    }
+                    Ok((WakeOutcome::NotWakeable, _)) => {
+                        // The routes are stale (the instance was replaced
+                        // or stopped): new ones are on their way.
+                        if !routes_changed(&mut routes, deadline).await {
+                            return refuse(Reason::NoUpstream);
+                        }
+                        match router.routes.snapshot().services.get(&service.id) {
+                            Some(s) => service = s.clone(),
+                            None => return refuse(Reason::NoUpstream),
+                        }
+                        continue;
+                    }
+                    Ok((WakeOutcome::Failed(_), _)) => {
+                        if listed(&attempts.asleep, &upstream) {
+                            // The routes call it running and neither it nor
+                            // its agent answers: the node is gone, not asleep.
+                            attempts.failed.push(upstream.instance_id.clone());
+                            continue;
+                        }
+                        if Instant::now() + WAKE_RETRY_PAUSE >= deadline {
+                            return refuse(Reason::WakingTimeout);
+                        }
+                        tokio::time::sleep(WAKE_RETRY_PAUSE).await;
+                        continue;
+                    }
+                }
+            }
+            Choice::Hold => {
+                if hold.is_none() {
+                    match Hold::begin(&state, config.max_held) {
+                        Some(h) => hold = Some(h),
+                        None => return shed(Reason::TooManyRequests),
+                    }
+                }
+                if !routes_changed(&mut routes, started + config.release_hold).await {
+                    return refuse(Reason::NoUpstream);
+                }
+                match router.routes.snapshot().services.get(&service.id) {
+                    Some(s) => service = s.clone(),
+                    None => return refuse(Reason::NoUpstream),
+                }
+                if service.status == ServiceStatus::Suspended {
+                    return refuse(Reason::Suspended);
+                }
+                continue;
+            }
+            Choice::None => {
+                let reason = if attempts.failed.is_empty() { Reason::NoUpstream } else { Reason::UpstreamFailed };
+                return refuse(reason);
+            }
+        };
+
+        // ---- connect ---------------------------------------------------------
+        let conn = match router.pool.checkout(addr).await {
+            Some(conn) => conn,
+            None => match router.pool.connect(addr).await {
+                Ok(conn) => conn,
+                Err(error) => {
+                    tracing::debug!(service = %service.id, instance = %upstream.instance_id, %addr, %error, "upstream connect failed");
+                    state.forget_awake(&upstream.instance_id);
+                    // Nothing was sent. A wakeable instance that refuses
+                    // may have been put to sleep after the routes were
+                    // written: ask its agent before giving up on it.
+                    let may_sleep = upstream.wake.is_some()
+                        && !listed(&attempts.woken, &upstream)
+                        && !listed(&attempts.asleep, &upstream);
+                    if may_sleep {
+                        attempts.asleep.push(upstream.instance_id.clone());
+                    } else {
+                        attempts.failed.push(upstream.instance_id.clone());
+                    }
+                    if retryable && !attempts.retried {
+                        attempts.retried = true;
+                        continue;
+                    }
+                    if may_sleep {
+                        continue;
+                    }
+                    return refuse(Reason::UpstreamFailed);
+                }
+            },
+        };
+
+        // ---- send and wait for the response head -----------------------------
+        let (up_body, progress) = match body.take() {
+            Some(incoming) if has_body => UpBody::new(incoming, max_body, state.clone(), config.idle_stream_timeout),
+            Some(_) | None if !has_body => UpBody::empty(),
+            // The body went with an earlier attempt (never retried).
+            _ => return refuse(Reason::UpstreamFailed),
+        };
+        let (mut response, conn) = match send(router, conn, head.request(up_body), &progress, head_timeout).await {
+            Ok(sent) => sent,
+            Err(SendError::HeadTimeout) => {
+                tracing::debug!(service = %service.id, instance = %upstream.instance_id, "upstream response head timed out");
+                return refuse(Reason::UpstreamTimeout);
+            }
+            Err(SendError::Failed(error)) => {
+                if progress.too_large() {
+                    return refuse(Reason::BodyTooLarge);
+                }
+                if progress.client_failed() {
+                    return refuse(Reason::BadRequest);
+                }
+                tracing::debug!(service = %service.id, instance = %upstream.instance_id, %addr, %error, "upstream request failed");
+                state.forget_awake(&upstream.instance_id);
+                attempts.failed.push(upstream.instance_id.clone());
+                if retryable && !attempts.retried {
+                    attempts.retried = true;
+                    continue;
+                }
+                return refuse(Reason::UpstreamFailed);
+            }
+        };
+        drop(hold);
+
+        // ---- answer ----------------------------------------------------------
+        let status = response.status();
+        let switching = status == StatusCode::SWITCHING_PROTOCOLS;
+        if switching && !websocket {
+            // An upgrade nobody asked for cannot be relayed.
+            return refuse(Reason::UpstreamFailed);
+        }
+        if led_wake {
+            counters.record_wake(started.elapsed());
+        }
+        counters.record_status(status.as_u16());
+        counters.latency.record(started.elapsed());
+
+        let upstream_upgrade = if switching { Some(hyper::upgrade::on(&mut response)) } else { None };
+        let (response_parts, incoming) = response.into_parts();
+        let mut response_headers = response_parts.headers;
+        headers::strip_response_headers(&mut response_headers, switching);
+        track.add_bytes_out(headers::head_len(15, &response_headers));
+
+        let body = match (upstream_upgrade, client_upgrade.take()) {
+            (Some(upstream_side), Some(client_side)) => {
+                let idle = config.idle_stream_timeout;
+                tokio::spawn(tunnel(client_side, upstream_side, track, idle));
+                RespBody::Empty
+            }
+            _ => {
+                // A connection that was offered an upgrade is not reused.
+                let pool = (!websocket).then(|| router.pool.clone());
+                RespBody::streamed(incoming, track, conn, pool, progress, config.idle_stream_timeout)
+            }
+        };
+        let mut out = Response::new(body);
+        *out.status_mut() = status;
+        *out.headers_mut() = response_headers;
+        return out;
+    }
+}
+
+/// Relays an upgraded (WebSocket) connection until either side closes or
+/// nothing has moved for the idle timeout.
+async fn tunnel(client: OnUpgrade, upstream: OnUpgrade, track: Track, idle: Duration) {
+    let (client, upstream) = match tokio::try_join!(client, upstream) {
+        Ok(pair) => pair,
+        Err(error) => {
+            tracing::debug!(%error, "upgrade failed");
+            return;
+        }
+    };
+    // The client side already runs over the connection's idle timeout.
+    let mut client = TokioIo::new(client);
+    let mut upstream = IdleStream::new(Counted::new(TokioIo::new(upstream), track.state().clone()), idle);
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    drop(track);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::{Snapshot, parse_snapshot};
+    use crate::stats::ServiceRegistry;
+
+    fn service(status: &str, upstreams: serde_json::Value) -> Arc<Service> {
+        let json = serde_json::json!({
+            "generation": 1,
+            "services": [ { "id": "s", "environment_id": "e", "name": "web", "status": status, "port": 80,
+                            "upstreams": upstreams } ]
+        });
+        let registry = ServiceRegistry::default();
+        let (snapshot, skipped) = parse_snapshot(json.to_string().as_bytes(), &Snapshot::default(), &registry).unwrap();
+        assert!(skipped.0.is_empty(), "{skipped:?}");
+        snapshot.services["s"].clone()
+    }
+
+    fn up(id: &str, last: u8, state: &str) -> serde_json::Value {
+        serde_json::json!({ "instance_id": id, "node_id": "n", "address": format!("10.96.0.{last}"), "state": state,
+                            "wake_url": format!("https://10.90.0.1:8491/node/v1/instances/{id}/wake") })
+    }
+
+    const CACHE: Duration = Duration::from_secs(15);
+
+    fn sent_to(choice: Choice<'_>) -> String {
+        match choice {
+            Choice::Send(_, u) => format!("send:{}", u.instance_id),
+            Choice::Wake(u) => format!("wake:{}", u.instance_id),
+            Choice::Hold => "hold".to_owned(),
+            Choice::None => "none".to_owned(),
+        }
+    }
+
+    #[test]
+    fn round_robin_skips_sleeping_and_draining() {
+        let s = service(
+            "active",
+            serde_json::json!([
+                up("a", 1, "running"),
+                up("b", 2, "sleeping"),
+                up("c", 3, "draining"),
+                up("d", 4, "running")
+            ]),
+        );
+        let attempts = Attempts::default();
+        let picks: Vec<String> = (0..4).map(|_| sent_to(choose(&s, &attempts, true, CACHE))).collect();
+        assert_eq!(picks, ["send:a", "send:d", "send:a", "send:d"]);
+    }
+
+    #[test]
+    fn sleeping_is_woken_only_without_a_running_replica() {
+        let s = service("active", serde_json::json!([up("a", 1, "sleeping"), up("b", 2, "draining")]));
+        let mut attempts = Attempts::default();
+        assert_eq!(sent_to(choose(&s, &attempts, false, CACHE)), "wake:a");
+        // Once woken, the cached address is used without another wake.
+        s.state.set_awake("a", "10.96.0.1:80".parse().unwrap());
+        attempts.woken.push("a".into());
+        assert_eq!(sent_to(choose(&s, &attempts, false, CACHE)), "send:a");
+        assert_eq!(sent_to(choose(&s, &Attempts::default(), false, CACHE)), "send:a");
+        // The cache is not trusted forever.
+        assert_eq!(sent_to(choose(&s, &Attempts::default(), false, Duration::ZERO)), "wake:a");
+        // Woken, then failed: nothing left.
+        s.state.forget_awake("a");
+        attempts.failed.push("a".into());
+        assert_eq!(sent_to(choose(&s, &attempts, false, CACHE)), "none");
+    }
+
+    #[test]
+    fn retries_prefer_another_replica() {
+        let s = service("active", serde_json::json!([up("a", 1, "running"), up("b", 2, "running")]));
+        let mut attempts = Attempts { retried: true, ..Attempts::default() };
+        attempts.failed.push("a".into());
+        assert_eq!(sent_to(choose(&s, &attempts, true, CACHE)), "send:b");
+        // Not a retryable request: no other replica.
+        assert_eq!(sent_to(choose(&s, &attempts, false, CACHE)), "none");
+
+        let single = service("active", serde_json::json!([up("a", 1, "running")]));
+        assert_eq!(sent_to(choose(&single, &attempts, true, CACHE)), "send:a");
+    }
+
+    #[test]
+    fn a_running_instance_that_refuses_is_asked_to_wake() {
+        let s = service("active", serde_json::json!([up("a", 1, "running")]));
+        let mut attempts = Attempts::default();
+        attempts.asleep.push("a".into());
+        assert_eq!(sent_to(choose(&s, &attempts, false, CACHE)), "wake:a");
+        attempts.woken.push("a".into());
+        assert_eq!(sent_to(choose(&s, &attempts, false, CACHE)), "none");
+    }
+
+    #[test]
+    fn releasing_holds_and_active_does_not() {
+        let none = serde_json::json!([]);
+        assert_eq!(sent_to(choose(&service("releasing", none.clone()), &Attempts::default(), true, CACHE)), "hold");
+        assert_eq!(sent_to(choose(&service("active", none), &Attempts::default(), true, CACHE)), "none");
+        let draining = serde_json::json!([up("a", 1, "draining")]);
+        assert_eq!(sent_to(choose(&service("releasing", draining), &Attempts::default(), true, CACHE)), "hold");
+    }
+
+    #[test]
+    fn locations() {
+        let uri: Uri = "/a/b?c=d".parse().unwrap();
+        assert_eq!(https_location("example.com", 443, &uri), "https://example.com/a/b?c=d");
+        assert_eq!(https_location("example.com", 8443, &uri), "https://example.com:8443/a/b?c=d");
+        assert_eq!(https_location("example.com", 443, &Uri::from_static("*")), "https://example.com/");
+    }
+}
