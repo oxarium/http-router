@@ -1,0 +1,213 @@
+//! Builders for routes snapshots in the wire format of
+//! `fleet-protocol.md` ("HTTP router endpoints").
+
+use std::net::SocketAddr;
+
+use serde_json::{Value, json};
+
+use crate::pki::Leaf;
+
+#[derive(Clone, Debug)]
+pub struct UpstreamSpec {
+    pub instance_id: String,
+    pub node_id: String,
+    pub addr: SocketAddr,
+    pub state: &'static str,
+    pub wake_url: Option<String>,
+}
+
+impl UpstreamSpec {
+    pub fn running(instance_id: &str, addr: SocketAddr) -> Self {
+        Self { instance_id: instance_id.into(), node_id: "node-1".into(), addr, state: "running", wake_url: None }
+    }
+
+    pub fn sleeping(instance_id: &str, node_id: &str, addr: SocketAddr, wake_url: String) -> Self {
+        Self {
+            instance_id: instance_id.into(),
+            node_id: node_id.into(),
+            addr,
+            state: "sleeping",
+            wake_url: Some(wake_url),
+        }
+    }
+
+    pub fn state(mut self, state: &'static str) -> Self {
+        self.state = state;
+        self
+    }
+
+    pub fn wake(mut self, node_id: &str, wake_url: String) -> Self {
+        self.node_id = node_id.into();
+        self.wake_url = Some(wake_url);
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ServiceSpec {
+    pub id: String,
+    pub environment_id: String,
+    pub name: String,
+    pub status: &'static str,
+    pub max_requests: Option<u64>,
+    pub max_body_bytes: Option<u64>,
+    pub response_head_timeout_s: Option<u64>,
+    pub upstreams: Vec<UpstreamSpec>,
+}
+
+impl ServiceSpec {
+    /// An `active` service named `name` in `environment_id`, with the
+    /// contract's limits of a free service.
+    pub fn new(id: &str, environment_id: &str, name: &str) -> Self {
+        Self {
+            id: id.into(),
+            environment_id: environment_id.into(),
+            name: name.into(),
+            status: "active",
+            max_requests: Some(200),
+            max_body_bytes: Some(100 << 20),
+            response_head_timeout_s: Some(60),
+            upstreams: Vec::new(),
+        }
+    }
+
+    pub fn upstream(mut self, upstream: UpstreamSpec) -> Self {
+        self.upstreams.push(upstream);
+        self
+    }
+
+    pub fn status(mut self, status: &'static str) -> Self {
+        self.status = status;
+        self
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "environment_id": self.environment_id,
+            "name": self.name,
+            "status": self.status,
+            "internal_name": format!("{}.internal", self.name),
+            "port": self.upstreams.first().map_or(8080, |u| u.addr.port()),
+            "limits": {
+                "max_requests": self.max_requests,
+                "max_body_bytes": self.max_body_bytes,
+                "response_head_timeout_s": self.response_head_timeout_s,
+            },
+            "upstreams": self.upstreams.iter().map(|u| json!({
+                "instance_id": u.instance_id,
+                "node_id": u.node_id,
+                "address": u.addr.ip().to_string(),
+                "port": u.addr.port(),
+                "state": u.state,
+                "wake_url": u.wake_url,
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HostSpec {
+    pub hostname: String,
+    pub service_id: String,
+    pub certificate_id: Option<String>,
+    pub redirect_to: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct CertSpec {
+    pub id: String,
+    pub names: Vec<String>,
+    pub chain_pem: String,
+    pub key_pem: String,
+}
+
+impl CertSpec {
+    pub fn new(id: &str, names: &[&str], leaf: &Leaf) -> Self {
+        Self {
+            id: id.into(),
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+            chain_pem: leaf.cert_pem.clone(),
+            key_pem: leaf.key_pem.clone(),
+        }
+    }
+}
+
+/// Everything a snapshot carries except its generation.
+#[derive(Clone, Default)]
+pub struct RoutesSpec {
+    pub trusted_proxies: Vec<String>,
+    pub certificates: Vec<CertSpec>,
+    /// `(hostname, token, key_authorization)`.
+    pub acme_challenges: Vec<(String, String, String)>,
+    pub hosts: Vec<HostSpec>,
+    pub services: Vec<ServiceSpec>,
+    /// `(environment id, instance addresses)`.
+    pub environments: Vec<(String, Vec<String>)>,
+}
+
+impl RoutesSpec {
+    /// Adds or replaces a service.
+    pub fn service(&mut self, service: ServiceSpec) -> &mut Self {
+        self.services.retain(|s| s.id != service.id);
+        self.services.push(service);
+        self
+    }
+
+    pub fn service_mut(&mut self, id: &str) -> &mut ServiceSpec {
+        self.services.iter_mut().find(|s| s.id == id).expect("service in the spec")
+    }
+
+    /// Adds or replaces a host.
+    pub fn host(&mut self, hostname: &str, service_id: &str, certificate_id: Option<&str>) -> &mut Self {
+        self.hosts.retain(|h| h.hostname != hostname);
+        self.hosts.push(HostSpec {
+            hostname: hostname.into(),
+            service_id: service_id.into(),
+            certificate_id: certificate_id.map(str::to_owned),
+            redirect_to: None,
+        });
+        self
+    }
+
+    /// Adds or replaces a certificate.
+    pub fn certificate(&mut self, certificate: CertSpec) -> &mut Self {
+        self.certificates.retain(|c| c.id != certificate.id);
+        self.certificates.push(certificate);
+        self
+    }
+
+    pub fn environment(&mut self, id: &str, sources: &[&str]) -> &mut Self {
+        self.environments.retain(|(e, _)| e != id);
+        self.environments.push((id.into(), sources.iter().map(|s| (*s).to_owned()).collect()));
+        self
+    }
+
+    pub fn to_json(&self, generation: u64) -> Value {
+        json!({
+            "generation": generation,
+            "apps_domain": "apps.oxarium.test",
+            "trusted_proxies": self.trusted_proxies,
+            "certificates": self.certificates.iter().map(|c| json!({
+                "id": c.id,
+                "names": c.names,
+                "chain_pem": c.chain_pem,
+                "key_pem": c.key_pem,
+                "not_after": "2027-03-01T00:00:00Z",
+            })).collect::<Vec<_>>(),
+            "acme_challenges": self.acme_challenges.iter().map(|(hostname, token, key_authorization)| json!({
+                "hostname": hostname, "token": token, "key_authorization": key_authorization,
+            })).collect::<Vec<_>>(),
+            "hosts": self.hosts.iter().map(|h| json!({
+                "hostname": h.hostname,
+                "service_id": h.service_id,
+                "certificate_id": h.certificate_id,
+                "redirect_to": h.redirect_to,
+            })).collect::<Vec<_>>(),
+            "services": self.services.iter().map(ServiceSpec::to_json).collect::<Vec<_>>(),
+            "environments": self.environments.iter().map(|(id, sources)| json!({
+                "id": id, "sources": sources,
+            })).collect::<Vec<_>>(),
+        })
+    }
+}

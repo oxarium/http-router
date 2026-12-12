@@ -1,0 +1,38 @@
+[package]
+name = "oxarium-http-router-testkit"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Test fixtures for oxarium-http-router: test PKI, fake control plane, fake agent, upstream servers, HTTP clients, load test"
+
+[[bin]]
+name = "loadtest"
+path = "src/bin/loadtest.rs"
+
+[dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "process", "signal", "fs"] }
+bytes = "1.12.2"
+http = "1.6.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", default-features = false, features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring", "pem"] }
+ring = "0.17.14"
+data-encoding = { version = "2.11.1", default-features = false, features = ["alloc"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+x509-parser = { version = "0.18.1", default-features = false }
+
+# Test code: panicking on broken fixtures is the intended behaviour.
+[lints.rust]
+unsafe_code = "forbid"
+# ring has no post-quantum key exchange; irrelevant for test fixtures.
+deprecated = "allow"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
