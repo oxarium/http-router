@@ -16,6 +16,7 @@ use hyper_util::rt::TokioIo;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use crate::analytics::{self, Reserved};
 use crate::body::{ReqProgress, RespBody, Track, UpBody};
 use crate::headers::{self, Forwarding, RequestHost};
 use crate::io::{Counted, EofSignal, IdleStream};
@@ -86,6 +87,14 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
                 return refuse(Reason::NoUpstream);
             };
             let trusted = config.trusted_proxies.iter().chain(&snapshot.trusted_proxies).any(|net| net.contains(peer));
+            // The analytics paths of a collecting service never reach the app.
+            if service.analytics.is_some()
+                && let Some(kind) = analytics::reserved(parts.uri.path())
+            {
+                let (service, salt) = (service.clone(), snapshot.analytics_salt.clone());
+                drop(snapshot);
+                return collect(router, &service, salt.as_deref(), kind, parts, body, &host.name, peer, trusted).await;
+            }
             let prefix = path_route.map(|p| p.header.clone());
             let cookie_domain = if route.under_apps_domain { snapshot.apps_domain.clone() } else { None };
             (service.clone(), "https", trusted, prefix, cookie_domain)
@@ -116,6 +125,53 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
         "request"
     );
     response
+}
+
+/// Answers `/_oxarium/a.js` and `/_oxarium/e` for a service that collects
+/// analytics (`contract/insights.md`, "Collection"). An event that is not
+/// kept is still answered `202`.
+#[allow(clippy::too_many_arguments)]
+async fn collect(
+    router: &Router,
+    service: &Service,
+    salt: Option<&analytics::Salt>,
+    kind: Reserved,
+    parts: http::request::Parts,
+    body: Incoming,
+    host: &str,
+    peer: std::net::IpAddr,
+    trusted: bool,
+) -> Response<RespBody> {
+    let Some(collect) = &service.analytics else {
+        return analytics::bad_request();
+    };
+    if kind == Reserved::Script {
+        return analytics::script(&parts.method);
+    }
+    let Some(bytes) = analytics::read_event(&parts.method, &parts.headers, body).await else {
+        return analytics::bad_request();
+    };
+    let user_agent = parts.headers.get(http::header::USER_AGENT).map_or(&b""[..], HeaderValue::as_bytes);
+    let address = analytics::client_address(&parts.headers, peer, trusted);
+    let now = analytics::now_secs();
+    let dropped = if analytics::is_bot(user_agent) {
+        Some(analytics::Dropped::Bot)
+    } else if !analytics::same_origin(&parts.headers, host) {
+        Some(analytics::Dropped::Origin)
+    } else if !router.analytics_limit.allow(&service.id, address, now) {
+        Some(analytics::Dropped::Limit)
+    } else {
+        let visitor = salt.map(|s| analytics::visitor(s, &collect.project_id, address, user_agent));
+        analytics::event(&bytes, collect, visitor, now)
+            .and_then(|event| {
+                service.state.analytics.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(event)
+            })
+            .err()
+    };
+    if let Some(reason) = dropped {
+        tracing::trace!(service = %service.id, ?reason, "analytics event dropped");
+    }
+    analytics::accepted()
 }
 
 fn host_for_log(host: &RequestHost) -> &str {

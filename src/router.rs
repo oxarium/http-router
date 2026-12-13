@@ -7,6 +7,7 @@ use std::time::Duration;
 use rustls::ServerConfig;
 use tokio::sync::watch;
 
+use crate::analytics::Limiter;
 use crate::config::Config;
 use crate::identity::IdentityStore;
 use crate::pool::Pool;
@@ -21,6 +22,8 @@ pub struct Router {
     pub waker: Arc<Waker>,
     pub pool: Arc<Pool>,
     pub services: ServiceRegistry,
+    /// Analytics events per client address and service this minute.
+    pub analytics_limit: Limiter,
     /// TLS configuration of the `https` listener; certificates come from
     /// the current snapshot at every handshake.
     pub tls: Arc<ServerConfig>,
@@ -45,6 +48,7 @@ impl Router {
             identity,
             pool: Arc::new(pool),
             services: ServiceRegistry::default(),
+            analytics_limit: Limiter::default(),
             tls: Arc::new(tls),
             connections: AtomicUsize::new(0),
             shutdown,
