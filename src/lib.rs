@@ -8,6 +8,7 @@
 //! per-service statistics. Routes and certificates come from the control
 //! plane and live in memory only.
 
+pub mod analytics;
 pub mod body;
 pub mod config;
 pub mod cpclient;

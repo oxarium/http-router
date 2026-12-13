@@ -1,0 +1,1017 @@
+//! Web analytics collection (`contract/insights.md`, "Collection";
+//! `fleet-protocol.md`, the routes' `analytics` and the report's
+//! `services[].analytics[]`).
+//!
+//! For a service whose snapshot entry has `analytics`, the router answers
+//! two reserved paths on its hostnames itself: `GET /_oxarium/a.js` (the
+//! script, compiled in) and `POST /_oxarium/e` (one event). An event is
+//! checked, gets the visitor hash and its arrival time, and waits in the
+//! service's [`Buffer`] for the next report.
+//!
+//! Costs: a request to any other path pays one length-and-prefix check.
+//! An event costs its body (≤ 2 KiB) and the event itself. Memory is
+//! bounded: a buffer holds at most [`MAX_EVENTS`] events (beyond that every
+//! n-th event is kept with a weight), and the per-address limit table holds
+//! at most [`LIMIT_TABLE_CAP`] entries.
+
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::net::IpAddr;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use http::header::{self, HeaderMap, HeaderValue};
+use http::{Method, Response, StatusCode};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use serde::{Deserialize, Serialize, Serializer};
+use zeroize::Zeroizing;
+
+use crate::body::RespBody;
+
+/// The script, as built by the sdk repository (`assets/a.js.pin` says from
+/// which commit; `scripts/sync-analytics-script.sh` updates it).
+pub const SCRIPT: &[u8] = include_bytes!("../assets/a.js");
+const SCRIPT_PIN: &str = include_str!("../assets/a.js.pin");
+
+pub const SCRIPT_PATH: &str = "/_oxarium/a.js";
+pub const EVENT_PATH: &str = "/_oxarium/e";
+
+/// Largest event body.
+pub const MAX_EVENT_BYTES: usize = 2048;
+/// Events per service per report (`fleet-protocol.md`).
+pub const MAX_EVENTS: usize = 2000;
+/// Largest weight of one event in a report.
+pub const MAX_WEIGHT: u32 = 10_000;
+/// Events per minute per client address per service.
+pub const PER_ADDRESS_PER_MINUTE: u16 = 60;
+/// Entries of the per-address limit table (one per address and service
+/// seen in the current minute).
+pub const LIMIT_TABLE_CAP: usize = 50_000;
+/// How long the client may take to send an event body.
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One of the two reserved paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reserved {
+    Script,
+    Event,
+}
+
+/// The reserved path `path` names, if any. Cheap: most paths fail the
+/// first comparison.
+pub fn reserved(path: &str) -> Option<Reserved> {
+    if !path.starts_with("/_oxarium/") {
+        return None;
+    }
+    match path {
+        SCRIPT_PATH => Some(Reserved::Script),
+        EVENT_PATH => Some(Reserved::Event),
+        _ => None,
+    }
+}
+
+// ---- the snapshot's parts -----------------------------------------------------
+
+/// The day's salt of visitor hashes (the routes' `analytics`). A secret:
+/// wiped on drop, never logged.
+pub struct Salt {
+    pub day: Box<str>,
+    bytes: Zeroizing<[u8; 32]>,
+}
+
+impl std::fmt::Debug for Salt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Salt").field("day", &self.day).finish_non_exhaustive()
+    }
+}
+
+impl Salt {
+    /// `salt` is base64 (standard alphabet, padded) of 32 bytes.
+    pub fn parse(day: &str, salt: &str) -> Option<Self> {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        if base64_decode(salt.as_bytes(), &mut bytes[..])? != 32 {
+            return None;
+        }
+        let day_ok = day.len() == 10
+            && day.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() });
+        day_ok.then(|| Self { day: day.into(), bytes })
+    }
+}
+
+/// Decodes standard, padded base64 into `out`; returns the decoded length.
+/// `None` for anything malformed or too long for `out`.
+fn base64_decode(input: &[u8], out: &mut [u8]) -> Option<usize> {
+    fn value(c: u8) -> Option<u32> {
+        Some(u32::from(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        }))
+    }
+    if input.is_empty() || !input.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut n = 0;
+    let chunks = input.len() / 4;
+    for (i, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
+        let last = i + 1 == chunks;
+        let pad = match (chunk[2], chunk[3]) {
+            (b'=', b'=') if last => 2,
+            (_, b'=') if last => 1,
+            _ => 0,
+        };
+        let mut acc = 0u32;
+        for &c in &chunk[..4 - pad] {
+            acc = (acc << 6) | value(c)?;
+        }
+        acc <<= 6 * pad as u32;
+        let bytes = [(acc >> 16) as u8, (acc >> 8) as u8, acc as u8];
+        let take = 3 - pad;
+        out.get_mut(n..n + take)?.copy_from_slice(&bytes[..take]);
+        n += take;
+    }
+    Some(n)
+}
+
+/// An `excluded_paths` rule: an exact path, or a prefix when it ends in `*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Exclusion {
+    Exact(Box<str>),
+    Prefix(Box<str>),
+}
+
+impl Exclusion {
+    /// The settings' rules: starts with `/`, ≤ 200 characters, no control
+    /// characters, `*` only last.
+    pub fn parse(rule: &str) -> Option<Self> {
+        if !rule.starts_with('/') || rule.chars().count() > 200 || rule.chars().any(char::is_control) {
+            return None;
+        }
+        match rule.strip_suffix('*') {
+            Some(prefix) if !prefix.contains('*') => Some(Self::Prefix(prefix.into())),
+            Some(_) => None,
+            None if rule.contains('*') => None,
+            None => Some(Self::Exact(rule.into())),
+        }
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        match self {
+            Self::Exact(p) => **p == *path,
+            Self::Prefix(p) => path.starts_with(&**p),
+        }
+    }
+}
+
+/// What a service's snapshot entry says about collection
+/// (`services[].analytics`).
+#[derive(Debug)]
+pub struct Collect {
+    /// Goes into the visitor hash.
+    pub project_id: Box<str>,
+    /// Page views on these paths are not sent (the control plane drops them
+    /// too; a control plane that does not send the rules loses nothing).
+    pub excluded: Box<[Exclusion]>,
+}
+
+impl Collect {
+    pub fn excludes(&self, path: &str) -> bool {
+        self.excluded.iter().any(|rule| rule.matches(path))
+    }
+}
+
+// ---- events -------------------------------------------------------------------
+
+/// The 64 bits of a visitor hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Visitor(pub u64);
+
+impl Serialize for Visitor {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut hex = [0u8; 16];
+        let digits = b"0123456789abcdef";
+        for (i, out) in hex.iter_mut().enumerate() {
+            *out = digits[((self.0 >> (60 - 4 * i)) & 0xf) as usize];
+        }
+        s.serialize_str(std::str::from_utf8(&hex).unwrap_or_default())
+    }
+}
+
+/// Seconds since the epoch, sent as RFC 3339 (UTC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct At(pub u64);
+
+impl Serialize for At {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&rfc3339(self.0))
+    }
+}
+
+/// `2026-12-13T08:15:00Z` for seconds since the epoch.
+pub fn rfc3339(secs: u64) -> String {
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    // Civil from days (Howard Hinnant's algorithm), for dates after 1970.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// One event of a report (`services[].analytics[]`). A page view leaves
+/// `name` out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Event {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub referrer: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utm_source: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utm_medium: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utm_campaign: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visitor: Option<Visitor>,
+    pub at: At,
+    #[serde(skip_serializing_if = "is_one")]
+    pub weight: u32,
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
+/// What the script sends.
+#[derive(Deserialize)]
+struct RawEvent {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    referrer: Option<String>,
+    #[serde(default)]
+    utm_source: Option<String>,
+    #[serde(default)]
+    utm_medium: Option<String>,
+    #[serde(default)]
+    utm_campaign: Option<String>,
+}
+
+/// Why an event was not kept (debug logs only; the client always gets
+/// `202`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dropped {
+    Bot,
+    Origin,
+    Limit,
+    Invalid,
+    Excluded,
+    Full,
+}
+
+/// A custom event name: `^[a-z][a-z0-9_]{0,39}$`.
+fn valid_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 40
+        && b[0].is_ascii_lowercase()
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+/// A UTM value: ≤ 60 characters, otherwise left out.
+fn utm(value: Option<String>) -> Option<Box<str>> {
+    value.filter(|v| !v.is_empty() && v.chars().count() <= 60 && !v.chars().any(char::is_control)).map(Into::into)
+}
+
+/// Checks a script event and makes the report's event of it.
+pub fn event(body: &[u8], collect: &Collect, visitor: Option<Visitor>, at: u64) -> Result<Event, Dropped> {
+    let raw: RawEvent = serde_json::from_slice(body).map_err(|_| Dropped::Invalid)?;
+    let name = match raw.name.as_deref() {
+        None | Some("pageview") => None,
+        Some(n) if valid_name(n) => Some(Box::<str>::from(n)),
+        Some(_) => return Err(Dropped::Invalid),
+    };
+    let path = match name {
+        // Path only: query and fragment removed.
+        None => {
+            let full = raw.path.ok_or(Dropped::Invalid)?;
+            let path = full.split(['?', '#']).next().unwrap_or_default();
+            if !path.starts_with('/') || path.chars().count() > 200 || path.chars().any(char::is_control) {
+                return Err(Dropped::Invalid);
+            }
+            if collect.excludes(path) {
+                return Err(Dropped::Excluded);
+            }
+            Some(Box::<str>::from(path))
+        }
+        Some(_) => None,
+    };
+    let referrer = raw.referrer.as_deref().and_then(source).filter(|r| r.chars().count() <= 200).map(Into::into);
+    Ok(Event {
+        name,
+        path,
+        referrer,
+        utm_source: utm(raw.utm_source),
+        utm_medium: utm(raw.utm_medium),
+        utm_campaign: utm(raw.utm_campaign),
+        visitor,
+        at: At(at),
+        weight: 1,
+    })
+}
+
+/// Referrer hosts and the source each counts as. A host matches an entry
+/// when it is the entry or ends in `.<entry>`; `google.` entries match any
+/// Google country domain.
+const SOURCES: &[(&str, &str)] = &[
+    ("t.co", "x"),
+    ("twitter.com", "x"),
+    ("x.com", "x"),
+    ("facebook.com", "facebook"),
+    ("fb.com", "facebook"),
+    ("fb.me", "facebook"),
+    ("instagram.com", "instagram"),
+    ("threads.net", "threads"),
+    ("threads.com", "threads"),
+    ("linkedin.com", "linkedin"),
+    ("lnkd.in", "linkedin"),
+    ("youtube.com", "youtube"),
+    ("youtu.be", "youtube"),
+    ("tiktok.com", "tiktok"),
+    ("reddit.com", "reddit"),
+    ("pinterest.com", "pinterest"),
+    ("wa.me", "whatsapp"),
+    ("whatsapp.com", "whatsapp"),
+    ("t.me", "telegram"),
+    ("telegram.org", "telegram"),
+    ("line.me", "line"),
+    ("github.com", "github"),
+    ("news.ycombinator.com", "hacker news"),
+    ("bing.com", "bing"),
+    ("duckduckgo.com", "duckduckgo"),
+    ("yahoo.com", "yahoo"),
+    ("yandex.ru", "yandex"),
+    ("yandex.com", "yandex"),
+    ("baidu.com", "baidu"),
+    ("ecosia.org", "ecosia"),
+    ("chatgpt.com", "chatgpt"),
+    ("chat.openai.com", "chatgpt"),
+    ("perplexity.ai", "perplexity"),
+    ("tokopedia.com", "tokopedia"),
+    ("shopee.co.id", "shopee"),
+];
+
+/// The source a referrer host counts as: a listed name, otherwise the host
+/// (lowercase, without `www.` and port). `None` for an empty or malformed
+/// host.
+pub fn source(referrer: &str) -> Option<String> {
+    let host = referrer.trim();
+    let host =
+        host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h);
+    if host.is_empty() || host.len() > 253 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").map(str::to_owned).unwrap_or(host);
+    let under = |entry: &str| host == entry || host.ends_with(&format!(".{entry}"));
+    // `google.com`, `google.co.id`, `www.google.de`: any label `google` followed by a public suffix.
+    if host.split('.').next() == Some("google") || host.contains(".google.") {
+        return Some("google".to_owned());
+    }
+    for (entry, name) in SOURCES {
+        if under(entry) {
+            return Some((*name).to_owned());
+        }
+    }
+    Some(host)
+}
+
+/// Substrings of `User-Agent` values (lowercase) that mark a bot, crawler,
+/// preview fetcher or HTTP library.
+const BOTS: &[&str] = &[
+    "bot",
+    "crawl",
+    "spider",
+    "slurp",
+    "scrape",
+    "headless",
+    "lighthouse",
+    "pagespeed",
+    "pingdom",
+    "uptime",
+    "monitor",
+    "statuscake",
+    "site24x7",
+    "newrelic",
+    "datadog",
+    "curl/",
+    "wget/",
+    "python-requests",
+    "python-urllib",
+    "aiohttp",
+    "httpx",
+    "go-http-client",
+    "okhttp",
+    "java/",
+    "apache-httpclient",
+    "libwww",
+    "node-fetch",
+    "axios/",
+    "undici",
+    "postman",
+    "insomnia",
+    "httpie",
+    "phantomjs",
+    "selenium",
+    "puppeteer",
+    "playwright",
+    "cypress",
+    "facebookexternalhit",
+    "facebot",
+    "embedly",
+    "quora link preview",
+    "whatsapp",
+    "telegram",
+    "skypeuripreview",
+    "bitlybot",
+    "vkshare",
+    "w3c_validator",
+    "feedfetcher",
+    "feedburner",
+    "mediapartners",
+    "adsbot",
+    "apis-google",
+    "google-read-aloud",
+    "chrome-lighthouse",
+    "gtmetrix",
+    "screaming frog",
+    "ahrefs",
+    "semrush",
+    "mj12",
+    "dotbot",
+    "petalbot",
+    "bytespider",
+    "gptbot",
+    "claudebot",
+    "ccbot",
+    "preview",
+];
+
+/// An empty `User-Agent`, or one that contains a [`BOTS`] entry
+/// (ASCII case-insensitive).
+pub fn is_bot(user_agent: &[u8]) -> bool {
+    if user_agent.iter().all(u8::is_ascii_whitespace) {
+        return true;
+    }
+    BOTS.iter().any(|needle| contains_ignore_case(user_agent, needle.as_bytes()))
+}
+
+fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.len() <= haystack.len() && haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// The `Origin` names the host the event was sent to (any scheme and port).
+pub fn same_origin(headers: &HeaderMap, host: &str) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some((_, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let name =
+        authority.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(authority, |(h, _)| h);
+    name.eq_ignore_ascii_case(host)
+}
+
+/// The client's address: the connection's peer, or from a trusted proxy the
+/// address it names (`CF-Connecting-IP`, otherwise the last
+/// `X-Forwarded-For` entry).
+pub fn client_address(headers: &HeaderMap, peer: IpAddr, trusted: bool) -> IpAddr {
+    if !trusted {
+        return peer;
+    }
+    let named = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+        .or_else(|| {
+            let last = headers.get_all("x-forwarded-for").iter().next_back()?;
+            last.to_str().ok()?.rsplit(',').next()?.trim().parse::<IpAddr>().ok()
+        });
+    named.unwrap_or(peer).to_canonical()
+}
+
+/// The visitor hash: the first 64 bits of SHA-256 over the salt (32 bytes),
+/// the project id, a zero byte, the client address (4 bytes for IPv4, 16
+/// for IPv6), a zero byte and the `User-Agent`.
+pub fn visitor(salt: &Salt, project_id: &str, address: IpAddr, user_agent: &[u8]) -> Visitor {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(&salt.bytes[..]);
+    ctx.update(project_id.as_bytes());
+    ctx.update(&[0]);
+    match address.to_canonical() {
+        IpAddr::V4(v4) => ctx.update(&v4.octets()),
+        IpAddr::V6(v6) => ctx.update(&v6.octets()),
+    }
+    ctx.update(&[0]);
+    ctx.update(user_agent);
+    let digest = ctx.finish();
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest.as_ref()[..8]);
+    Visitor(u64::from_be_bytes(first))
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+// ---- the per-service buffer ---------------------------------------------------
+
+/// A service's events since the last report: at most [`MAX_EVENTS`]. When
+/// it is full, neighbouring events are merged (one kept, weights added) and
+/// from then on every n-th event is kept, the ones between adding to its
+/// weight: totals stay exact, the mix of pages and sources is sampled.
+#[derive(Debug, Default)]
+pub struct Buffer {
+    events: Vec<Event>,
+    /// Keep one event in `stride` (0 and 1: every event).
+    stride: u32,
+    /// Events added to the last kept one since it was kept.
+    since_kept: u32,
+    /// Events dropped because even the weights were full.
+    pub dropped: u64,
+}
+
+impl Buffer {
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    pub fn push(&mut self, event: Event) -> Result<(), Dropped> {
+        let stride = self.stride.max(1);
+        if self.since_kept + 1 < stride
+            && let Some(last) = self.events.last_mut()
+            && last.weight < MAX_WEIGHT
+        {
+            last.weight += 1;
+            self.since_kept += 1;
+            return Ok(());
+        }
+        self.keep(event)
+    }
+
+    /// Stores `event` (with its weight) as an entry of its own.
+    fn keep(&mut self, event: Event) -> Result<(), Dropped> {
+        if self.events.len() >= MAX_EVENTS && !self.compact() {
+            self.dropped += u64::from(event.weight);
+            return Err(Dropped::Full);
+        }
+        if self.events.capacity() == 0 {
+            // Most services see a few events per report: grow from a small
+            // allocation, not straight to the cap.
+            self.events.reserve(16);
+        }
+        self.events.push(event);
+        self.since_kept = 0;
+        Ok(())
+    }
+
+    /// Merges neighbouring pairs and doubles the stride. `false` when the
+    /// weights cannot grow any more.
+    fn compact(&mut self) -> bool {
+        let stride = self.stride.max(1);
+        if stride.saturating_mul(2) > MAX_WEIGHT {
+            return false;
+        }
+        let n = self.events.len();
+        for i in 0..n / 2 {
+            let add = self.events[2 * i + 1].weight;
+            self.events.swap(i, 2 * i);
+            let kept = &mut self.events[i];
+            kept.weight = kept.weight.saturating_add(add).min(MAX_WEIGHT);
+        }
+        let mut len = n / 2;
+        if n % 2 == 1 {
+            self.events.swap(len, n - 1);
+            len += 1;
+        }
+        self.events.truncate(len);
+        self.stride = stride * 2;
+        true
+    }
+
+    /// Takes the events for a report and starts over.
+    pub fn take(&mut self) -> Vec<Event> {
+        self.stride = 1;
+        self.since_kept = 0;
+        std::mem::take(&mut self.events)
+    }
+
+    /// Puts back the events of a report that was not delivered.
+    pub fn restore(&mut self, events: Vec<Event>) {
+        if self.events.is_empty() {
+            self.events = events;
+            while self.events.len() > MAX_EVENTS {
+                if !self.compact() {
+                    self.events.truncate(MAX_EVENTS);
+                }
+            }
+            return;
+        }
+        for event in events {
+            let _ = self.keep(event);
+        }
+    }
+}
+
+// ---- the per-address limit ----------------------------------------------------
+
+/// Events per client address and service in the current minute.
+pub struct Limiter {
+    inner: Mutex<LimiterState>,
+    hasher: RandomState,
+}
+
+struct LimiterState {
+    minute: u64,
+    counts: HashMap<u64, u16>,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Self { inner: Mutex::new(LimiterState { minute: 0, counts: HashMap::new() }), hasher: RandomState::new() }
+    }
+}
+
+impl Limiter {
+    /// Counts an event; `false` when the address is over the limit (or the
+    /// table is full this minute).
+    pub fn allow(&self, service_id: &str, address: IpAddr, now: u64) -> bool {
+        let key = self.hasher.hash_one((service_id, address));
+        let minute = now / 60;
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.minute != minute {
+            state.minute = minute;
+            state.counts.clear();
+            if state.counts.capacity() > 4096 {
+                state.counts.shrink_to(4096);
+            }
+        }
+        let full = state.counts.len() >= LIMIT_TABLE_CAP;
+        match state.counts.get_mut(&key) {
+            Some(count) => {
+                *count = count.saturating_add(1);
+                *count <= PER_ADDRESS_PER_MINUTE
+            }
+            None if full => false,
+            None => {
+                state.counts.insert(key, 1);
+                true
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).counts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+// ---- answers ------------------------------------------------------------------
+
+fn answer(status: StatusCode) -> Response<RespBody> {
+    let mut response = Response::new(RespBody::Empty);
+    *response.status_mut() = status;
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// `GET /_oxarium/a.js`.
+pub fn script(method: &Method) -> Response<RespBody> {
+    if method != Method::GET && method != Method::HEAD {
+        return answer(StatusCode::BAD_REQUEST);
+    }
+    let mut response = Response::new(RespBody::full(Bytes::from_static(SCRIPT)));
+    let h = response.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(SCRIPT.len()));
+    response
+}
+
+/// The body of `POST /_oxarium/e`: `None` (answer `400`) for another
+/// method, a body over [`MAX_EVENT_BYTES`] or one that does not arrive in
+/// time.
+pub async fn read_event(method: &Method, headers: &HeaderMap, body: Incoming) -> Option<Bytes> {
+    if method != Method::POST {
+        return None;
+    }
+    let declared =
+        headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > MAX_EVENT_BYTES as u64) {
+        return None;
+    }
+    let limited = http_body_util::Limited::new(body, MAX_EVENT_BYTES);
+    match tokio::time::timeout(BODY_TIMEOUT, limited.collect()).await {
+        Ok(Ok(collected)) => Some(collected.to_bytes()),
+        _ => None,
+    }
+}
+
+/// The answer to an event, whether it was kept or dropped.
+pub fn accepted() -> Response<RespBody> {
+    answer(StatusCode::ACCEPTED)
+}
+
+pub fn bad_request() -> Response<RespBody> {
+    answer(StatusCode::BAD_REQUEST)
+}
+
+/// The commit and SHA-256 of the compiled-in script, as pinned.
+pub fn script_pin() -> (&'static str, &'static str) {
+    let field = |key: &str| SCRIPT_PIN.lines().find_map(|l| l.strip_prefix(key).map(str::trim)).unwrap_or_default();
+    (field("sdk "), field("sha256 "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect(excluded: &[&str]) -> Collect {
+        Collect { project_id: "p".into(), excluded: excluded.iter().map(|r| Exclusion::parse(r).unwrap()).collect() }
+    }
+
+    fn pageview(path: &str) -> Event {
+        event(format!(r#"{{"name":"pageview","path":"{path}"}}"#).as_bytes(), &collect(&[]), None, 0).unwrap()
+    }
+
+    #[test]
+    fn the_script_is_the_pinned_one_and_small() {
+        let (commit, sum) = script_pin();
+        assert_eq!(commit.len(), 40, "assets/a.js.pin names no sdk commit");
+        let digest = ring::digest::digest(&ring::digest::SHA256, SCRIPT);
+        let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, sum, "assets/a.js differs from its pin: run scripts/sync-analytics-script.sh");
+        assert!(SCRIPT.len() <= 1536, "the script is {} bytes; the contract allows 1.5 KiB", SCRIPT.len());
+        let text = std::str::from_utf8(SCRIPT).unwrap();
+        assert!(text.contains(EVENT_PATH));
+    }
+
+    #[test]
+    fn reserved_paths() {
+        assert_eq!(reserved("/_oxarium/a.js"), Some(Reserved::Script));
+        assert_eq!(reserved("/_oxarium/e"), Some(Reserved::Event));
+        assert_eq!(reserved("/_oxarium/other"), None);
+        assert_eq!(reserved("/"), None);
+        assert_eq!(reserved("/_oxarium/e/"), None);
+    }
+
+    #[test]
+    fn salts() {
+        let salt = Salt::parse("2026-12-13", "q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq80=").unwrap();
+        assert_eq!(&*salt.day, "2026-12-13");
+        assert_eq!(salt.bytes[0], 0xab);
+        assert!(!format!("{salt:?}").contains("q83v"));
+        assert!(Salt::parse("2026-12-13", "q83v").is_none());
+        assert!(Salt::parse("2026-12-13", "not base64 at all!!!").is_none());
+        assert!(Salt::parse("13-12-2026", "q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq80=").is_none());
+        let mut out = [0u8; 8];
+        assert_eq!(base64_decode(b"aGk=", &mut out), Some(2));
+        assert_eq!(&out[..2], b"hi");
+        assert_eq!(base64_decode(b"aGVsbG8=", &mut out), Some(5));
+        assert_eq!(&out[..5], b"hello");
+        assert_eq!(base64_decode(b"a=Gk", &mut out), None);
+    }
+
+    #[test]
+    fn exclusions() {
+        let c = collect(&["/admin*", "/exact", "/docs/*"]);
+        assert!(c.excludes("/admin"));
+        assert!(c.excludes("/admin/users"));
+        assert!(c.excludes("/administrator"));
+        assert!(c.excludes("/exact"));
+        assert!(!c.excludes("/exact/more"));
+        assert!(!c.excludes("/docs"));
+        assert!(c.excludes("/docs/a"));
+        assert!(Exclusion::parse("admin").is_none());
+        assert!(Exclusion::parse("/a*b").is_none());
+        assert!(Exclusion::parse("/a*b*").is_none());
+        assert!(Exclusion::parse(&format!("/{}", "a".repeat(200))).is_none());
+    }
+
+    #[test]
+    fn events_are_checked() {
+        let c = collect(&["/admin*"]);
+        let v = Some(Visitor(1));
+        let e = event(
+            br#"{"name":"pageview","path":"/pricing?x=1#top","referrer":"www.Google.co.id","utm_source":"news","utm_campaign":"december"}"#,
+            &c,
+            v,
+            1_797_165_647,
+        )
+        .unwrap();
+        assert_eq!(e.name, None);
+        assert_eq!(e.path.as_deref(), Some("/pricing"));
+        assert_eq!(e.referrer.as_deref(), Some("google"));
+        assert_eq!(e.utm_source.as_deref(), Some("news"));
+        assert_eq!(e.utm_campaign.as_deref(), Some("december"));
+        let json = serde_json::to_value(&e).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "path": "/pricing", "referrer": "google", "utm_source": "news",
+                                 "utm_campaign": "december", "visitor": "0000000000000001",
+                                 "at": "2026-12-13T12:40:47Z" })
+        );
+        // A custom event keeps its name and no path.
+        let e = event(br#"{"name":"signup","path":"/x"}"#, &c, v, 0).unwrap();
+        assert_eq!((e.name.as_deref(), e.path), (Some("signup"), None));
+        // Dropped.
+        assert_eq!(event(br#"{"name":"pageview","path":"/admin/x"}"#, &c, v, 0), Err(Dropped::Excluded));
+        assert_eq!(event(br#"{"name":"Sign Up"}"#, &c, v, 0), Err(Dropped::Invalid));
+        assert_eq!(event(br#"{"name":"pageview"}"#, &c, v, 0), Err(Dropped::Invalid));
+        assert_eq!(event(br#"{"name":"pageview","path":"relative"}"#, &c, v, 0), Err(Dropped::Invalid));
+        assert_eq!(event(b"not json", &c, v, 0), Err(Dropped::Invalid));
+        let long = format!(r#"{{"name":"pageview","path":"/{}"}}"#, "a".repeat(200));
+        assert_eq!(event(long.as_bytes(), &c, v, 0), Err(Dropped::Invalid));
+        // Long UTM values are left out, the event stays.
+        let e = event(format!(r#"{{"path":"/","utm_source":"{}"}}"#, "s".repeat(61)).as_bytes(), &c, v, 0).unwrap();
+        assert_eq!(e.utm_source, None);
+    }
+
+    #[test]
+    fn sources() {
+        assert_eq!(source("www.google.com").as_deref(), Some("google"));
+        assert_eq!(source("google.co.id").as_deref(), Some("google"));
+        assert_eq!(source("t.co").as_deref(), Some("x"));
+        assert_eq!(source("l.instagram.com").as_deref(), Some("instagram"));
+        assert_eq!(source("m.facebook.com").as_deref(), Some("facebook"));
+        assert_eq!(source("Blog.Example.com:8443").as_deref(), Some("blog.example.com"));
+        assert_eq!(source("www.example.com").as_deref(), Some("example.com"));
+        assert_eq!(source("notgoogle.com").as_deref(), Some("notgoogle.com"));
+        assert_eq!(source("evilt.co").as_deref(), Some("evilt.co"));
+        assert_eq!(source(""), None);
+        assert_eq!(source("bad host/"), None);
+    }
+
+    #[test]
+    fn bots() {
+        assert!(is_bot(b""));
+        assert!(is_bot(b"Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"));
+        assert!(is_bot(b"curl/8.5.0"));
+        assert!(is_bot(b"Mozilla/5.0 HeadlessChrome/120.0"));
+        assert!(!is_bot(
+            b"Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36"
+        ));
+        assert!(!is_bot(
+            b"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Version/18.1 Safari/604.1"
+        ));
+        assert!((55..=80).contains(&BOTS.len()));
+    }
+
+    #[test]
+    fn origins_and_addresses() {
+        let mut h = HeaderMap::new();
+        assert!(!same_origin(&h, "shop.example.com"));
+        h.insert(header::ORIGIN, HeaderValue::from_static("https://Shop.example.com"));
+        assert!(same_origin(&h, "shop.example.com"));
+        h.insert(header::ORIGIN, HeaderValue::from_static("https://shop.example.com:8443"));
+        assert!(same_origin(&h, "shop.example.com"));
+        h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(!same_origin(&h, "shop.example.com"));
+        h.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(!same_origin(&h, "shop.example.com"));
+
+        let peer: IpAddr = "173.245.48.5".parse().unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.9"));
+        assert_eq!(client_address(&h, peer, false), peer);
+        assert_eq!(client_address(&h, peer, true), "203.0.113.9".parse::<IpAddr>().unwrap());
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", HeaderValue::from_static("10.0.0.1, 198.51.100.7"));
+        assert_eq!(client_address(&h, peer, true), "198.51.100.7".parse::<IpAddr>().unwrap());
+        assert_eq!(client_address(&HeaderMap::new(), peer, true), peer);
+    }
+
+    #[test]
+    fn visitors_depend_on_every_input() {
+        let salt = Salt::parse("2026-12-13", "q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq80=").unwrap();
+        let other = Salt::parse("2026-12-14", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").unwrap();
+        let a: IpAddr = "203.0.113.9".parse().unwrap();
+        let b: IpAddr = "203.0.113.10".parse().unwrap();
+        let base = visitor(&salt, "p", a, b"UA");
+        assert_eq!(base, visitor(&salt, "p", a, b"UA"));
+        assert_eq!(base, visitor(&salt, "p", "::ffff:203.0.113.9".parse().unwrap(), b"UA"));
+        assert_ne!(base, visitor(&other, "p", a, b"UA"));
+        assert_ne!(base, visitor(&salt, "q", a, b"UA"));
+        assert_ne!(base, visitor(&salt, "p", b, b"UA"));
+        assert_ne!(base, visitor(&salt, "p", a, b"UA2"));
+        let hex = serde_json::to_value(base).unwrap();
+        assert_eq!(hex.as_str().unwrap().len(), 16);
+    }
+
+    #[test]
+    fn times() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(rfc3339(1_797_165_647), "2026-12-13T12:40:47Z");
+        assert_eq!(rfc3339(4_102_444_799), "2099-12-31T23:59:59Z");
+    }
+
+    fn weights(b: &Buffer) -> u64 {
+        b.events.iter().map(|e| u64::from(e.weight)).sum()
+    }
+
+    #[test]
+    fn a_full_buffer_samples_and_keeps_totals() {
+        let mut b = Buffer::default();
+        for i in 0..MAX_EVENTS {
+            b.push(pageview(&format!("/{i}"))).unwrap();
+        }
+        assert_eq!(b.len(), MAX_EVENTS);
+        assert!(b.events.iter().all(|e| e.weight == 1));
+        for i in 0..10_000 {
+            b.push(pageview(&format!("/more/{i}"))).unwrap();
+        }
+        assert!(b.len() <= MAX_EVENTS);
+        assert_eq!(weights(&b), (MAX_EVENTS + 10_000) as u64);
+        assert!(b.events.iter().all(|e| (1..=MAX_WEIGHT).contains(&e.weight)));
+        // Later events are in the sample too.
+        assert!(b.events.iter().any(|e| e.path.as_deref().is_some_and(|p| p.starts_with("/more/"))));
+        let taken = b.take();
+        assert!(b.is_empty());
+        // Delivered nowhere: back in, still bounded, nothing lost.
+        b.push(pageview("/new")).unwrap();
+        b.restore(taken);
+        assert!(b.len() <= MAX_EVENTS);
+        assert_eq!(weights(&b), (MAX_EVENTS + 10_000 + 1) as u64);
+    }
+
+    #[test]
+    fn a_buffer_whose_weights_are_full_drops_and_counts() {
+        let mut heavy = pageview("/");
+        heavy.weight = MAX_WEIGHT;
+        let mut b = Buffer { events: vec![heavy; MAX_EVENTS], stride: 8192, ..Buffer::default() };
+        assert_eq!(b.push(pageview("/x")), Err(Dropped::Full));
+        assert_eq!(b.dropped, 1);
+        assert_eq!(b.len(), MAX_EVENTS);
+    }
+
+    #[test]
+    fn the_limit_counts_per_address_and_service() {
+        let l = Limiter::default();
+        let a: IpAddr = "203.0.113.9".parse().unwrap();
+        let b: IpAddr = "203.0.113.10".parse().unwrap();
+        let now = 1_797_165_600;
+        for _ in 0..PER_ADDRESS_PER_MINUTE {
+            assert!(l.allow("s", a, now));
+        }
+        assert!(!l.allow("s", a, now + 59));
+        assert!(l.allow("s", b, now));
+        assert!(l.allow("t", a, now));
+        // A new minute starts over.
+        assert!(l.allow("s", a, now + 60));
+        assert_eq!(l.len(), 1);
+    }
+
+    #[test]
+    fn the_limit_table_is_bounded() {
+        let l = Limiter::default();
+        let now = 1_797_165_600;
+        let mut refused = 0;
+        for i in 0..(LIMIT_TABLE_CAP as u32 + 100) {
+            let addr = IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            if !l.allow("s", addr, now) {
+                refused += 1;
+            }
+        }
+        assert_eq!(l.len(), LIMIT_TABLE_CAP);
+        assert_eq!(refused, 100);
+    }
+}
