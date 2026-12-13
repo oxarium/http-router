@@ -137,6 +137,28 @@ responses `Connection: close`), then exits.
   robin, keep-alive connections reused and closed after 30 s idle.
   `draining` upstreams get no new requests.
 * `redirect_to` on a host answers `308` to the same path on that hostname.
+* **Path routes** (`hosts[].paths`, iteration 5): a request whose path
+  matches a `prefix` per segment (`/api` matches `/api` and `/api/x`, not
+  `/apix`; case-sensitive, on the path as sent, without decoding) goes to
+  that entry's service instead of the host's; the longest prefix wins. The
+  path is passed through unchanged and `X-Forwarded-Prefix` is set to the
+  prefix. Waking, holds, limits (`max_requests`, body size, head timeout),
+  status (`releasing`, `suspended`) and report counters are those of the
+  mounted service. A mount whose service is not in the snapshot answers
+  `503 no_upstream`, never with the host's service. Prefixes are checked
+  and sorted once per snapshot (leading `/`, no trailing `/`, no `.`/`..`
+  segments, `//`, `*`, `?` or `#`, at most 64 bytes); an invalid or
+  duplicate one is skipped and logged, the rest of the host still routes.
+  A snapshot without the field (or with an empty list) behaves as before.
+  `paths` apply to the `https` listener only; `<service>.internal` names a
+  service directly.
+* **Platform services** (`services[].platform`, iteration 5): `"auth"` is
+  the auth runtime behind the sign-in hosts (`<slug>.<AUTH_DOMAIN>`). Such
+  a service needs no `environment_id`, is never woken (its `wake_url`s are
+  ignored, so only `running` upstreams are used), gets no `internal_name`,
+  cannot be the target of a path route, and is left out of the reports
+  (its counters are reset each interval). Its own limits apply when the
+  snapshot gives them. An unknown `platform` value skips the service.
 
 ### Headers
 
@@ -155,6 +177,19 @@ responses `Connection: close`), then exits.
 * `Upgrade: websocket` (HTTP/1.1) is passed through and the connection
   becomes a byte tunnel. Other upgrade protocols are not passed.
 * `Expect: 100-continue` is answered by the router; trailers are dropped.
+* `X-Forwarded-Prefix` is the router's own: set to the matched prefix of a
+  path route, removed from every other request (also from trusted
+  proxies), so an app can trust it.
+* **`Set-Cookie` for the apps domain** (`compute.md`, "`APPS_DOMAIN` is a
+  public suffix"): on a host that is the snapshot's `apps_domain` or under
+  it, an upstream `Set-Cookie` whose `Domain` attribute (the last one, as
+  browsers read it) equals `apps_domain` is dropped: case-insensitive, a
+  leading dot ignored. Cookies without `Domain`, for the app's own host or
+  for any other domain pass. Custom domains are not touched. The check runs
+  only when the response has a `Set-Cookie`; whether a host is under the
+  apps domain is computed once per snapshot. Drops are counted per service
+  in the report as `cookies_dropped` (sent only when non-zero) and logged at
+  `debug` with the service id, never the cookie.
 
 ### Limits
 
@@ -253,6 +288,17 @@ carries the reason: `waking_timeout`, `no_upstream`, `upstream_failed`,
 ## Deviations and choices
 
 Where the contract is silent or cannot be met literally:
+
+* **Iteration 5.** `cookies_dropped` in the report is an extra field
+  (omitted when zero; the backend ignores unknown fields). A
+  `Set-Cookie` for a parent of the apps domain (`Domain=example.com` under
+  `apps.example.com`) is not dropped: the contract names the apps domain
+  itself. A client's `X-Forwarded-Prefix` is removed on every request,
+  also on hosts without path routes. Platform services may not be mounted
+  under a path. Compatibility: a router older than iteration 5 ignores
+  `paths` and serves everything from the host's service (the contract's
+  rule), and skips a platform service without `environment_id` (so the
+  sign-in hosts answer `503` there until the routers are upgraded).
 
 * **Public address**: `<public>` of the contract is taken to be
   `OXARIUM_ADVERTISE_ADDRESS`. Where that address is not on an interface
