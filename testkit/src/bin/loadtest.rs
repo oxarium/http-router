@@ -15,7 +15,12 @@
 //! * the router's `https` listener over HTTP/1.1 and over HTTP/2.
 //!
 //! `--extra-hosts N` adds N more services (one sleeping instance and one
-//! hostname each) to the routes, to see what a populated snapshot costs.
+//! hostname each) to the routes, to see what a populated snapshot costs;
+//! every fourth host also mounts the previous service at `/api`.
+//!
+//! The bench host mounts a second service (same upstream) at `/api`, so a
+//! run over HTTP/1.1 to `/api/bench` measures a path route against the
+//! plain host route to `/bench`.
 //!
 //! "Added" is the difference of the medians. The router's resident memory is
 //! read from `/proc/<pid>/status` before any request (idle) and after the
@@ -90,28 +95,30 @@ fn memory(pid: u32) -> (u64, u64) {
 #[derive(Clone)]
 enum Target {
     Plain { addr: SocketAddr, host: &'static str },
-    Tls { addr: SocketAddr, options: TlsOptions },
+    Tls { addr: SocketAddr, options: TlsOptions, path: &'static str },
     H2 { addr: SocketAddr, options: TlsOptions },
 }
 
 enum Conn {
-    H1(H1, &'static str),
+    H1(H1, &'static str, &'static str),
     H2(H2),
 }
 
 impl Conn {
     async fn open(target: &Target) -> Self {
         match target {
-            Target::Plain { addr, host } => Self::H1(H1::plain(*addr, None).await.expect("connect"), host),
-            Target::Tls { addr, options } => Self::H1(H1::tls(*addr, HOST, options).await.expect("TLS"), HOST),
+            Target::Plain { addr, host } => Self::H1(H1::plain(*addr, None).await.expect("connect"), host, "/bench"),
+            Target::Tls { addr, options, path } => {
+                Self::H1(H1::tls(*addr, HOST, options).await.expect("TLS"), HOST, path)
+            }
             Target::H2 { addr, options } => Self::H2(H2::tls(*addr, HOST, options).await.expect("HTTP/2")),
         }
     }
 
     async fn get(&mut self) -> u16 {
         match self {
-            Self::H1(conn, host) => {
-                let request = client::request(Method::GET, host, "/bench").body(client::no_body()).unwrap();
+            Self::H1(conn, host, path) => {
+                let request = client::request(Method::GET, host, path).body(client::no_body()).unwrap();
                 conn.send(request).await.expect("request").status
             }
             Self::H2(conn) => conn.get(HOST, "/bench").await.expect("request").status,
@@ -176,7 +183,11 @@ async fn main() {
     cp.update(|r| {
         r.certificate(CertSpec::new("wild", &["*.apps.oxarium.test"], &wildcard));
         r.service(ServiceSpec::new("bench", "env-a", "bench").upstream(UpstreamSpec::running("bench-1", app.addr)));
+        r.service(
+            ServiceSpec::new("bench-api", "env-a", "bench-api").upstream(UpstreamSpec::running("api-1", app.addr)),
+        );
         r.host(HOST, "bench", Some("wild"));
+        r.path(HOST, "/api", "bench-api");
         r.environment("env-a", &["127.0.0.1"]);
         for i in 0..args.extra_hosts {
             let (id, instance) = (format!("svc-{i}"), format!("inst-{i}"));
@@ -184,7 +195,11 @@ async fn main() {
             let wake_url = format!("https://10.90.0.7:8491/node/v1/instances/{instance}/wake");
             let upstream = UpstreamSpec::sleeping(&instance, "node-bench", address, wake_url);
             r.service(ServiceSpec::new(&id, &format!("env-{}", i / 3), &format!("web{i}")).upstream(upstream));
-            r.host(&format!("web{i}-p4k9x2m7qa.apps.oxarium.test"), &id, Some("wild"));
+            let hostname = format!("web{i}-p4k9x2m7qa.apps.oxarium.test");
+            r.host(&hostname, &id, Some("wild"));
+            if i % 4 == 3 {
+                r.path(&hostname, "/api", &format!("svc-{}", i - 1));
+            }
             r.environment(&format!("env-{}", i / 3), &[&address.ip().to_string()]);
         }
     });
@@ -233,7 +248,11 @@ async fn main() {
     let targets = [
         ("direct to the upstream (plain HTTP/1.1)", Target::Plain { addr: app.addr, host: "bench.internal" }),
         ("via internal listener (plain HTTP/1.1)", Target::Plain { addr: internal, host: "bench.internal" }),
-        ("via https listener (HTTP/1.1)", Target::Tls { addr: https, options: tls.clone() }),
+        ("via https listener (HTTP/1.1)", Target::Tls { addr: https, options: tls.clone(), path: "/bench" }),
+        (
+            "via https listener (HTTP/1.1), path route",
+            Target::Tls { addr: https, options: tls.clone(), path: "/api/bench" },
+        ),
         ("via https listener (HTTP/2)", Target::H2 { addr: https, options: tls.clone().h2() }),
     ];
     println!(
