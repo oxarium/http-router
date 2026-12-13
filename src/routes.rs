@@ -73,6 +73,8 @@ pub struct Limits {
 pub enum Platform {
     /// The auth runtime behind the sign-in hosts (`auth.md`).
     Auth,
+    /// The dashboard and API on a single server (`self-host.md`).
+    Console,
 }
 
 pub struct Service {
@@ -488,6 +490,7 @@ fn parse_service(
     let platform = match raw.platform.as_deref() {
         None => None,
         Some("auth") => Some(Platform::Auth),
+        Some("console") => Some(Platform::Console),
         // A platform service this version does not know must not route.
         Some(_) => return Err(err("unknown platform")),
     };
@@ -918,11 +921,14 @@ mod tests {
                 { "id": "auth", "platform": "auth", "status": "active", "internal_name": "auth.internal",
                   "upstreams": [ { "address": "10.90.0.2", "port": 8081, "state": "running",
                                    "wake_url": "https://10.90.0.7:8491/node/v1/instances/x/wake" } ] },
+                { "id": "console", "platform": "console", "status": "active",
+                  "upstreams": [ { "address": "10.90.0.1", "port": 8080, "state": "running", "wake_url": null } ] },
                 { "id": "other", "platform": "billing", "status": "active", "upstreams": [] },
                 { "id": "web", "environment_id": "e", "status": "active", "port": 80 }
             ],
             "hosts": [
                 { "hostname": "acme.auth.example.com", "service_id": "auth" },
+                { "hostname": "console.example.com", "service_id": "console" },
                 { "hostname": "web.apps.example.com", "service_id": "web",
                   "paths": [ { "prefix": "/auth", "service_id": "auth" } ] }
             ]
@@ -934,6 +940,9 @@ mod tests {
         assert!(auth.state.is_platform());
         assert!(s.internal_service("", "auth.internal").is_none());
         assert!(!s.services.contains_key("other"));
+        assert_eq!(s.services["console"].platform, Some(Platform::Console));
+        assert!(s.services["console"].state.is_platform());
+        assert_eq!(s.hosts["console.example.com"].route("/v1/me").0.map(|s| &*s.id), Some("console"));
         assert!(s.services["web"].platform.is_none());
         assert!(!s.services["web"].state.is_platform());
         assert_eq!(s.hosts["acme.auth.example.com"].route("/x").0.map(|s| &*s.id), Some("auth"));
