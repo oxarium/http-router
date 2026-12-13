@@ -9,6 +9,7 @@
 // Test code: panicking is how a test reports.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
+mod analytics;
 mod control;
 mod failures;
 mod harness;

@@ -23,6 +23,9 @@ struct State {
     reports: Mutex<Vec<Value>>,
     route_requests: AtomicUsize,
     down: AtomicBool,
+    /// Reports are answered `503 overloaded` (and not recorded).
+    reports_refused: AtomicBool,
+    refused_reports: AtomicUsize,
     client_uris: Mutex<Vec<String>>,
 }
 
@@ -48,6 +51,8 @@ impl FakeCp {
             reports: Mutex::new(Vec::new()),
             route_requests: AtomicUsize::new(0),
             down: AtomicBool::new(false),
+            reports_refused: AtomicBool::new(false),
+            refused_reports: AtomicUsize::new(0),
             client_uris: Mutex::new(Vec::new()),
         });
         let st = state.clone();
@@ -92,6 +97,17 @@ impl FakeCp {
     /// While down, every request answers `503`.
     pub fn set_down(&self, down: bool) {
         self.state.down.store(down, Ordering::SeqCst);
+    }
+
+    /// While set, reports are answered `503 overloaded` with `Retry-After`
+    /// and not recorded (the analytics queue is full); routes still work.
+    pub fn set_reports_refused(&self, refused: bool) {
+        self.state.reports_refused.store(refused, Ordering::SeqCst);
+    }
+
+    /// Reports answered `503` so far.
+    pub fn refused_reports(&self) -> usize {
+        self.state.refused_reports.load(Ordering::SeqCst)
     }
 
     pub fn reports(&self) -> Vec<Value> {
@@ -161,6 +177,12 @@ async fn handle(st: Arc<State>, req: Req) -> http::Response<http_body_util::Full
                     .unwrap();
             }
             json_response(200, &snapshot(&st))
+        }
+        ("POST", "/agent/v1/http-router/report") if st.reports_refused.load(Ordering::SeqCst) => {
+            st.refused_reports.fetch_add(1, Ordering::SeqCst);
+            let mut response = json_response(503, &json!({ "code": "overloaded" }));
+            response.headers_mut().insert("retry-after", http::HeaderValue::from_static("10"));
+            response
         }
         ("POST", "/agent/v1/http-router/report") => match serde_json::from_slice::<Value>(&req.body) {
             Ok(v) => {

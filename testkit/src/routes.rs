@@ -55,6 +55,8 @@ pub struct ServiceSpec {
     pub upstreams: Vec<UpstreamSpec>,
     /// `services[].platform` (iteration 5); omitted when `None`.
     pub platform: Option<&'static str>,
+    /// `services[].analytics` (iteration 7); omitted when `None`.
+    pub analytics: Option<Value>,
 }
 
 impl ServiceSpec {
@@ -71,7 +73,19 @@ impl ServiceSpec {
             response_head_timeout_s: Some(60),
             upstreams: Vec::new(),
             platform: None,
+            analytics: None,
         }
+    }
+
+    /// The service collects analytics for `project_id`, without (`None`) or
+    /// with `excluded_paths`.
+    pub fn analytics(mut self, project_id: &str, excluded_paths: Option<&[&str]>) -> Self {
+        let mut v = json!({ "project_id": project_id });
+        if let Some(rules) = excluded_paths {
+            v["excluded_paths"] = json!(rules);
+        }
+        self.analytics = Some(v);
+        self
     }
 
     /// A platform service (`"auth"`): no environment, no limits.
@@ -91,6 +105,9 @@ impl ServiceSpec {
 
     fn to_json(&self) -> Value {
         let mut v = self.tenant_json();
+        if let (Some(analytics), Some(o)) = (&self.analytics, v.as_object_mut()) {
+            o.insert("analytics".into(), analytics.clone());
+        }
         if let (Some(platform), Some(o)) = (self.platform, v.as_object_mut()) {
             o.insert("platform".into(), json!(platform));
             o.remove("environment_id");
@@ -165,6 +182,8 @@ pub struct RoutesSpec {
     pub services: Vec<ServiceSpec>,
     /// `(environment id, instance addresses)`.
     pub environments: Vec<(String, Vec<String>)>,
+    /// The top-level `analytics`: `(day, salt in base64)`; omitted when `None`.
+    pub analytics: Option<(String, String)>,
 }
 
 impl RoutesSpec {
@@ -213,6 +232,14 @@ impl RoutesSpec {
     }
 
     pub fn to_json(&self, generation: u64) -> Value {
+        let mut v = self.snapshot_json(generation);
+        if let Some((day, salt)) = &self.analytics {
+            v["analytics"] = json!({ "day": day, "salt": salt });
+        }
+        v
+    }
+
+    fn snapshot_json(&self, generation: u64) -> Value {
         json!({
             "generation": generation,
             "apps_domain": "apps.oxarium.test",
