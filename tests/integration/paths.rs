@@ -1,5 +1,6 @@
-//! Iteration 5: path routes (`hosts[].paths`) and the auth runtime as a
-//! platform service (`services[].platform`).
+//! Iteration 5: path routes (`hosts[].paths`), the auth runtime as a
+//! platform service (`services[].platform`) and the `Set-Cookie` rule of
+//! the apps domain.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,9 +9,9 @@ use http::Method;
 use oxarium_http_router_testkit::client;
 use oxarium_http_router_testkit::fakeagent::{FakeAgent, WakeReply};
 use oxarium_http_router_testkit::routes::{CertSpec, ServiceSpec, UpstreamSpec};
-use oxarium_http_router_testkit::upstream::{Reserved, Upstream, echo};
+use oxarium_http_router_testkit::upstream::{Reserved, Upstream, echo, full, handler};
 
-use crate::harness::{Stack, app_host, eventually};
+use crate::harness::{APPS_DOMAIN, Stack, app_host, eventually};
 
 /// `web` on `<web>.apps…` with `api` mounted at `/api`.
 async fn web_with_api(stack: &Stack, web: &Upstream, api: &Upstream) -> String {
@@ -213,4 +214,49 @@ async fn the_auth_runtime_is_a_platform_service() {
     stack.update(|r| r.service_mut("auth-runtime").platform = Some("billing")).await;
     let mut conn = stack.h1(&signin).await;
     assert_eq!(conn.get(&signin, "/").await.unwrap().header("x-oxarium-error"), Some("no_upstream"));
+}
+
+fn cookie_setter() -> oxarium_http_router_testkit::upstream::Handler {
+    handler(|_req| async move {
+        http::Response::builder()
+            .header("set-cookie", "keep=1; Path=/; HttpOnly")
+            .header("set-cookie", format!("wide=1; Domain={APPS_DOMAIN}; Path=/"))
+            .header("set-cookie", format!("wide2=1; domain=.{}", APPS_DOMAIN.to_ascii_uppercase()))
+            .header("set-cookie", format!("own=1; Domain=web.{APPS_DOMAIN}"))
+            .body(full("ok"))
+            .unwrap()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cookies_for_the_apps_domain_are_dropped() {
+    let stack = Stack::start(&[]).await;
+    let app = Upstream::start(cookie_setter()).await;
+    let host = stack.app("web", app.addr).await;
+    let custom = "shop.example.test";
+    let cert = stack.sites.site(&[custom]);
+    stack
+        .update(|r| {
+            r.certificate(CertSpec::new("shop", &[custom], &cert));
+            r.host(custom, "web", Some("shop"));
+        })
+        .await;
+
+    let mut conn = stack.h1(&host).await;
+    let r = conn.get(&host, "/").await.unwrap();
+    assert_eq!(r.status, 200);
+    let cookies: Vec<&str> = r.headers.get_all("set-cookie").iter().map(|v| v.to_str().unwrap()).collect();
+    assert_eq!(cookies, ["keep=1; Path=/; HttpOnly", "own=1; Domain=web.apps.oxarium.test"]);
+
+    // A custom domain is the customer's: untouched.
+    let mut conn = stack.h1(custom).await;
+    let r = conn.get(custom, "/").await.unwrap();
+    assert_eq!(r.headers.get_all("set-cookie").iter().count(), 4);
+
+    eventually("the dropped cookies to be reported", Duration::from_secs(20), || async {
+        stack.reports_for("web").iter().map(|s| s["cookies_dropped"].as_u64().unwrap_or(0)).sum::<u64>() == 2
+    })
+    .await;
+    // Nothing of the cookies in the router's log.
+    assert!(!crate::harness::logs().contains("wide=1"));
 }
