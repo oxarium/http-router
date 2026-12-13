@@ -390,6 +390,28 @@ up to roughly 4 000 services per router. mimalloc is built with `no_thp`:
 with transparent huge pages the same idle router measured 13.5 MiB, 8 MiB
 of it four 2 MiB huge pages behind a few hundred KiB of heap.
 
+**Iteration 5 (2026-12-13).** Not the Docker/musl binary above: one
+`cargo build --release` on the host (glibc, mimalloc as shipped), measured
+under a 0.9-CPU session cap on the shared host (load average 4.6 to 5.4),
+two runs. `loadtest --extra-hosts 2000 --connections 1 --requests 5000`:
+2001 hosts and services, every fourth host with a path route (500 path
+routes), plus the bench host's `/api` mount.
+
+| | Run 1 | Run 2 |
+| --- | --- | --- |
+| Idle RSS (peak) | 10.97 MiB (12.25) | 10.95 MiB (12.25) |
+| `https` HTTP/1.1, host route: p50 / p99 | 177 / 586 µs | 177 / 611 µs |
+| `https` HTTP/1.1, path route: p50 / p99 | 212 / 962 µs | 164 / 730 µs |
+| direct to the upstream: p50 / p99 | 50 / 82 µs | 49 / 74 µs |
+
+The path route's cost is one prefix comparison per route of the host and a
+reference-counted header clone; the difference between the two rows is
+within the run-to-run spread on this host (−13 to +35 µs at p50). The idle
+RSS is about 1.25 MiB above the 9.7 MiB of the table above, but the two
+builds differ (glibc host build here, static musl there) and no baseline of
+the previous version was built under the same conditions, so how much of it
+the 500 path routes cost is not separated.
+
 **Added latency.** Closed-loop keep-alive clients, `GET` with a 1 KiB
 response, 20 000 requests per run after 2 000 warm-up. "Added" is the
 median through the router minus the median directly to the upstream on
