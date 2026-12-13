@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use http::Uri;
+use http::{HeaderValue, Uri};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -89,14 +89,56 @@ impl std::fmt::Debug for Service {
     }
 }
 
+/// A path route of a host (`hosts[].paths`, `compute.md` "Path routes").
+pub struct PathRoute {
+    /// Starts with `/`, no trailing `/`; matched per segment.
+    pub prefix: Box<str>,
+    /// The prefix as the `X-Forwarded-Prefix` value, built once per snapshot.
+    pub header: HeaderValue,
+    /// `None`: the mounted service is not in the snapshot.
+    pub service: Option<Arc<Service>>,
+}
+
+impl PathRoute {
+    /// `/api` matches `/api` and `/api/x`, not `/apix`.
+    fn matches(&self, path: &str) -> bool {
+        path.strip_prefix(&*self.prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
+}
+
+/// A path prefix the router accepts: starts with `/`, no trailing `/`, no
+/// `..`, `*`, `?` or `#`, visible ASCII, at most 64 bytes.
+pub fn valid_prefix(p: &str) -> bool {
+    p.len() >= 2
+        && p.len() <= 64
+        && p.starts_with('/')
+        && !p.ends_with('/')
+        && !p.contains("//")
+        && !p.split('/').any(|seg| seg == ".." || seg == ".")
+        && p.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'*' | b'?' | b'#'))
+}
+
 /// A public hostname.
 pub struct Host {
     /// `None`: the routes name a service that is not in the snapshot (it
     /// has no deployment yet).
     pub service: Option<Arc<Service>>,
+    /// Path routes, longest prefix first; empty for most hosts.
+    pub paths: Box<[PathRoute]>,
     /// Answer `308` to this hostname instead of proxying.
     pub redirect_to: Option<Box<str>>,
     certificate: Option<Arc<CertifiedKey>>,
+}
+
+impl Host {
+    /// The service for a request path, with the matched path route (if any).
+    /// The longest matching prefix wins; otherwise the host's own service.
+    pub fn route(&self, path: &str) -> (Option<&Arc<Service>>, Option<&PathRoute>) {
+        match self.paths.iter().find(|p| p.matches(path)) {
+            Some(p) => (p.service.as_ref(), Some(p)),
+            None => (self.service.as_ref(), None),
+        }
+    }
 }
 
 /// A certificate with what identifies its source text, so an unchanged one
@@ -210,6 +252,15 @@ struct RawHost {
     certificate_id: Option<String>,
     #[serde(default)]
     redirect_to: Option<String>,
+    /// From iteration 5; absent or empty when the host has no mounts.
+    #[serde(default)]
+    paths: Vec<RawPath>,
+}
+
+#[derive(Deserialize)]
+struct RawPath {
+    prefix: String,
+    service_id: String,
 }
 
 #[derive(Deserialize)]
@@ -489,7 +540,27 @@ pub fn parse_snapshot(
         let service = h.service_id.as_deref().and_then(|id| snapshot.services.get(id)).cloned();
         let certificate =
             h.certificate_id.as_deref().and_then(|id| snapshot.certificates.get(id)).map(|c| c.key.clone());
-        snapshot.hosts.insert(hostname.into(), Host { service, redirect_to, certificate });
+        let mut paths: Vec<PathRoute> = Vec::with_capacity(h.paths.len());
+        for p in h.paths {
+            let header = match HeaderValue::from_str(&p.prefix) {
+                Ok(v) if valid_prefix(&p.prefix) => v,
+                _ => {
+                    skipped.push(format!("host {hostname}: invalid path prefix"));
+                    continue;
+                }
+            };
+            if paths.iter().any(|q| *q.prefix == *p.prefix) {
+                skipped.push(format!("host {hostname}: duplicate path prefix"));
+                continue;
+            }
+            let service = snapshot.services.get(p.service_id.as_str()).cloned();
+            paths.push(PathRoute { prefix: p.prefix.into(), header, service });
+        }
+        // Longest first: the first match is the longest one.
+        paths.sort_by_key(|p| std::cmp::Reverse(p.prefix.len()));
+        snapshot
+            .hosts
+            .insert(hostname.into(), Host { service, paths: paths.into_boxed_slice(), redirect_to, certificate });
     }
 
     for env in raw.environments {
@@ -676,6 +747,60 @@ mod tests {
 
         assert_eq!(&*s.challenge("tok_1-A").unwrap().hostname, "shop.example.com");
         assert!(s.challenge("../etc").is_none());
+    }
+
+    #[test]
+    fn path_routes() {
+        let svc = |id: &str| serde_json::json!({ "id": id, "environment_id": "e", "status": "active", "port": 80 });
+        let (s, skipped) = parse(serde_json::json!({
+            "generation": 1,
+            "services": [ svc("web"), svc("api"), svc("v2") ],
+            "hosts": [
+                { "hostname": "a.example.com", "service_id": "web",
+                  "paths": [ { "prefix": "/api", "service_id": "api" },
+                             { "prefix": "/api/v2", "service_id": "v2" },
+                             { "prefix": "/gone", "service_id": "missing" },
+                             { "prefix": "/api/", "service_id": "api" },
+                             { "prefix": "/a/../b", "service_id": "api" },
+                             { "prefix": "/x*", "service_id": "api" },
+                             { "prefix": "/", "service_id": "api" },
+                             { "prefix": "/api", "service_id": "v2" } ] },
+                { "hostname": "b.example.com", "service_id": "web" },
+                { "hostname": "c.example.com", "service_id": "web", "paths": [] }
+            ]
+        }));
+        assert_eq!(skipped.0.len(), 5, "{skipped:?}");
+        let host = &s.hosts["a.example.com"];
+        let id = |path: &str| {
+            let (service, route) = host.route(path);
+            (service.map(|s| s.id.to_string()), route.map(|r| r.header.to_str().unwrap_or("").to_owned()))
+        };
+        assert_eq!(id("/api"), (Some("api".into()), Some("/api".into())));
+        assert_eq!(id("/api/x"), (Some("api".into()), Some("/api".into())));
+        assert_eq!(id("/api/v2"), (Some("v2".into()), Some("/api/v2".into())));
+        assert_eq!(id("/api/v2/y"), (Some("v2".into()), Some("/api/v2".into())));
+        assert_eq!(id("/api/v20"), (Some("api".into()), Some("/api".into())));
+        assert_eq!(id("/apix"), (Some("web".into()), None));
+        assert_eq!(id("/"), (Some("web".into()), None));
+        assert_eq!(id("/API"), (Some("web".into()), None));
+        // A mount whose service is not in the snapshot answers like a host
+        // without a deployment, never with the host's service.
+        assert_eq!(id("/gone/x"), (None, Some("/gone".into())));
+        // No field, or an empty one: the host's service for every path.
+        for h in ["b.example.com", "c.example.com"] {
+            assert_eq!(s.hosts[h].route("/api").0.map(|s| &*s.id), Some("web"));
+        }
+    }
+
+    #[test]
+    fn prefixes() {
+        for ok in ["/api", "/api/v2", "/a-b_c.d", "/~x"] {
+            assert!(valid_prefix(ok), "{ok}");
+        }
+        for bad in ["", "/", "api", "/api/", "/a//b", "/..", "/a/../b", "/./a", "/a?b", "/a#b", "/a*", "/a b", "/é"] {
+            assert!(!valid_prefix(bad), "{bad}");
+        }
+        assert!(!valid_prefix(&format!("/{}", "a".repeat(64))));
     }
 
     #[test]
