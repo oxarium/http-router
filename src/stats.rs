@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -250,6 +250,9 @@ pub struct ServiceState {
     pub holding: AtomicUsize,
     pub counters: Counters,
     awake: Mutex<Vec<Awake>>,
+    /// A platform service (`services[].platform`): counted, never reported
+    /// as a tenant service.
+    platform: AtomicBool,
 }
 
 impl ServiceState {
@@ -261,7 +264,16 @@ impl ServiceState {
             holding: AtomicUsize::new(0),
             counters: Counters::default(),
             awake: Mutex::new(Vec::new()),
+            platform: AtomicBool::new(false),
         }
+    }
+
+    pub fn set_platform(&self, platform: bool) {
+        self.platform.store(platform, Ordering::Relaxed);
+    }
+
+    pub fn is_platform(&self) -> bool {
+        self.platform.load(Ordering::Relaxed)
     }
 
     /// The address a recent wake returned for `instance_id`, if still
@@ -335,6 +347,11 @@ impl ServiceRegistry {
                 continue;
             }
             let taken = state.counters.take();
+            // Platform services are not tenants': their counters are reset
+            // and go nowhere.
+            if state.is_platform() {
+                continue;
+            }
             reports.push(ServiceReport {
                 id: state.id.to_string(),
                 requests: taken.requests,
@@ -442,6 +459,20 @@ mod tests {
         assert_eq!(reg.len(), 1);
         let (_, _) = reg.collect(|_| false);
         assert_eq!(reg.len(), 0);
+    }
+
+    #[test]
+    fn platform_services_are_not_reported() {
+        let reg = ServiceRegistry::default();
+        let auth = reg.get("auth");
+        auth.set_platform(true);
+        auth.counters.requests.fetch_add(5, Ordering::Relaxed);
+        let web = reg.get("web");
+        web.counters.requests.fetch_add(1, Ordering::Relaxed);
+        let (reports, _) = reg.collect(|_| true);
+        assert_eq!(reports.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["web"]);
+        // Taken all the same: nothing piles up.
+        assert_eq!(auth.counters.requests.load(Ordering::Relaxed), 0);
     }
 
     #[test]
