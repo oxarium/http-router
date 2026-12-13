@@ -95,6 +95,8 @@ pub struct Counters {
     pub held: AtomicU64,
     /// Requests refused because a limit was reached.
     pub shed: AtomicU64,
+    /// Upstream `Set-Cookie` fields dropped for naming the apps domain.
+    pub cookies_dropped: AtomicU64,
     pub latency: Histogram,
     /// Wake latencies in milliseconds: request received → first upstream
     /// byte, for the request that started each wake.
@@ -136,6 +138,7 @@ impl Counters {
             &self.bytes_out,
             &self.held,
             &self.shed,
+            &self.cookies_dropped,
         ]
         .iter()
         .all(|c| c.load(Ordering::Relaxed) == 0)
@@ -153,6 +156,7 @@ impl Counters {
             bytes_out: take(&self.bytes_out),
             held: take(&self.held),
             shed: take(&self.shed),
+            cookies_dropped: take(&self.cookies_dropped),
             latency: self.latency.take(),
             wakes: std::mem::take(&mut *self.wakes.lock().unwrap_or_else(PoisonError::into_inner)),
         }
@@ -171,6 +175,7 @@ impl Counters {
         add(&self.bytes_out, t.bytes_out);
         add(&self.held, t.held);
         add(&self.shed, t.shed);
+        add(&self.cookies_dropped, t.cookies_dropped);
         self.latency.restore(&t.latency);
         let mut wakes = self.wakes.lock().unwrap_or_else(PoisonError::into_inner);
         let room = MAX_WAKE_SAMPLES.saturating_sub(wakes.len());
@@ -189,6 +194,7 @@ pub struct Taken {
     bytes_out: u64,
     held: u64,
     shed: u64,
+    cookies_dropped: u64,
     latency: Vec<u32>,
     wakes: Vec<u32>,
 }
@@ -231,6 +237,14 @@ pub struct ServiceReport {
     pub wakes: WakeStats,
     pub held: u64,
     pub shed: u64,
+    /// Not in the contract's report shape: sent only when non-zero, so a
+    /// control plane that does not know it sees what it always saw.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cookies_dropped: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// An instance the agent woke while the routes still call it `sleeping`.
@@ -366,6 +380,7 @@ impl ServiceRegistry {
                 wakes: wake_stats(&taken.wakes),
                 held: taken.held,
                 shed: taken.shed,
+                cookies_dropped: taken.cookies_dropped,
             });
             collected.push((state, taken));
         }
