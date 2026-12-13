@@ -68,7 +68,7 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
     };
     let peer = conn.peer.ip().to_canonical();
     let snapshot = router.routes.snapshot();
-    let (service, proto, trusted) = match &conn.listener {
+    let (service, proto, trusted, prefix) = match &conn.listener {
         Listener::Https { sni } => {
             if host.name != **sni {
                 return refuse(Reason::Misdirected);
@@ -79,11 +79,15 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
             if let Some(target) = &route.redirect_to {
                 return pages::redirect(&https_location(target, config.public_https_port, &parts.uri));
             }
-            let Some(service) = &route.service else {
+            // A path route serves its own (mounted) service: waking, holds,
+            // limits and reports are that service's.
+            let (service, path_route) = route.route(parts.uri.path());
+            let Some(service) = service else {
                 return refuse(Reason::NoUpstream);
             };
             let trusted = config.trusted_proxies.iter().chain(&snapshot.trusted_proxies).any(|net| net.contains(peer));
-            (service.clone(), "https", trusted)
+            let prefix = path_route.map(|p| p.header.clone());
+            (service.clone(), "https", trusted, prefix)
         }
         Listener::Internal => {
             let Some(environment) = snapshot.environment_of(peer) else {
@@ -92,12 +96,13 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
             let Some(service) = snapshot.internal_service(environment, &host.name) else {
                 return refuse(Reason::UnknownHost);
             };
-            (service.clone(), "http", false)
+            (service.clone(), "http", false, None)
         }
     };
     drop(snapshot);
 
-    let forwarding = Forwarding { peer, trusted, proto, host: &host.raw, request_id: &request_id };
+    let forwarding =
+        Forwarding { peer, trusted, proto, host: &host.raw, request_id: &request_id, prefix: prefix.as_ref() };
     let method = parts.method.clone();
     let response = forward(router, service.clone(), parts, body, &forwarding, started).await;
     tracing::debug!(

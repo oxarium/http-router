@@ -12,6 +12,7 @@ use crate::routes::normalize_hostname;
 pub const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 pub const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 pub const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+pub const X_FORWARDED_PREFIX: HeaderName = HeaderName::from_static("x-forwarded-prefix");
 pub const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 pub const CF_CONNECTING_IP: HeaderName = HeaderName::from_static("cf-connecting-ip");
 const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
@@ -39,6 +40,8 @@ fn is_router_set(name: &HeaderName) -> bool {
         || *name == X_FORWARDED_FOR
         || *name == X_FORWARDED_PROTO
         || *name == X_FORWARDED_HOST
+        // Set for a path route only, so an app behind one can trust it.
+        || *name == X_FORWARDED_PREFIX
         || *name == X_REQUEST_ID
         // hyper answers `100 Continue` to the client itself.
         || *name == header::EXPECT
@@ -164,6 +167,8 @@ pub struct Forwarding<'a> {
     pub proto: &'static str,
     pub host: &'a HeaderValue,
     pub request_id: &'a HeaderValue,
+    /// The matched path route's prefix (`X-Forwarded-Prefix`).
+    pub prefix: Option<&'a HeaderValue>,
 }
 
 /// The headers sent to the upstream for a request with headers `src`.
@@ -200,6 +205,9 @@ pub fn upstream_headers(src: &HeaderMap, fwd: &Forwarding<'_>, websocket: bool) 
     out.insert(X_FORWARDED_HOST, fwd.host.clone());
     out.insert(X_FORWARDED_PROTO, HeaderValue::from_static(fwd.proto));
     out.insert(X_REQUEST_ID, fwd.request_id.clone());
+    if let Some(prefix) = fwd.prefix {
+        out.insert(X_FORWARDED_PREFIX, prefix.clone());
+    }
 
     let peer = fwd.peer.to_canonical().to_string();
     let mut chain = Vec::with_capacity(64);
@@ -315,7 +323,23 @@ mod tests {
     }
 
     fn fwd<'a>(peer: &str, trusted: bool, host: &'a HeaderValue, id: &'a HeaderValue) -> Forwarding<'a> {
-        Forwarding { peer: peer.parse().unwrap(), trusted, proto: "https", host, request_id: id }
+        Forwarding { peer: peer.parse().unwrap(), trusted, proto: "https", host, request_id: id, prefix: None }
+    }
+
+    #[test]
+    fn forwarded_prefix_is_the_routers_own() {
+        let p = parts(|b| b.uri("/api/x").header("host", "a.example.com").header("x-forwarded-prefix", "/evil"));
+        let host = HeaderValue::from_static("a.example.com");
+        let id = HeaderValue::from_static("rid");
+        let out = upstream_headers(&p.headers, &fwd("203.0.113.9", false, &host, &id), false);
+        assert!(out.get("x-forwarded-prefix").is_none());
+        // Not even from a trusted proxy.
+        let out = upstream_headers(&p.headers, &fwd("203.0.113.9", true, &host, &id), false);
+        assert!(out.get("x-forwarded-prefix").is_none());
+        let prefix = HeaderValue::from_static("/api");
+        let routed = Forwarding { prefix: Some(&prefix), ..fwd("203.0.113.9", false, &host, &id) };
+        let out = upstream_headers(&p.headers, &routed, false);
+        assert_eq!(out.get_all("x-forwarded-prefix").iter().collect::<Vec<_>>(), [&prefix]);
     }
 
     #[test]
