@@ -172,6 +172,7 @@ async fn redirect_to_another_domain_of_the_service() {
                 service_id: "web".into(),
                 certificate_id: Some("wild".into()),
                 redirect_to: Some(apex.clone()),
+                paths: Vec::new(),
             });
         })
         .await;

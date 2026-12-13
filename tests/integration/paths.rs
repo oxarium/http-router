@@ -1,0 +1,163 @@
+//! Iteration 5: path routes (`hosts[].paths`).
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use http::Method;
+use oxarium_http_router_testkit::client;
+use oxarium_http_router_testkit::fakeagent::{FakeAgent, WakeReply};
+use oxarium_http_router_testkit::routes::{ServiceSpec, UpstreamSpec};
+use oxarium_http_router_testkit::upstream::{Reserved, Upstream, echo};
+
+use crate::harness::{Stack, app_host, eventually};
+
+/// `web` on `<web>.apps…` with `api` mounted at `/api`.
+async fn web_with_api(stack: &Stack, web: &Upstream, api: &Upstream) -> String {
+    let host = app_host("web");
+    stack
+        .update(|r| {
+            r.service(ServiceSpec::new("web", "env-a", "web").upstream(UpstreamSpec::running("web-1", web.addr)));
+            r.service(ServiceSpec::new("api", "env-a", "api").upstream(UpstreamSpec::running("api-1", api.addr)));
+            r.host(&host, "web", Some("wild"));
+            r.path(&host, "/api", "api");
+        })
+        .await;
+    host
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_routes_go_to_the_mounted_service() {
+    let stack = Stack::start(&[]).await;
+    let (web, api) = (Upstream::start(echo("web")).await, Upstream::start(echo("api")).await);
+    let host = web_with_api(&stack, &web, &api).await;
+
+    let mut conn = stack.h1(&host).await;
+    for (path, name, prefix) in [
+        ("/api", "api", Some("/api")),
+        ("/api/users?id=1", "api", Some("/api")),
+        ("/apix", "web", None),
+        ("/", "web", None),
+        ("/other/api", "web", None),
+    ] {
+        let req =
+            client::request(Method::GET, &host, path).header("x-forwarded-prefix", "/spoofed").body(client::no_body());
+        let r = conn.send(req.unwrap()).await.unwrap();
+        assert_eq!(r.status, 200, "{path}");
+        let v = r.json();
+        assert_eq!(v["name"], name, "{path}");
+        // The path is passed through unchanged.
+        assert_eq!(v["path"], path);
+        let got: Vec<String> = v["headers"]["x-forwarded-prefix"]
+            .as_array()
+            .map(|a| a.iter().map(|s| s.as_str().unwrap_or("").to_owned()).collect())
+            .unwrap_or_default();
+        assert_eq!(got, prefix.map(|p| vec![p.to_owned()]).unwrap_or_default(), "{path}");
+    }
+    // HTTP/2 routes the same way.
+    let mut h2 = stack.h2(&host).await;
+    assert_eq!(h2.get(&host, "/api/x").await.unwrap().json()["name"], "api");
+
+    // The mounted service's report counts the mounted requests.
+    eventually("the mounted requests to be reported", Duration::from_secs(20), || async {
+        stack.reports_for("api").iter().map(|s| s["requests"].as_u64().unwrap_or(0)).sum::<u64>() == 3
+            && stack.reports_for("web").iter().map(|s| s["requests"].as_u64().unwrap_or(0)).sum::<u64>() == 3
+    })
+    .await;
+
+    // Without the field (an older control plane): everything to `web`.
+    stack.update(|r| r.hosts.iter_mut().for_each(|h| h.paths.clear())).await;
+    let mut conn = stack.h1(&host).await;
+    let r = conn.get(&host, "/api/users").await.unwrap();
+    assert_eq!(r.json()["name"], "web");
+    assert!(r.json()["headers"]["x-forwarded-prefix"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limits_and_status_are_the_mounted_services() {
+    let stack = Stack::start(&[]).await;
+    let (web, api) = (Upstream::start(echo("web")).await, Upstream::start(echo("api")).await);
+    let host = web_with_api(&stack, &web, &api).await;
+    stack
+        .update(|r| {
+            let s = r.service_mut("api");
+            s.max_body_bytes = Some(10);
+        })
+        .await;
+    let mut conn = stack.h1(&host).await;
+    let post = |path: &str| client::request(Method::POST, &host, path).body(client::body(vec![b'x'; 100])).unwrap();
+    assert_eq!(conn.send(post("/upload")).await.unwrap().status, 200);
+    let mut conn = stack.h1(&host).await;
+    let r = conn.send(post("/api/upload")).await.unwrap();
+    assert_eq!(r.status, 413);
+
+    stack.update(|r| r.service_mut("api").status = "suspended").await;
+    let mut conn = stack.h1(&host).await;
+    assert_eq!(conn.get(&host, "/api").await.unwrap().header("x-oxarium-error"), Some("suspended"));
+    assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
+
+    // A mount whose service has no deployment: 503, never the host's service.
+    stack
+        .update(|r| {
+            r.services.retain(|s| s.id != "api");
+        })
+        .await;
+    let mut conn = stack.h1(&host).await;
+    let r = conn.get(&host, "/api/x").await.unwrap();
+    assert_eq!(r.status, 503);
+    assert_eq!(r.header("x-oxarium-error"), Some("no_upstream"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mounted_service_is_woken_by_its_own_wake_url() {
+    let stack = Stack::start(&[]).await;
+    let web = Upstream::start(echo("web")).await;
+    let reserved = Reserved::new();
+    let api_addr = reserved.addr;
+    let slot = Arc::new(Mutex::new(Some(reserved)));
+    let running: Arc<Mutex<Option<Upstream>>> = Arc::new(Mutex::new(None));
+    let (slot2, running2) = (slot.clone(), running.clone());
+    let agent = FakeAgent::start(
+        &stack.fleet,
+        "node-7",
+        Arc::new(move |_| {
+            let (slot, running) = (slot2.clone(), running2.clone());
+            Box::pin(async move {
+                let woke = match slot.lock().unwrap().take() {
+                    Some(r) => {
+                        *running.lock().unwrap() = Some(r.start(echo("api")));
+                        true
+                    }
+                    None => false,
+                };
+                WakeReply::Ready { addr: api_addr, woke }
+            })
+        }),
+    )
+    .await;
+    let host = app_host("web");
+    stack
+        .update(|r| {
+            r.service(ServiceSpec::new("web", "env-a", "web").upstream(UpstreamSpec::running("web-1", web.addr)));
+            r.service(ServiceSpec::new("api", "env-a", "api").upstream(UpstreamSpec::sleeping(
+                "api-1",
+                &agent.node_id,
+                api_addr,
+                agent.wake_url("api-1"),
+            )));
+            r.host(&host, "web", Some("wild"));
+            r.path(&host, "/api", "api");
+        })
+        .await;
+    let mut conn = stack.h1(&host).await;
+    assert_eq!(conn.get(&host, "/").await.unwrap().json()["name"], "web");
+    assert_eq!(agent.calls(), 0, "the host's own service is running");
+    let r = conn.get(&host, "/api/hello").await.unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["name"], "api");
+    assert_eq!(agent.calls(), 1);
+    eventually("the mounted service's wake to be reported", Duration::from_secs(20), || async {
+        stack.reports_for("api").iter().any(|s| s["wakes"]["count"] == 1)
+    })
+    .await;
+    assert!(stack.reports_for("web").iter().all(|s| s["wakes"]["count"] == 0));
+}

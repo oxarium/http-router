@@ -112,6 +112,9 @@ pub struct HostSpec {
     pub service_id: String,
     pub certificate_id: Option<String>,
     pub redirect_to: Option<String>,
+    /// `(prefix, service id)`; the field is omitted when empty, as from a
+    /// control plane that predates it.
+    pub paths: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -166,7 +169,15 @@ impl RoutesSpec {
             service_id: service_id.into(),
             certificate_id: certificate_id.map(str::to_owned),
             redirect_to: None,
+            paths: Vec::new(),
         });
+        self
+    }
+
+    /// Adds a path route to an existing host.
+    pub fn path(&mut self, hostname: &str, prefix: &str, service_id: &str) -> &mut Self {
+        let host = self.hosts.iter_mut().find(|h| h.hostname == hostname).expect("host in the spec");
+        host.paths.push((prefix.into(), service_id.into()));
         self
     }
 
@@ -198,12 +209,18 @@ impl RoutesSpec {
             "acme_challenges": self.acme_challenges.iter().map(|(hostname, token, key_authorization)| json!({
                 "hostname": hostname, "token": token, "key_authorization": key_authorization,
             })).collect::<Vec<_>>(),
-            "hosts": self.hosts.iter().map(|h| json!({
-                "hostname": h.hostname,
-                "service_id": h.service_id,
-                "certificate_id": h.certificate_id,
-                "redirect_to": h.redirect_to,
-            })).collect::<Vec<_>>(),
+            "hosts": self.hosts.iter().map(|h| {
+                let mut v = json!({
+                    "hostname": h.hostname,
+                    "service_id": h.service_id,
+                    "certificate_id": h.certificate_id,
+                    "redirect_to": h.redirect_to,
+                });
+                if !h.paths.is_empty() {
+                    v["paths"] = h.paths.iter().map(|(prefix, id)| json!({ "prefix": prefix, "service_id": id })).collect();
+                }
+                v
+            }).collect::<Vec<_>>(),
             "services": self.services.iter().map(ServiceSpec::to_json).collect::<Vec<_>>(),
             "environments": self.environments.iter().map(|(id, sources)| json!({
                 "id": id, "sources": sources,

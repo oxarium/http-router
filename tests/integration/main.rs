@@ -14,6 +14,7 @@ mod failures;
 mod harness;
 mod headers;
 mod internal;
+mod paths;
 mod routing;
 mod security;
 mod streaming;
