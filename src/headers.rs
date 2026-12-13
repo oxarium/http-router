@@ -241,6 +241,53 @@ pub fn upstream_headers(src: &HeaderMap, fwd: &Forwarding<'_>, websocket: bool) 
     out
 }
 
+/// The value of the `Domain` attribute of a `Set-Cookie` value (the last
+/// one counts, RFC 6265 §5.3), without a leading dot.
+fn cookie_domain(value: &[u8]) -> Option<&[u8]> {
+    let mut domain = None;
+    for attribute in value.split(|&b| b == b';').skip(1) {
+        let attribute = attribute.trim_ascii();
+        let (name, v) = match attribute.iter().position(|&b| b == b'=') {
+            Some(i) => (&attribute[..i], &attribute[i + 1..]),
+            None => (attribute, &b""[..]),
+        };
+        if name.trim_ascii().eq_ignore_ascii_case(b"domain") {
+            let v = v.trim_ascii();
+            domain = Some(v.strip_prefix(b".").unwrap_or(v));
+        }
+    }
+    domain
+}
+
+/// Drops every `Set-Cookie` whose `Domain` is `apps_domain` itself
+/// (case-insensitive, leading dot ignored): such a cookie would reach every
+/// app of every owner. Returns how many were dropped. No allocation unless
+/// one is dropped.
+pub fn drop_apps_domain_cookies(headers: &mut HeaderMap, apps_domain: &str) -> u64 {
+    let for_apps =
+        |v: &HeaderValue| cookie_domain(v.as_bytes()).is_some_and(|d| d.eq_ignore_ascii_case(apps_domain.as_bytes()));
+    if !headers.get_all(header::SET_COOKIE).iter().any(for_apps) {
+        return 0;
+    }
+    let mut dropped = 0;
+    let kept: Vec<HeaderValue> = match headers.entry(header::SET_COOKIE) {
+        header::Entry::Occupied(entry) => entry
+            .remove_entry_mult()
+            .1
+            .filter(|v| {
+                let drop = for_apps(v);
+                dropped += u64::from(drop);
+                !drop
+            })
+            .collect(),
+        header::Entry::Vacant(_) => Vec::new(),
+    };
+    for v in kept {
+        headers.append(header::SET_COOKIE, v);
+    }
+    dropped
+}
+
 /// Removes hop-by-hop headers from an upstream response. A `101` answer to
 /// a WebSocket upgrade keeps `Connection: upgrade` and `Upgrade`.
 pub fn strip_response_headers(headers: &mut HeaderMap, switching_protocols: bool) {
@@ -340,6 +387,48 @@ mod tests {
         let routed = Forwarding { prefix: Some(&prefix), ..fwd("203.0.113.9", false, &host, &id) };
         let out = upstream_headers(&p.headers, &routed, false);
         assert_eq!(out.get_all("x-forwarded-prefix").iter().collect::<Vec<_>>(), [&prefix]);
+    }
+
+    #[test]
+    fn cookie_domains() {
+        assert_eq!(cookie_domain(b"a=b; Domain=apps.example.com; Path=/"), Some(&b"apps.example.com"[..]));
+        assert_eq!(cookie_domain(b"a=b;domain=.Apps.Example.com"), Some(&b"Apps.Example.com"[..]));
+        assert_eq!(cookie_domain(b"a=b; Domain = apps.example.com "), Some(&b"apps.example.com"[..]));
+        assert_eq!(cookie_domain(b"a=b; Domain=x.com; Domain=y.com"), Some(&b"y.com"[..]));
+        assert_eq!(cookie_domain(b"a=b; Path=/"), None);
+        // The cookie's own value is not an attribute.
+        assert_eq!(cookie_domain(b"Domain=apps.example.com"), None);
+    }
+
+    #[test]
+    fn apps_domain_cookies_are_dropped() {
+        let mut h = HeaderMap::new();
+        for v in [
+            "keep=1; Path=/",
+            "drop1=1; Domain=apps.example.com",
+            "drop2=1; domain=.APPS.example.com; Secure",
+            "keep2=1; Domain=web-x.apps.example.com",
+            "keep3=1; Domain=example.com",
+            "keep4=1; Domain=evilapps.example.com",
+        ] {
+            h.append(header::SET_COOKIE, HeaderValue::from_static(v));
+        }
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        assert_eq!(drop_apps_domain_cookies(&mut h, "apps.example.com"), 2);
+        let left: Vec<&str> = h.get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap()).collect();
+        assert_eq!(
+            left,
+            [
+                "keep=1; Path=/",
+                "keep2=1; Domain=web-x.apps.example.com",
+                "keep3=1; Domain=example.com",
+                "keep4=1; Domain=evilapps.example.com"
+            ]
+        );
+        assert_eq!(h[header::CONTENT_TYPE], "text/html");
+        assert_eq!(drop_apps_domain_cookies(&mut h, "apps.example.com"), 0);
+        let mut none = HeaderMap::new();
+        assert_eq!(drop_apps_domain_cookies(&mut none, "apps.example.com"), 0);
     }
 
     #[test]
