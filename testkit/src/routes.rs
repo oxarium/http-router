@@ -53,6 +53,8 @@ pub struct ServiceSpec {
     pub max_body_bytes: Option<u64>,
     pub response_head_timeout_s: Option<u64>,
     pub upstreams: Vec<UpstreamSpec>,
+    /// `services[].platform` (iteration 5); omitted when `None`.
+    pub platform: Option<&'static str>,
 }
 
 impl ServiceSpec {
@@ -68,7 +70,13 @@ impl ServiceSpec {
             max_body_bytes: Some(100 << 20),
             response_head_timeout_s: Some(60),
             upstreams: Vec::new(),
+            platform: None,
         }
+    }
+
+    /// A platform service (`"auth"`): no environment, no limits.
+    pub fn platform(id: &str, platform: &'static str) -> Self {
+        Self { environment_id: String::new(), max_requests: None, platform: Some(platform), ..Self::new(id, "", id) }
     }
 
     pub fn upstream(mut self, upstream: UpstreamSpec) -> Self {
@@ -82,6 +90,16 @@ impl ServiceSpec {
     }
 
     fn to_json(&self) -> Value {
+        let mut v = self.tenant_json();
+        if let (Some(platform), Some(o)) = (self.platform, v.as_object_mut()) {
+            o.insert("platform".into(), json!(platform));
+            o.remove("environment_id");
+            o.remove("internal_name");
+        }
+        v
+    }
+
+    fn tenant_json(&self) -> Value {
         json!({
             "id": self.id,
             "environment_id": self.environment_id,

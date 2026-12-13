@@ -1,4 +1,5 @@
-//! Iteration 5: path routes (`hosts[].paths`).
+//! Iteration 5: path routes (`hosts[].paths`) and the auth runtime as a
+//! platform service (`services[].platform`).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -6,7 +7,7 @@ use std::time::Duration;
 use http::Method;
 use oxarium_http_router_testkit::client;
 use oxarium_http_router_testkit::fakeagent::{FakeAgent, WakeReply};
-use oxarium_http_router_testkit::routes::{ServiceSpec, UpstreamSpec};
+use oxarium_http_router_testkit::routes::{CertSpec, ServiceSpec, UpstreamSpec};
 use oxarium_http_router_testkit::upstream::{Reserved, Upstream, echo};
 
 use crate::harness::{Stack, app_host, eventually};
@@ -160,4 +161,56 @@ async fn a_mounted_service_is_woken_by_its_own_wake_url() {
     })
     .await;
     assert!(stack.reports_for("web").iter().all(|s| s["wakes"]["count"] == 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_auth_runtime_is_a_platform_service() {
+    let auth_domain = "auth.oxarium.test";
+    let stack = Stack::start(&[]).await;
+    let runtime = Upstream::start(echo("auth")).await;
+    let cert = stack.sites.site(&[&format!("*.{auth_domain}")]);
+    let signin = format!("acme.{auth_domain}");
+    let agent = FakeAgent::start(
+        &stack.fleet,
+        "node-9",
+        Arc::new(|_| Box::pin(async { WakeReply::Error(409, "instance_not_wakeable") })),
+    )
+    .await;
+    stack
+        .update(|r| {
+            r.certificate(CertSpec::new("auth-wild", &[&format!("*.{auth_domain}")], &cert));
+            r.service(
+                ServiceSpec::platform("auth-runtime", "auth").upstream(UpstreamSpec::running("cp-1", runtime.addr)),
+            );
+            r.host(&signin, "auth-runtime", Some("auth-wild"));
+        })
+        .await;
+    let mut conn = stack.h1(&signin).await;
+    let r = conn.get(&signin, "/.well-known/jwks.json").await.unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["name"], "auth");
+    assert_eq!(r.json()["headers"]["x-forwarded-host"][0], signin);
+    assert_eq!(r.json()["headers"]["x-forwarded-proto"][0], "https");
+
+    // Never woken, whatever the routes say about an upstream.
+    stack
+        .update(|r| {
+            let s = r.service_mut("auth-runtime");
+            s.upstreams = vec![UpstreamSpec::sleeping("cp-1", &agent.node_id, runtime.addr, agent.wake_url("cp-1"))];
+        })
+        .await;
+    let mut conn = stack.h1(&signin).await;
+    let r = conn.get(&signin, "/").await.unwrap();
+    assert_eq!(r.status, 503);
+    assert_eq!(agent.calls(), 0);
+
+    // Not a tenant service: absent from the reports.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(!stack.cp.reports().is_empty());
+    assert!(stack.reports_for("auth-runtime").is_empty());
+
+    // An unknown platform is not routed.
+    stack.update(|r| r.service_mut("auth-runtime").platform = Some("billing")).await;
+    let mut conn = stack.h1(&signin).await;
+    assert_eq!(conn.get(&signin, "/").await.unwrap().header("x-oxarium-error"), Some("no_upstream"));
 }
