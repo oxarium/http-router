@@ -22,6 +22,7 @@ use serde::Deserialize;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
+use crate::analytics::{Collect, Exclusion, Salt};
 use crate::config::Cidr;
 use crate::stats::{ServiceRegistry, ServiceState};
 
@@ -84,6 +85,9 @@ pub struct Service {
     pub status: ServiceStatus,
     pub limits: Limits,
     pub upstreams: Vec<Upstream>,
+    /// `services[].analytics`: the router answers `/_oxarium/a.js` and
+    /// `/_oxarium/e` on the service's hostnames (`None`: they go to the app).
+    pub analytics: Option<Collect>,
     /// Counters and gauges, shared by every snapshot that routes this
     /// service.
     pub state: Arc<ServiceState>,
@@ -183,6 +187,9 @@ pub struct Snapshot {
     /// ACME challenges by token.
     challenges: HashMap<Box<str>, Challenge>,
     pub trusted_proxies: Vec<Cidr>,
+    /// The day's salt of visitor hashes (`analytics`). `None`: events are
+    /// sent without a visitor.
+    pub analytics_salt: Option<Arc<Salt>>,
     certificates: HashMap<Box<str>, Certificate>,
     /// Certificates by exact name, and by the parent domain of wildcard
     /// names (`*.apps.example.com` is stored under `apps.example.com`).
@@ -242,6 +249,24 @@ struct RawSnapshot {
     services: Vec<RawService>,
     #[serde(default)]
     environments: Vec<RawEnvironment>,
+    /// From iteration 7: the day's salt of visitor hashes.
+    #[serde(default)]
+    analytics: Option<RawSalt>,
+}
+
+// No `Debug`: `salt` is a secret.
+#[derive(Deserialize)]
+struct RawSalt {
+    day: String,
+    salt: Zeroizing<String>,
+}
+
+#[derive(Deserialize)]
+struct RawCollect {
+    project_id: String,
+    /// Not in iteration 7's snapshot: honoured when a control plane sends it.
+    #[serde(default)]
+    excluded_paths: Vec<String>,
 }
 
 // No `Debug`: `key_pem` is a secret.
@@ -300,6 +325,9 @@ struct RawService {
     /// From iteration 5: `"auth"` for the auth runtime.
     #[serde(default)]
     platform: Option<String>,
+    /// From iteration 7: present when the service's project collects analytics.
+    #[serde(default)]
+    analytics: Option<RawCollect>,
 }
 
 #[derive(Deserialize, Default)]
@@ -435,7 +463,28 @@ fn parse_certificate(raw: &RawCertificate, previous: &Snapshot) -> Result<Certif
     Ok(Certificate { fingerprint, names, key: Arc::new(certified) })
 }
 
-fn parse_service(raw: RawService, registry: &ServiceRegistry) -> Result<(Service, Option<String>), RouteError> {
+/// `services[].analytics`. Invalid rules are left out (and reported); a
+/// missing project id turns collection off for the service.
+fn parse_collect(raw: RawCollect, skipped: &mut Vec<String>, id: &str) -> Option<Collect> {
+    if raw.project_id.is_empty() || raw.project_id.len() > 64 || !raw.project_id.is_ascii() {
+        skipped.push(format!("service {id}: analytics without a valid project_id"));
+        return None;
+    }
+    let mut excluded = Vec::with_capacity(raw.excluded_paths.len().min(20));
+    for rule in raw.excluded_paths.iter().take(20) {
+        match Exclusion::parse(rule) {
+            Some(r) => excluded.push(r),
+            None => skipped.push(format!("service {id}: invalid analytics excluded path")),
+        }
+    }
+    Some(Collect { project_id: raw.project_id.into(), excluded: excluded.into_boxed_slice() })
+}
+
+fn parse_service(
+    raw: RawService,
+    registry: &ServiceRegistry,
+    skipped: &mut Vec<String>,
+) -> Result<(Service, Option<String>), RouteError> {
     let platform = match raw.platform.as_deref() {
         None => None,
         Some("auth") => Some(Platform::Auth),
@@ -487,6 +536,11 @@ fn parse_service(raw: RawService, registry: &ServiceRegistry) -> Result<(Service
         max_body_bytes: raw.limits.max_body_bytes,
         response_head_timeout: raw.limits.response_head_timeout_s.filter(|s| *s > 0).map(Duration::from_secs),
     };
+    // Platform services never collect.
+    let analytics = match raw.analytics {
+        Some(c) if platform.is_none() => parse_collect(c, skipped, &printable(&raw.id)),
+        _ => None,
+    };
     let state = registry.get(&raw.id);
     state.set_platform(platform.is_some());
     Ok((
@@ -498,6 +552,7 @@ fn parse_service(raw: RawService, registry: &ServiceRegistry) -> Result<(Service
             status,
             limits,
             upstreams,
+            analytics,
             state,
         },
         internal_name,
@@ -531,6 +586,14 @@ pub fn parse_snapshot(
         }
     }
 
+    if let Some(a) = &raw.analytics {
+        match Salt::parse(&a.day, &a.salt) {
+            Some(salt) => snapshot.analytics_salt = Some(Arc::new(salt)),
+            // Never the salt itself: it is a secret.
+            None => skipped.push("analytics: invalid day or salt".to_owned()),
+        }
+    }
+
     for raw_cert in &raw.certificates {
         match parse_certificate(raw_cert, previous) {
             Ok(cert) => {
@@ -548,7 +611,7 @@ pub fn parse_snapshot(
 
     for raw_service in raw.services {
         let id = printable(&raw_service.id);
-        match parse_service(raw_service, registry) {
+        match parse_service(raw_service, registry, &mut skipped) {
             Ok((service, internal_name)) => {
                 let service = Arc::new(service);
                 if let Some(name) = internal_name {
@@ -875,6 +938,38 @@ mod tests {
         assert!(!s.services["web"].state.is_platform());
         assert_eq!(s.hosts["acme.auth.example.com"].route("/x").0.map(|s| &*s.id), Some("auth"));
         assert_eq!(s.hosts["web.apps.example.com"].route("/auth").0.map(|s| &*s.id), Some("web"));
+    }
+
+    #[test]
+    fn analytics_salt_and_collection() {
+        let (snapshot, skipped) = parse(serde_json::json!({
+            "generation": 3,
+            "analytics": { "day": "2026-12-13", "salt": "q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq80=" },
+            "services": [
+                { "id": "on", "environment_id": "e", "status": "active",
+                  "analytics": { "project_id": "p1", "excluded_paths": ["/admin*", "bad"] } },
+                { "id": "off", "environment_id": "e", "status": "active" },
+                { "id": "broken", "environment_id": "e", "status": "active", "analytics": { "project_id": "" } },
+                { "id": "auth", "platform": "auth", "status": "active", "analytics": { "project_id": "p2" } }
+            ]
+        }));
+        assert_eq!(snapshot.analytics_salt.as_ref().map(|s| &*s.day), Some("2026-12-13"));
+        let on = snapshot.services["on"].analytics.as_ref().unwrap();
+        assert_eq!(&*on.project_id, "p1");
+        assert!(on.excludes("/admin/x"));
+        assert_eq!(on.excluded.len(), 1);
+        assert!(snapshot.services["off"].analytics.is_none());
+        // Still routed, without collection.
+        assert!(snapshot.services["broken"].analytics.is_none());
+        assert!(snapshot.services["auth"].analytics.is_none());
+        assert_eq!(skipped.0.len(), 2, "{skipped:?}");
+        assert!(skipped.0.iter().all(|e| !e.contains("q83v")));
+
+        let (snapshot, skipped) = parse(serde_json::json!({
+            "generation": 4, "analytics": { "day": "2026-12-13", "salt": "secretbutnotbase64" }
+        }));
+        assert!(snapshot.analytics_salt.is_none());
+        assert_eq!(skipped.0, ["analytics: invalid day or salt"]);
     }
 
     #[test]
