@@ -68,7 +68,7 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
     };
     let peer = conn.peer.ip().to_canonical();
     let snapshot = router.routes.snapshot();
-    let (service, proto, trusted, prefix) = match &conn.listener {
+    let (service, proto, trusted, prefix, cookie_domain) = match &conn.listener {
         Listener::Https { sni } => {
             if host.name != **sni {
                 return refuse(Reason::Misdirected);
@@ -87,7 +87,8 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
             };
             let trusted = config.trusted_proxies.iter().chain(&snapshot.trusted_proxies).any(|net| net.contains(peer));
             let prefix = path_route.map(|p| p.header.clone());
-            (service.clone(), "https", trusted, prefix)
+            let cookie_domain = if route.under_apps_domain { snapshot.apps_domain.clone() } else { None };
+            (service.clone(), "https", trusted, prefix, cookie_domain)
         }
         Listener::Internal => {
             let Some(environment) = snapshot.environment_of(peer) else {
@@ -96,7 +97,7 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
             let Some(service) = snapshot.internal_service(environment, &host.name) else {
                 return refuse(Reason::UnknownHost);
             };
-            (service.clone(), "http", false, None)
+            (service.clone(), "http", false, None, None)
         }
     };
     drop(snapshot);
@@ -104,7 +105,7 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
     let forwarding =
         Forwarding { peer, trusted, proto, host: &host.raw, request_id: &request_id, prefix: prefix.as_ref() };
     let method = parts.method.clone();
-    let response = forward(router, service.clone(), parts, body, &forwarding, started).await;
+    let response = forward(router, service.clone(), parts, body, &forwarding, cookie_domain.as_deref(), started).await;
     tracing::debug!(
         service = %service.id,
         host = %host_for_log(&host),
@@ -319,6 +320,7 @@ async fn forward(
     mut parts: http::request::Parts,
     body: Incoming,
     forwarding: &Forwarding<'_>,
+    cookie_domain: Option<&str>,
     started: Instant,
 ) -> Response<RespBody> {
     let config = &router.config;
@@ -529,6 +531,14 @@ async fn forward(
         let (response_parts, incoming) = response.into_parts();
         let mut response_headers = response_parts.headers;
         headers::strip_response_headers(&mut response_headers, switching);
+        if let Some(domain) = cookie_domain {
+            let dropped = headers::drop_apps_domain_cookies(&mut response_headers, domain);
+            if dropped > 0 {
+                counters.cookies_dropped.fetch_add(dropped, Ordering::Relaxed);
+                // Never the cookie itself: names and values are the app's.
+                tracing::debug!(service = %service.id, dropped, "dropped Set-Cookie for the apps domain");
+            }
+        }
         track.add_bytes_out(headers::head_len(15, &response_headers));
 
         let body = match (upstream_upgrade, client_upgrade.take()) {
