@@ -259,13 +259,23 @@ fn cookie_domain(value: &[u8]) -> Option<&[u8]> {
     domain
 }
 
-/// Drops every `Set-Cookie` whose `Domain` is `apps_domain` itself
-/// (case-insensitive, leading dot ignored): such a cookie would reach every
-/// app of every owner. Returns how many were dropped. No allocation unless
-/// one is dropped.
+/// Whether `domain` is `apps_domain` or one of its parent domains
+/// (case-insensitive): `example.com` and `com` for `apps.example.com`.
+fn covers_apps_domain(domain: &[u8], apps_domain: &[u8]) -> bool {
+    if domain.is_empty() || domain.len() > apps_domain.len() {
+        return false;
+    }
+    let start = apps_domain.len() - domain.len();
+    apps_domain[start..].eq_ignore_ascii_case(domain) && (start == 0 || apps_domain[start - 1] == b'.')
+}
+
+/// Drops every `Set-Cookie` whose `Domain` is `apps_domain` itself or one of
+/// its parent domains (case-insensitive, leading dot ignored): such a cookie
+/// would reach every app of every owner. Returns how many were dropped. No
+/// allocation unless one is dropped.
 pub fn drop_apps_domain_cookies(headers: &mut HeaderMap, apps_domain: &str) -> u64 {
     let for_apps =
-        |v: &HeaderValue| cookie_domain(v.as_bytes()).is_some_and(|d| d.eq_ignore_ascii_case(apps_domain.as_bytes()));
+        |v: &HeaderValue| cookie_domain(v.as_bytes()).is_some_and(|d| covers_apps_domain(d, apps_domain.as_bytes()));
     if !headers.get_all(header::SET_COOKIE).iter().any(for_apps) {
         return 0;
     }
@@ -408,21 +418,25 @@ mod tests {
             "drop1=1; Domain=apps.example.com",
             "drop2=1; domain=.APPS.example.com; Secure",
             "keep2=1; Domain=web-x.apps.example.com",
-            "keep3=1; Domain=example.com",
+            "drop3=1; Domain=example.com",
+            "drop4=1; Domain=.COM",
             "keep4=1; Domain=evilapps.example.com",
+            "keep5=1; Domain=ample.com",
+            "keep6=1; Domain=",
         ] {
             h.append(header::SET_COOKIE, HeaderValue::from_static(v));
         }
         h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
-        assert_eq!(drop_apps_domain_cookies(&mut h, "apps.example.com"), 2);
+        assert_eq!(drop_apps_domain_cookies(&mut h, "apps.example.com"), 4);
         let left: Vec<&str> = h.get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap()).collect();
         assert_eq!(
             left,
             [
                 "keep=1; Path=/",
                 "keep2=1; Domain=web-x.apps.example.com",
-                "keep3=1; Domain=example.com",
-                "keep4=1; Domain=evilapps.example.com"
+                "keep4=1; Domain=evilapps.example.com",
+                "keep5=1; Domain=ample.com",
+                "keep6=1; Domain="
             ]
         );
         assert_eq!(h[header::CONTENT_TYPE], "text/html");
