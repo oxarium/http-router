@@ -67,8 +67,18 @@ pub struct Limits {
     pub response_head_timeout: Option<Duration>,
 }
 
+/// A service the platform runs itself (`services[].platform`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    /// The auth runtime behind the sign-in hosts (`auth.md`).
+    Auth,
+}
+
 pub struct Service {
     pub id: Box<str>,
+    /// `Some` for a platform service: never woken, no `internal_name`, not
+    /// in the reports.
+    pub platform: Option<Platform>,
     pub environment_id: Box<str>,
     pub name: Box<str>,
     pub status: ServiceStatus,
@@ -266,6 +276,7 @@ struct RawPath {
 #[derive(Deserialize)]
 struct RawService {
     id: String,
+    #[serde(default)]
     environment_id: String,
     #[serde(default)]
     name: String,
@@ -278,6 +289,9 @@ struct RawService {
     limits: RawLimits,
     #[serde(default)]
     upstreams: Vec<RawUpstream>,
+    /// From iteration 5: `"auth"` for the auth runtime.
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -414,7 +428,14 @@ fn parse_certificate(raw: &RawCertificate, previous: &Snapshot) -> Result<Certif
 }
 
 fn parse_service(raw: RawService, registry: &ServiceRegistry) -> Result<(Service, Option<String>), RouteError> {
-    if raw.id.is_empty() || raw.environment_id.is_empty() {
+    let platform = match raw.platform.as_deref() {
+        None => None,
+        Some("auth") => Some(Platform::Auth),
+        // A platform service this version does not know must not route.
+        Some(_) => return Err(err("unknown platform")),
+    };
+    // A tenant service belongs to an environment; a platform service may not.
+    if raw.id.is_empty() || (platform.is_none() && raw.environment_id.is_empty()) {
         return Err(err("missing id or environment_id"));
     }
     let status = match raw.status.as_str() {
@@ -434,7 +455,11 @@ fn parse_service(raw: RawService, registry: &ServiceRegistry) -> Result<(Service
             // Unknown states get no new requests, like `draining`.
             _ => UpstreamState::Draining,
         };
-        let wake = u.wake_url.as_deref().map(parse_wake_url).transpose()?;
+        // A platform service is never woken, whatever the routes say.
+        let wake = match platform {
+            Some(_) => None,
+            None => u.wake_url.as_deref().map(parse_wake_url).transpose()?,
+        };
         upstreams.push(Upstream {
             instance_id: u.instance_id.into(),
             node_id: u.node_id.into(),
@@ -444,6 +469,8 @@ fn parse_service(raw: RawService, registry: &ServiceRegistry) -> Result<(Service
         });
     }
     let internal_name = match raw.internal_name {
+        // Instances never reach a platform service by name.
+        Some(_) if platform.is_some() => None,
         Some(n) => Some(normalize_hostname(&n, false).ok_or_else(|| err("invalid internal_name"))?),
         None => None,
     };
@@ -453,9 +480,11 @@ fn parse_service(raw: RawService, registry: &ServiceRegistry) -> Result<(Service
         response_head_timeout: raw.limits.response_head_timeout_s.filter(|s| *s > 0).map(Duration::from_secs),
     };
     let state = registry.get(&raw.id);
+    state.set_platform(platform.is_some());
     Ok((
         Service {
             id: raw.id.into(),
+            platform,
             environment_id: raw.environment_id.into(),
             name: raw.name.into(),
             status,
@@ -554,6 +583,11 @@ pub fn parse_snapshot(
                 continue;
             }
             let service = snapshot.services.get(p.service_id.as_str()).cloned();
+            // Only tenant services are mounted under a path.
+            if service.as_ref().is_some_and(|s| s.platform.is_some()) {
+                skipped.push(format!("host {hostname}: path route to a platform service"));
+                continue;
+            }
             paths.push(PathRoute { prefix: p.prefix.into(), header, service });
         }
         // Longest first: the first match is the longest one.
@@ -790,6 +824,36 @@ mod tests {
         for h in ["b.example.com", "c.example.com"] {
             assert_eq!(s.hosts[h].route("/api").0.map(|s| &*s.id), Some("web"));
         }
+    }
+
+    #[test]
+    fn platform_services() {
+        let (s, skipped) = parse(serde_json::json!({
+            "generation": 1,
+            "services": [
+                { "id": "auth", "platform": "auth", "status": "active", "internal_name": "auth.internal",
+                  "upstreams": [ { "address": "10.90.0.2", "port": 8081, "state": "running",
+                                   "wake_url": "https://10.90.0.7:8491/node/v1/instances/x/wake" } ] },
+                { "id": "other", "platform": "billing", "status": "active", "upstreams": [] },
+                { "id": "web", "environment_id": "e", "status": "active", "port": 80 }
+            ],
+            "hosts": [
+                { "hostname": "acme.auth.example.com", "service_id": "auth" },
+                { "hostname": "web.apps.example.com", "service_id": "web",
+                  "paths": [ { "prefix": "/auth", "service_id": "auth" } ] }
+            ]
+        }));
+        assert_eq!(skipped.0.len(), 2, "{skipped:?}");
+        let auth = &s.services["auth"];
+        assert_eq!(auth.platform, Some(Platform::Auth));
+        assert!(auth.upstreams[0].wake.is_none());
+        assert!(auth.state.is_platform());
+        assert!(s.internal_service("", "auth.internal").is_none());
+        assert!(!s.services.contains_key("other"));
+        assert!(s.services["web"].platform.is_none());
+        assert!(!s.services["web"].state.is_platform());
+        assert_eq!(s.hosts["acme.auth.example.com"].route("/x").0.map(|s| &*s.id), Some("auth"));
+        assert_eq!(s.hosts["web.apps.example.com"].route("/auth").0.map(|s| &*s.id), Some("web"));
     }
 
     #[test]
