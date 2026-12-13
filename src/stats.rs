@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::analytics::{Buffer, Event};
+
 /// Latency histogram in milliseconds: one bucket per millisecond below 16,
 /// then four buckets per power of two (at most 25 % wide) up to ~18 minutes.
 /// Fixed size, lock-free, 320 bytes per service.
@@ -241,6 +243,10 @@ pub struct ServiceReport {
     /// control plane that does not know it sees what it always saw.
     #[serde(skip_serializing_if = "is_zero")]
     pub cookies_dropped: u64,
+    /// Iteration 7: analytics events since the last report (at most
+    /// 2 000); left out when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub analytics: Vec<Event>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -263,6 +269,8 @@ pub struct ServiceState {
     /// Requests held right now (for the cap on held requests).
     pub holding: AtomicUsize,
     pub counters: Counters,
+    /// Analytics events waiting for the next report.
+    pub analytics: Mutex<Buffer>,
     awake: Mutex<Vec<Awake>>,
     /// A platform service (`services[].platform`): counted, never reported
     /// as a tenant service.
@@ -277,6 +285,7 @@ impl ServiceState {
             in_flight: AtomicUsize::new(0),
             holding: AtomicUsize::new(0),
             counters: Counters::default(),
+            analytics: Mutex::new(Buffer::default()),
             awake: Mutex::new(Vec::new()),
             platform: AtomicBool::new(false),
         }
@@ -307,6 +316,10 @@ impl ServiceState {
         self.awake.lock().unwrap_or_else(PoisonError::into_inner).retain(|a| &*a.instance_id != instance_id);
     }
 
+    fn has_events(&self) -> bool {
+        !self.analytics.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+    }
+
     fn idle(&self) -> bool {
         self.in_flight.load(Ordering::Relaxed) == 0 && self.holding.load(Ordering::Relaxed) == 0
     }
@@ -318,8 +331,21 @@ pub struct ServiceRegistry {
     states: Mutex<HashMap<Box<str>, Arc<ServiceState>>>,
 }
 
-/// What [`ServiceRegistry::collect`] took, to restore if the report fails.
-pub struct Collected(Vec<(Arc<ServiceState>, Taken)>);
+/// One service's entry of a report, with what it took from the service so
+/// it can be put back if the report is not delivered.
+pub struct Collected {
+    pub report: ServiceReport,
+    state: Arc<ServiceState>,
+    taken: Taken,
+}
+
+impl Collected {
+    /// Puts the counters and events back so the next report carries them.
+    pub fn restore(self) {
+        self.state.counters.restore(&self.taken);
+        self.state.analytics.lock().unwrap_or_else(PoisonError::into_inner).restore(self.report.analytics);
+    }
+}
 
 impl ServiceRegistry {
     /// The state of service `id`, created on first use.
@@ -344,29 +370,29 @@ impl ServiceRegistry {
     /// Takes every service's counters since the last call. Services that
     /// are no longer routed (`live` says which are), idle and fully reported
     /// are forgotten.
-    pub fn collect(&self, live: impl Fn(&str) -> bool) -> (Vec<ServiceReport>, Collected) {
+    pub fn collect(&self, live: impl Fn(&str) -> bool) -> Vec<Collected> {
         let all: Vec<Arc<ServiceState>> =
             self.states.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect();
-        let mut reports = Vec::new();
         let mut collected = Vec::new();
         let mut gone = Vec::new();
         for state in all {
             // A request that arrived before the last report and is answered
             // after it has no `requests` count in this one, only a status
             // (or bytes): that still makes a report entry.
-            if state.counters.untouched() {
+            if state.counters.untouched() && !state.has_events() {
                 if state.idle() && !live(&state.id) {
                     gone.push(state.id.clone());
                 }
                 continue;
             }
             let taken = state.counters.take();
+            let analytics = state.analytics.lock().unwrap_or_else(PoisonError::into_inner).take();
             // Platform services are not tenants': their counters are reset
             // and go nowhere.
             if state.is_platform() {
                 continue;
             }
-            reports.push(ServiceReport {
+            let report = ServiceReport {
                 id: state.id.to_string(),
                 requests: taken.requests,
                 status_2xx: taken.status_2xx,
@@ -381,8 +407,9 @@ impl ServiceRegistry {
                 held: taken.held,
                 shed: taken.shed,
                 cookies_dropped: taken.cookies_dropped,
-            });
-            collected.push((state, taken));
+                analytics,
+            };
+            collected.push(Collected { report, state, taken });
         }
         if !gone.is_empty() {
             let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
@@ -394,14 +421,7 @@ impl ServiceRegistry {
                 }
             }
         }
-        (reports, Collected(collected))
-    }
-
-    /// Puts counters back so the next report carries them.
-    pub fn restore(&self, collected: Collected) {
-        for (state, taken) in collected.0 {
-            state.counters.restore(&taken);
-        }
+        collected
     }
 }
 
@@ -457,22 +477,23 @@ mod tests {
         a.counters.record_status(503);
         a.counters.record_wake(Duration::from_millis(400));
         drop(a);
-        let (reports, collected) = reg.collect(|_| true);
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].requests, 3);
-        assert_eq!(reports[0].status_2xx, 2);
-        assert_eq!(reports[0].status_5xx, 1);
-        assert_eq!(reports[0].wakes.count, 1);
+        let collected = reg.collect(|_| true);
+        assert_eq!(collected.len(), 1);
+        let report = &collected[0].report;
+        assert_eq!(report.requests, 3);
+        assert_eq!(report.status_2xx, 2);
+        assert_eq!(report.status_5xx, 1);
+        assert_eq!(report.wakes.count, 1);
         // A failed report: the counters come back.
-        reg.restore(collected);
-        let (reports, _) = reg.collect(|_| true);
-        assert_eq!(reports[0].requests, 3);
-        assert_eq!(reports[0].wakes.max_ms, 400);
+        collected.into_iter().for_each(Collected::restore);
+        let collected = reg.collect(|_| true);
+        assert_eq!(collected[0].report.requests, 3);
+        assert_eq!(collected[0].report.wakes.max_ms, 400);
+        drop(collected);
         // Nothing new: no entry; a service that is gone is forgotten.
-        let (reports, _) = reg.collect(|_| true);
-        assert!(reports.is_empty());
+        assert!(reg.collect(|_| true).is_empty());
         assert_eq!(reg.len(), 1);
-        let (_, _) = reg.collect(|_| false);
+        let _ = reg.collect(|_| false);
         assert_eq!(reg.len(), 0);
     }
 
@@ -484,10 +505,43 @@ mod tests {
         auth.counters.requests.fetch_add(5, Ordering::Relaxed);
         let web = reg.get("web");
         web.counters.requests.fetch_add(1, Ordering::Relaxed);
-        let (reports, _) = reg.collect(|_| true);
-        assert_eq!(reports.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["web"]);
+        let collected = reg.collect(|_| true);
+        assert_eq!(collected.iter().map(|c| c.report.id.as_str()).collect::<Vec<_>>(), ["web"]);
         // Taken all the same: nothing piles up.
         assert_eq!(auth.counters.requests.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn analytics_events_make_an_entry_and_come_back_after_a_failure() {
+        let reg = ServiceRegistry::default();
+        let web = reg.get("web");
+        let event = crate::analytics::Event {
+            name: None,
+            path: Some("/".into()),
+            referrer: None,
+            utm_source: None,
+            utm_medium: None,
+            utm_campaign: None,
+            visitor: None,
+            at: crate::analytics::At(0),
+            weight: 1,
+        };
+        web.analytics.lock().unwrap().push(event.clone()).unwrap();
+        web.analytics.lock().unwrap().push(event).unwrap();
+        let collected = reg.collect(|_| true);
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].report.requests, 0);
+        assert_eq!(collected[0].report.analytics.len(), 2);
+        let json = serde_json::to_value(&collected[0].report).unwrap();
+        assert_eq!(json["analytics"].as_array().unwrap().len(), 2);
+        collected.into_iter().for_each(Collected::restore);
+        let collected = reg.collect(|_| true);
+        assert_eq!(collected[0].report.analytics.len(), 2);
+        // Nothing left: no entry, and no `analytics` key in an entry without events.
+        assert!(reg.collect(|_| true).is_empty());
+        web.counters.requests.fetch_add(1, Ordering::Relaxed);
+        let json = serde_json::to_value(&reg.collect(|_| true)[0].report).unwrap();
+        assert!(json.get("analytics").is_none());
     }
 
     #[test]
