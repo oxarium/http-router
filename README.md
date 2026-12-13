@@ -49,6 +49,7 @@ writes no files: routes, certificates and private keys live in memory only.
 | `pool` | Upstream connections |
 | `wake` | Wake calls, one per instance at a time |
 | `stats` | Per-service counters and latency histograms |
+| `analytics` | `/_oxarium/a.js` and `/_oxarium/e`: checks, visitor hash, per-service event buffer, per-address limit |
 
 Everything a request needs is read from one immutable snapshot behind an
 atomic pointer. A new snapshot replaces it in one step; requests and TLS
@@ -241,7 +242,22 @@ carries the reason: `waking_timeout`, `no_upstream`, `upstream_failed`,
   logged by its id; the rest of the snapshot is used.
 * Report: `POST /agent/v1/http-router/report` every 10 s with the counters
   since the last accepted report; services without traffic are left out. A
-  report that fails is added to the next one.
+  report that fails (`503 overloaded` included) is added to the next one,
+  analytics events too. A report over 4 MiB goes out as several.
+
+### Analytics (iteration 7)
+
+For a service whose snapshot entry has `analytics`, the router answers
+`GET /_oxarium/a.js` (the sdk's script, `assets/a.js`, pinned in
+`assets/a.js.pin`; `scripts/sync-analytics-script.sh` refreshes it) and
+`POST /_oxarium/e` on its hostnames; the app never sees these requests and
+they are not counted as its requests. An event (≤ 2 KiB, else `400`) is
+answered `202` and dropped when the `User-Agent` is empty or on the bot list,
+the `Origin` is not the request's host, the address sent more than 60 this
+minute, it is malformed, or its path is excluded. Kept events get the visitor
+hash (`contract/insights.md`) and their arrival time and wait in the service's
+buffer: at most 2 000 per report, beyond that every n-th with a weight. Other
+paths pay one prefix check.
 
 ## What the backend must match
 
