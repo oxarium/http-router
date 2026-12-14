@@ -774,6 +774,23 @@ impl RouteStore {
         self.changed.send_replace(generation);
     }
 
+    /// Waits until the first snapshot is installed, at most `within`; whether it was.
+    pub async fn first_snapshot(&self, within: std::time::Duration) -> bool {
+        let mut changed = self.changed.subscribe();
+        if self.has_snapshot() {
+            return true;
+        }
+        let wait = async {
+            while !self.has_snapshot() {
+                if changed.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(within, wait).await;
+        self.has_snapshot()
+    }
+
     /// Notified with the generation whenever a snapshot is installed.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
@@ -801,6 +818,19 @@ impl ResolvesServerCert for CertificateResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn first_snapshot_waits_for_the_first_install_or_gives_up() {
+        let store = std::sync::Arc::new(RouteStore::new());
+        assert!(!store.first_snapshot(std::time::Duration::from_secs(10)).await);
+        let later = store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            later.replace(Snapshot::default());
+        });
+        assert!(store.first_snapshot(std::time::Duration::from_secs(10)).await);
+        assert!(store.first_snapshot(std::time::Duration::ZERO).await);
+    }
 
     fn parse(json: serde_json::Value) -> (Snapshot, Skipped) {
         parse_snapshot(json.to_string().as_bytes(), &Snapshot::default(), &ServiceRegistry::default()).unwrap()

@@ -72,6 +72,11 @@ pub async fn run(router: Arc<Router>, listener: TcpListener, kind: Kind) {
         let router = router.clone();
         tokio::spawn(async move {
             let _slot = slot;
+            // A router that just started (a replacement next to the old one) has no hosts and no
+            // certificates yet: hold the connection until the first snapshot instead of failing it.
+            if !router.routes.has_snapshot() {
+                router.routes.first_snapshot(FIRST_SNAPSHOT_WAIT).await;
+            }
             match kind {
                 Kind::Https => https_connection(router, stream, peer).await,
                 Kind::Http | Kind::Internal => plain_connection(router, stream, peer, kind).await,
@@ -82,6 +87,8 @@ pub async fn run(router: Arc<Router>, listener: TcpListener, kind: Kind) {
 
 /// Response bytes buffered per HTTP/2 stream.
 const H2_SEND_BUFFER: usize = 64 * 1024;
+/// Longest a connection waits for the router's first routes snapshot (fleet-protocol.md).
+const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_secs(10);
 
 fn h1_builder(router: &Router) -> http1::Builder {
     let config = &router.config;
