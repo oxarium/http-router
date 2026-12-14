@@ -235,7 +235,7 @@ async fn start_router(
         listeners.https[0].local_addr().unwrap(),
         listeners.http[0].local_addr().unwrap(),
         listeners.internal.local_addr().unwrap(),
-        listeners.health.local_addr().unwrap(),
+        listeners.health_addr().unwrap(),
     ];
     let router = oxarium_http_router::start(config, listeners).expect("router start");
     (router, addrs)

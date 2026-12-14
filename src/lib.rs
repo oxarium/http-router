@@ -30,6 +30,7 @@ pub mod wake;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::TcpListener;
 
@@ -42,7 +43,10 @@ pub struct Listeners {
     pub https: Vec<TcpListener>,
     pub http: Vec<TcpListener>,
     pub internal: TcpListener,
-    pub health: TcpListener,
+    /// Bound without `SO_REUSEPORT`, so no other process can answer the
+    /// node's health checks beside this router. `Err(addr)`: a previous
+    /// router still holds it during a replacement; bound when it lets go.
+    pub health: Result<TcpListener, SocketAddr>,
 }
 
 impl Listeners {
@@ -56,20 +60,65 @@ impl Listeners {
             http.push(bind(*addr)?);
         }
         let internal = bind(config.internal_listen)?;
-        let health = bind(config.health_listen)?;
+        let health = match bind_exclusive(config.health_listen) {
+            Ok(listener) => Ok(listener),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                tracing::info!(addr = %config.health_listen, "health port held by the previous router; bound when it stops");
+                Err(config.health_listen)
+            }
+            Err(e) => return Err(e),
+        };
         Ok(Self { https, http, internal, health })
+    }
+
+    /// The health listener's address (the configured one while it waits).
+    pub fn health_addr(&self) -> std::io::Result<SocketAddr> {
+        match &self.health {
+            Ok(listener) => listener.local_addr(),
+            Err(addr) => Ok(*addr),
+        }
     }
 }
 
+/// How long a replacement waits for the previous router to free the health port.
+const HEALTH_PORT_WAIT: Duration = Duration::from_secs(60);
+
+/// A replacement on the same host binds next to the running router; the kernel spreads new
+/// connections over both until the old one closes (fleet-protocol.md, host network).
 fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    bind_with(addr, true)
+}
+
+/// The health port has no `SO_REUSEPORT` (security review L4): another process of the same
+/// uid on the host network could otherwise bind beside it and answer the health checks.
+fn bind_exclusive(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    bind_with(addr, false)
+}
+
+/// Binds the health port once the previous router has closed it; `None` after `within`.
+async fn bind_health_when_free(addr: SocketAddr, within: Duration) -> Option<TcpListener> {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        match bind_exclusive(addr) {
+            Ok(listener) => return Some(listener),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => {
+                tracing::error!(addr = %addr, error = %e, "cannot bind the health port");
+                return None;
+            }
+        }
+    }
+}
+
+fn bind_with(addr: SocketAddr, reuseport: bool) -> std::io::Result<TcpListener> {
     let socket = match addr {
         SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
         SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
     };
     socket.set_reuseaddr(true)?;
-    // A replacement on the same host binds next to the running router; the kernel spreads new
-    // connections over both until the old one closes (fleet-protocol.md, host network).
-    socket.set_reuseport(true)?;
+    socket.set_reuseport(reuseport)?;
     socket.bind(addr).map_err(|e| std::io::Error::new(e.kind(), format!("cannot bind {addr}: {e}")))?;
     socket.listen(4096)
 }
@@ -91,7 +140,18 @@ pub fn start(config: Config, listeners: Listeners) -> Result<Arc<Router>, rustls
         tokio::spawn(listener::run(router.clone(), listener, Kind::Http));
     }
     tokio::spawn(listener::run(router.clone(), listeners.internal, Kind::Internal));
-    background(&router, listener::run_health(router.clone(), listeners.health));
+    let health_router = router.clone();
+    background(&router, async move {
+        let listener = match listeners.health {
+            Ok(listener) => listener,
+            Err(addr) => match bind_health_when_free(addr, HEALTH_PORT_WAIT).await {
+                Some(listener) => listener,
+                // Someone else holds the port: fail visibly rather than let it answer for us.
+                None => std::process::exit(1),
+            },
+        };
+        listener::run_health(health_router, listener).await;
+    });
     Ok(router)
 }
 
@@ -120,7 +180,29 @@ pub async fn shutdown(router: &Arc<Router>) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Nothing binds beside the health port; a replacement takes it when the old router lets go.
+    #[tokio::test]
+    async fn the_health_port_is_not_shared_and_is_taken_over_when_freed() -> std::io::Result<()> {
+        let first = super::bind_exclusive("127.0.0.1:0".parse().map_err(std::io::Error::other)?)?;
+        let addr = first.local_addr()?;
+        // Neither a plain nor a SO_REUSEPORT socket binds beside it.
+        assert_eq!(super::bind_exclusive(addr).err().map(|e| e.kind()), Some(std::io::ErrorKind::AddrInUse));
+        assert_eq!(super::bind(addr).err().map(|e| e.kind()), Some(std::io::ErrorKind::AddrInUse));
+        let waiting = tokio::spawn(super::bind_health_when_free(addr, Duration::from_secs(5)));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!waiting.is_finished(), "waits while the previous router holds it");
+        drop(first);
+        let second = waiting.await.map_err(std::io::Error::other)?.expect("bound once freed");
+        assert_eq!(second.local_addr()?, addr);
+        let held = super::bind_exclusive("127.0.0.1:0".parse().map_err(std::io::Error::other)?)?;
+        let gave_up = super::bind_health_when_free(held.local_addr()?, Duration::from_millis(300)).await;
+        assert!(gave_up.is_none(), "gives up when the port stays taken");
+        Ok(())
+    }
 
     /// A replacement binds next to the running router, and keeps accepting once the old one closes.
     #[tokio::test]
