@@ -67,6 +67,9 @@ fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
         SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
     };
     socket.set_reuseaddr(true)?;
+    // A replacement on the same host binds next to the running router; the kernel spreads new
+    // connections over both until the old one closes (fleet-protocol.md, host network).
+    socket.set_reuseport(true)?;
     socket.bind(addr).map_err(|e| std::io::Error::new(e.kind(), format!("cannot bind {addr}: {e}")))?;
     socket.listen(4096)
 }
@@ -113,4 +116,25 @@ pub async fn shutdown(router: &Arc<Router>) {
     }
     router.pool.close_all();
     router.mark_stopped();
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A replacement binds next to the running router, and keeps accepting once the old one closes.
+    #[tokio::test]
+    async fn a_second_router_binds_next_to_the_first() -> std::io::Result<()> {
+        let first = super::bind("127.0.0.1:0".parse().map_err(std::io::Error::other)?)?;
+        let addr = first.local_addr()?;
+        let second = super::bind(addr)?;
+        drop(first);
+        let mut client = tokio::net::TcpStream::connect(addr).await?;
+        let (mut served, _) = second.accept().await?;
+        client.write_all(b"x").await?;
+        let mut byte = [0u8; 1];
+        served.read_exact(&mut byte).await?;
+        assert_eq!(&byte, b"x");
+        Ok(())
+    }
 }
