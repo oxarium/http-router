@@ -103,7 +103,7 @@ impl Salt {
 
 /// Decodes standard, padded base64 into `out`; returns the decoded length.
 /// `None` for anything malformed or too long for `out`.
-fn base64_decode(input: &[u8], out: &mut [u8]) -> Option<usize> {
+pub(crate) fn base64_decode(input: &[u8], out: &mut [u8]) -> Option<usize> {
     fn value(c: u8) -> Option<u32> {
         Some(u32::from(match c {
             b'A'..=b'Z' => c - b'A',

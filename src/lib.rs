@@ -15,6 +15,7 @@ pub mod cpclient;
 pub mod headers;
 pub mod https;
 pub mod identity;
+pub mod internal_source;
 pub mod io;
 pub mod listener;
 pub mod pages;

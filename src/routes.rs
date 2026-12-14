@@ -192,6 +192,8 @@ pub struct Snapshot {
     /// The day's salt of visitor hashes (`analytics`). `None`: events are
     /// sent without a visitor.
     pub analytics_salt: Option<Arc<Salt>>,
+    /// `control_plane.key`: verifies `X-Oxarium-Source` (internal listener).
+    pub control_plane_key: Option<Arc<crate::internal_source::SourceKey>>,
     certificates: HashMap<Box<str>, Certificate>,
     /// Certificates by exact name, and by the parent domain of wildcard
     /// names (`*.apps.example.com` is stored under `apps.example.com`).
@@ -254,6 +256,15 @@ struct RawSnapshot {
     /// From iteration 7: the day's salt of visitor hashes.
     #[serde(default)]
     analytics: Option<RawSalt>,
+    /// Gap #13: the key of `X-Oxarium-Source`.
+    #[serde(default)]
+    control_plane: Option<RawControlPlane>,
+}
+
+// No `Debug`: `key` is a secret.
+#[derive(Deserialize)]
+struct RawControlPlane {
+    key: String,
 }
 
 // No `Debug`: `salt` is a secret.
@@ -594,6 +605,12 @@ pub fn parse_snapshot(
             Some(salt) => snapshot.analytics_salt = Some(Arc::new(salt)),
             // Never the salt itself: it is a secret.
             None => skipped.push("analytics: invalid day or salt".to_owned()),
+        }
+    }
+    if let Some(cp) = &raw.control_plane {
+        match crate::internal_source::SourceKey::parse(&cp.key) {
+            Some(key) => snapshot.control_plane_key = Some(Arc::new(key)),
+            None => skipped.push("control_plane: invalid key".to_owned()),
         }
     }
 

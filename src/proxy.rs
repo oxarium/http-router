@@ -100,7 +100,13 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
             (service.clone(), "https", trusted, prefix, cookie_domain)
         }
         Listener::Internal => {
-            let Some(environment) = snapshot.environment_of(peer) else {
+            // An instance is known by its address; the control plane, which is
+            // none, by its signed `X-Oxarium-Source`.
+            let signed = || {
+                let key = snapshot.control_plane_key.as_ref()?;
+                key.verify(parts.headers.get(&headers::X_OXARIUM_SOURCE)?.as_bytes(), crate::analytics::now_secs())
+            };
+            let Some(environment) = snapshot.environment_of(peer).or_else(signed) else {
                 return refuse(Reason::UnknownSource);
             };
             let Some(service) = snapshot.internal_service(environment, &host.name) else {

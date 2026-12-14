@@ -14,6 +14,8 @@ pub const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-p
 pub const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 pub const X_FORWARDED_PREFIX: HeaderName = HeaderName::from_static("x-forwarded-prefix");
 pub const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+/// The control plane's signed environment (internal listener); never forwarded.
+pub const X_OXARIUM_SOURCE: HeaderName = HeaderName::from_static("x-oxarium-source");
 pub const CF_CONNECTING_IP: HeaderName = HeaderName::from_static("cf-connecting-ip");
 const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
@@ -43,6 +45,7 @@ fn is_router_set(name: &HeaderName) -> bool {
         // Set for a path route only, so an app behind one can trust it.
         || *name == X_FORWARDED_PREFIX
         || *name == X_REQUEST_ID
+        || *name == X_OXARIUM_SOURCE
         // hyper answers `100 Continue` to the client itself.
         || *name == header::EXPECT
 }
