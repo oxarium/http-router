@@ -184,6 +184,8 @@ pub struct RoutesSpec {
     pub environments: Vec<(String, Vec<String>)>,
     /// The top-level `analytics`: `(day, salt in base64)`; omitted when `None`.
     pub analytics: Option<(String, String)>,
+    /// `control_plane.key` (base64 of 32 bytes); omitted when `None`.
+    pub control_plane_key: Option<String>,
 }
 
 impl RoutesSpec {
@@ -233,6 +235,9 @@ impl RoutesSpec {
 
     pub fn to_json(&self, generation: u64) -> Value {
         let mut v = self.snapshot_json(generation);
+        if let Some(key) = &self.control_plane_key {
+            v["control_plane"] = json!({ "key": key });
+        }
         if let Some((day, salt)) = &self.analytics {
             v["analytics"] = json!({ "day": day, "salt": salt });
         }

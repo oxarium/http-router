@@ -111,3 +111,65 @@ async fn public_listener_does_not_serve_internal_names() {
     assert_eq!(conn.get("api.internal", "/").await.unwrap().status, 308);
     assert_eq!(api.requests(), 0);
 }
+
+/// `X-Oxarium-Source: <env>;<now>;<base64url HMAC>` under `key`.
+fn signed_source(key: &[u8], environment: &str, at: u64) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let message = format!("{environment};{at}");
+    let tag = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), message.as_bytes());
+    let mut encoded = String::new();
+    for chunk in tag.as_ref().chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..=chunk.len() {
+            encoded.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    format!("{message};{encoded}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_control_plane_names_its_environment_with_a_signed_header() {
+    let stack = Stack::start(&[]).await;
+    let api = Upstream::start(echo("api-a")).await;
+    let key: Vec<u8> = (0u8..32).collect();
+    stack
+        .update(|r| {
+            r.service(
+                ServiceSpec::new("svc-api-a", "env-a", "api").upstream(UpstreamSpec::running("api-a-1", api.addr)),
+            );
+            r.environment("env-a", &["127.0.0.2"]);
+            r.environment("env-b", &["127.0.0.4"]);
+            r.control_plane_key = Some("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".to_owned());
+        })
+        .await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let send = |source: Option<IpAddr>, header: Option<String>| async move {
+        let mut c = H1::plain(stack.internal, source).await.unwrap();
+        let mut req = client::request(Method::POST, "api.internal", "/hook");
+        if let Some(h) = header {
+            req = req.header("x-oxarium-source", h);
+        }
+        c.send(req.body(client::no_body()).unwrap()).await.unwrap()
+    };
+
+    // From an address of no environment: routed by the signature; the app never sees the header.
+    let r = send(None, Some(signed_source(&key, "env-a", now))).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["name"], "api-a");
+    assert!(r.json()["headers"].get("x-oxarium-source").is_none(), "{}", r.json());
+    // A wrong key, a stale time, another environment's name, no header: 403.
+    for header in [
+        Some(signed_source(b"another key", "env-a", now)),
+        Some(signed_source(&key, "env-a", now - 400)),
+        Some(signed_source(&key, "env-a", now).replacen("env-a", "env-b", 1)),
+        None,
+    ] {
+        let r = send(None, header.clone()).await;
+        assert_eq!(r.status, 403, "{header:?}");
+        assert_eq!(r.header("x-oxarium-error"), Some("unknown_source"));
+    }
+    // An instance of B cannot speak for A: its address decides.
+    let r = send(ip("127.0.0.4"), Some(signed_source(&key, "env-a", now))).await;
+    assert_eq!(r.status, 404);
+    assert_eq!(api.requests(), 1);
+}
