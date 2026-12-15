@@ -62,7 +62,8 @@ jobs:
         run: |
           set -euo pipefail
           f="out/$BIN"
-          file "$f" | tee /dev/stderr | grep -q 'statically linked'
+          kind=$(file "$f"); echo "$kind"
+          [[ "$kind" == *"static-pie linked"* || "$kind" == *"statically linked"* ]]
           if readelf -S "$f" | grep -q '\.debug_info'; then echo "not stripped" >&2; exit 1; fi
           "$f" version
           size=$(stat -c %s "$f")
