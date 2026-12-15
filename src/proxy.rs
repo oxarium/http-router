@@ -256,8 +256,23 @@ struct Attempts {
     asleep: Vec<Box<str>>,
     /// Instances this request has already woken.
     woken: Vec<Box<str>>,
+    /// Failed instances that refused the connection: nothing was sent to them.
+    refused: Vec<Box<str>>,
     /// The one retry (`GET`/`HEAD`) has been used.
     retried: bool,
+}
+
+impl Attempts {
+    /// Nothing of this request has reached an upstream yet, so it may go to
+    /// another one, or wait for one, whatever its method.
+    fn nothing_sent(&self) -> bool {
+        self.failed.iter().all(|f| self.refused.contains(f))
+    }
+}
+
+/// The pause between tries while every upstream refuses: 100 ms, doubling to 1 s.
+fn refused_pause(tries: u32) -> Duration {
+    Duration::from_millis(100u64.saturating_mul(1 << tries.min(4)).min(1_000))
 }
 
 enum Choice<'a> {
@@ -327,6 +342,9 @@ enum SendError {
     /// The upstream refused, reset or answered garbage before a response
     /// head.
     Failed(String),
+    /// A pooled connection was closed and a new one was refused: nothing
+    /// was sent, and the request comes back for the next try.
+    Refused(String, Box<Request<UpBody>>),
     /// No response head within the limit.
     HeadTimeout,
 }
@@ -369,10 +387,13 @@ async fn send(
                 Err(mut error) => match error.take_message() {
                     // A pooled connection the upstream closed in the
                     // meantime: nothing was sent, use a new one.
-                    Some(unsent) if conn.reused => {
-                        conn = router.pool.connect(conn.addr).await.map_err(|e| SendError::Failed(e.to_string()))?;
-                        request = unsent;
-                    }
+                    Some(unsent) if conn.reused => match router.pool.connect(conn.addr).await {
+                        Ok(fresh) => {
+                            conn = fresh;
+                            request = unsent;
+                        }
+                        Err(e) => return Err(SendError::Refused(e.to_string(), Box::new(unsent))),
+                    },
                     _ => return Err(SendError::Failed(error.into_error().to_string())),
                 },
             },
@@ -446,13 +467,17 @@ async fn forward(
     let mut hold: Option<Hold> = None;
     let mut led_wake = false;
     let mut wake_tries = 0u32;
+    let mut refused_tries = 0u32;
+    // A request a refused reconnect gave back, with its body unread.
+    let mut unsent = None;
     // The agent's last answer was `404`/`409`: the routes are stale.
     let mut not_wakeable = false;
     let mut routes = router.routes.subscribe();
 
     loop {
         // ---- pick an upstream, waking or holding if there is none ----------
-        let (addr, upstream) = match choose(&service, &attempts, retryable, config.wake_cache) {
+        let spread = retryable || attempts.nothing_sent();
+        let (addr, upstream) = match choose(&service, &attempts, spread, config.wake_cache) {
             Choice::Send(addr, upstream) => (addr, upstream.clone()),
             Choice::Wake(upstream) => {
                 let upstream = upstream.clone();
@@ -530,6 +555,31 @@ async fn forward(
                 continue;
             }
             Choice::None => {
+                // Every upstream refused the connection: the service is
+                // restarting. Wait for it (or for new routes), then try again.
+                let deadline = started + config.refused_hold;
+                if !attempts.refused.is_empty() && attempts.nothing_sent() && Instant::now() < deadline {
+                    if hold.is_none() {
+                        match Hold::begin(&state, config.max_held) {
+                            Some(h) => hold = Some(h),
+                            None => return shed(Reason::TooManyRequests),
+                        }
+                    }
+                    let pause = refused_pause(refused_tries);
+                    refused_tries += 1;
+                    if routes_changed(&mut routes, deadline.min(Instant::now() + pause)).await {
+                        match router.routes.snapshot().services.get(&service.id) {
+                            Some(s) => service = s.clone(),
+                            None => return refuse(Reason::NoUpstream),
+                        }
+                        if service.status == ServiceStatus::Suspended {
+                            return refuse(Reason::Suspended);
+                        }
+                    }
+                    let refused = std::mem::take(&mut attempts.refused);
+                    attempts.failed.retain(|f| !refused.contains(f));
+                    continue;
+                }
                 let reason = if attempts.failed.is_empty() { Reason::NoUpstream } else { Reason::UpstreamFailed };
                 return refuse(reason);
             }
@@ -551,25 +601,27 @@ async fn forward(
                         && !listed(&attempts.asleep, &upstream);
                     if may_sleep {
                         attempts.asleep.push(upstream.instance_id.clone());
-                    } else {
-                        attempts.failed.push(upstream.instance_id.clone());
-                    }
-                    if retryable && !attempts.retried {
-                        attempts.retried = true;
+                        if retryable {
+                            attempts.retried = true;
+                        }
                         continue;
                     }
-                    if may_sleep {
-                        continue;
-                    }
-                    return refuse(Reason::UpstreamFailed);
+                    // Another replica may take it, or the request waits
+                    // for this one (`refused_hold`), whatever its method.
+                    attempts.failed.push(upstream.instance_id.clone());
+                    attempts.refused.push(upstream.instance_id.clone());
+                    continue;
                 }
             },
         };
 
         // ---- send and wait for the response head -----------------------------
-        let (up_body, progress) = match body.take() {
-            Some(incoming) if has_body => UpBody::new(incoming, max_body, state.clone(), config.idle_stream_timeout),
-            Some(_) | None if !has_body => UpBody::empty(),
+        let (up_body, progress) = match (unsent.take(), body.take()) {
+            (Some(back), _) => back,
+            (None, Some(incoming)) if has_body => {
+                UpBody::new(incoming, max_body, state.clone(), config.idle_stream_timeout)
+            }
+            (None, Some(_) | None) if !has_body => UpBody::empty(),
             // The body went with an earlier attempt (never retried).
             _ => return refuse(Reason::UpstreamFailed),
         };
@@ -578,6 +630,15 @@ async fn forward(
             Err(SendError::HeadTimeout) => {
                 tracing::debug!(service = %service.id, instance = %upstream.instance_id, "upstream response head timed out");
                 return refuse(Reason::UpstreamTimeout);
+            }
+            Err(SendError::Refused(error, request)) => {
+                tracing::debug!(service = %service.id, instance = %upstream.instance_id, %addr, %error, "upstream reconnect refused");
+                state.forget_awake(&upstream.instance_id);
+                attempts.failed.push(upstream.instance_id.clone());
+                attempts.refused.push(upstream.instance_id.clone());
+                // Nothing was sent: its body goes with the next try.
+                unsent = Some((request.into_body(), progress));
+                continue;
             }
             Err(SendError::Failed(error)) => {
                 if progress.too_large() {
@@ -771,6 +832,18 @@ mod tests {
         assert_eq!(sent_to(choose(&service("active", none), &Attempts::default(), true, CACHE)), "none");
         let draining = serde_json::json!([up("a", 1, "draining")]);
         assert_eq!(sent_to(choose(&service("releasing", draining), &Attempts::default(), true, CACHE)), "hold");
+    }
+
+    #[test]
+    fn refused_waits_grow_and_only_unsent_requests_wait() {
+        let pauses: Vec<u64> = (0..6).map(|t| refused_pause(t).as_millis() as u64).collect();
+        assert_eq!(pauses, [100, 200, 400, 800, 1000, 1000]);
+        let mut a = Attempts::default();
+        assert!(a.nothing_sent());
+        a.failed.push("x".into());
+        assert!(!a.nothing_sent(), "a failure after sending");
+        a.refused.push("x".into());
+        assert!(a.nothing_sent(), "refused: nothing sent");
     }
 
     #[test]

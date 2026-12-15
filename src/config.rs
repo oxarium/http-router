@@ -66,6 +66,11 @@ pub struct Config {
     pub wake_hold: Duration,
     /// How long a request is held for new routes (`releasing`).
     pub release_hold: Duration,
+    /// How long a request is held while every upstream of its service
+    /// refuses the connection (nothing was sent, so any method may wait):
+    /// a platform service restarting, as compose does on an upgrade or a
+    /// changed setting. `0`: answer `502` at once.
+    pub refused_hold: Duration,
     /// Held requests per service.
     pub max_held: usize,
     /// How long a successful wake is trusted while the routes still say
@@ -276,6 +281,7 @@ impl Config {
             upstream_idle_per_addr: parse(env, &name("UPSTREAM_IDLE_PER_ADDRESS"))?.unwrap_or(32),
             wake_hold: millis(env, &name("WAKE_HOLD_MS"), 30_000)?,
             release_hold: millis(env, &name("RELEASE_HOLD_MS"), 30_000)?,
+            refused_hold: millis(env, &name("REFUSED_HOLD_MS"), 10_000)?,
             max_held: parse(env, &name("MAX_HELD"))?.unwrap_or(100),
             wake_cache: millis(env, &name("WAKE_CACHE_MS"), 15_000)?,
             retry_after_s: parse(env, &name("RETRY_AFTER_S"))?.unwrap_or(2),

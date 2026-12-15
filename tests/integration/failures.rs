@@ -70,8 +70,10 @@ async fn get_is_retried_once_on_another_replica() {
     assert!(statuses.contains(&502), "{statuses:?}");
 }
 
+/// A refused connection sent nothing: the request goes to another replica,
+/// whatever its method.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn refused_connections_follow_the_same_rule() {
+async fn a_refused_connection_goes_to_another_replica_for_any_method() {
     let stack = Stack::start(&[]).await;
     let good = Upstream::start(echo("good")).await;
     let refused = Reserved::new();
@@ -90,8 +92,89 @@ async fn refused_connections_follow_the_same_rule() {
     for _ in 0..4 {
         assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
     }
-    let statuses = [post(&mut conn, &host, "/a").await.status, post(&mut conn, &host, "/b").await.status];
-    assert!(statuses.contains(&502) && statuses.contains(&200), "{statuses:?}");
+    for path in ["/a", "/b", "/c"] {
+        let r = post(&mut conn, &host, path).await;
+        assert_eq!(r.status, 200, "{path}");
+        assert_eq!(r.json()["body_len"], 3);
+    }
+    assert_eq!(good.requests(), 7, "every request reached the good replica, once");
+}
+
+/// Every upstream refuses (a platform service restarting, as compose does
+/// on an upgrade): requests of any method wait for it, up to
+/// `REFUSED_HOLD_MS`, then `502`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_wait_while_every_upstream_refuses() {
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_REFUSED_HOLD_MS", "3000")]).await;
+    let reserved = Reserved::new();
+    let addr = reserved.addr;
+    let host = stack.app("console", addr).await;
+    let started = Instant::now();
+    let mut conns = Vec::new();
+    for _ in 0..4 {
+        conns.push(stack.h1(&host).await);
+    }
+    let pending: Vec<_> = conns
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut conn)| {
+            let host = host.clone();
+            tokio::spawn(async move {
+                if i % 2 == 0 {
+                    post(&mut conn, &host, &format!("/{i}")).await
+                } else {
+                    conn.get(&host, &format!("/{i}")).await.unwrap()
+                }
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    // The new process listens on the same address.
+    let up = reserved.start(echo("console"));
+    for task in pending {
+        let r = task.await.unwrap();
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert_eq!(r.json()["name"], "console");
+    }
+    assert!(started.elapsed() >= Duration::from_millis(800));
+    assert_eq!(up.requests(), 4, "each sent once");
+
+    // A new address in new routes (a recreated container) is used at once.
+    drop(up);
+    let moved = Upstream::start(echo("moved")).await;
+    let mut conn = stack.h1(&host).await;
+    let waiting = tokio::spawn(async move { post(&mut conn, &app_host("console"), "/x").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stack
+        .update(|r| {
+            r.service_mut("console").upstreams = vec![UpstreamSpec::running("console-2", moved.addr)];
+        })
+        .await;
+    let r = waiting.await.unwrap();
+    assert_eq!((r.status, r.json()["name"].as_str()), (200, Some("moved")));
+
+    // Nobody comes back within the hold: 502, after it.
+    let gone = Reserved::new();
+    let host = stack.app("gone", gone.addr).await;
+    let mut conn = stack.h1(&host).await;
+    let started = Instant::now();
+    let r = post(&mut conn, &host, "/").await;
+    assert_eq!(r.status, 502);
+    assert_eq!(r.header("x-oxarium-error"), Some("upstream_failed"));
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(3000) && elapsed < Duration::from_secs(10), "{elapsed:?}");
+}
+
+/// `REFUSED_HOLD_MS=0`: a refusing service answers `502` at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_refused_hold_answers_at_once() {
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_REFUSED_HOLD_MS", "0")]).await;
+    let gone = Reserved::new();
+    let host = stack.app("gone", gone.addr).await;
+    let mut conn = stack.h1(&host).await;
+    let started = Instant::now();
+    assert_eq!(post(&mut conn, &host, "/").await.status, 502);
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

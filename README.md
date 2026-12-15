@@ -94,6 +94,7 @@ timeouts):
 | `UPSTREAM_IDLE_PER_ADDRESS` | 32 idle connections kept per upstream |
 | `WAKE_HOLD_MS` | 30000 |
 | `RELEASE_HOLD_MS` | 30000 |
+| `REFUSED_HOLD_MS` | 10000 (every upstream of a service refuses the connection, as while compose restarts it: the request waits for it, whatever its method, since nothing was sent; `0`: `502` at once) |
 | `MAX_HELD` | 100 held requests per service |
 | `WAKE_CACHE_MS` | 15000 (how long a wake is trusted while the routes still say `sleeping`) |
 | `RETRY_AFTER_S` | 2 |
