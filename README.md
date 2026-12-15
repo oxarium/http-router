@@ -92,7 +92,7 @@ timeouts):
 | `UPSTREAM_CONNECT_TIMEOUT_MS` | 2000 |
 | `UPSTREAM_IDLE_TIMEOUT_MS` | 30000 |
 | `UPSTREAM_IDLE_PER_ADDRESS` | 32 idle connections kept per upstream |
-| `WAKE_HOLD_MS` | 10000 |
+| `WAKE_HOLD_MS` | 30000 |
 | `RELEASE_HOLD_MS` | 30000 |
 | `MAX_HELD` | 100 held requests per service |
 | `WAKE_CACHE_MS` | 15000 (how long a wake is trusted while the routes still say `sleeping`) |

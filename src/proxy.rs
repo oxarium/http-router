@@ -44,8 +44,15 @@ pub struct ConnInfo {
 /// How long an upgraded connection stays open after one side closed it.
 const TUNNEL_LINGER: Duration = Duration::from_secs(2);
 
-/// Pause between attempts to reach an agent whose wake call failed.
-const WAKE_RETRY_PAUSE: Duration = Duration::from_millis(250);
+/// Pauses between wake attempts while the agent cannot wake the instance
+/// (it restarts, or has not taken the instance back yet): 250 ms, doubling
+/// up to 2 s.
+const WAKE_RETRY_FIRST: Duration = Duration::from_millis(250);
+const WAKE_RETRY_MAX: Duration = Duration::from_secs(2);
+
+fn wake_retry_pause(tries: u32) -> Duration {
+    WAKE_RETRY_FIRST.saturating_mul(1 << tries.min(3)).min(WAKE_RETRY_MAX)
+}
 
 /// Serves one request of the `https` or `internal` listener.
 pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Incoming>) -> Response<RespBody> {
@@ -438,6 +445,9 @@ async fn forward(
     let mut attempts = Attempts::default();
     let mut hold: Option<Hold> = None;
     let mut led_wake = false;
+    let mut wake_tries = 0u32;
+    // The agent's last answer was `404`/`409`: the routes are stale.
+    let mut not_wakeable = false;
     let mut routes = router.routes.subscribe();
 
     loop {
@@ -454,6 +464,7 @@ async fn forward(
                 }
                 let deadline = started + config.wake_hold;
                 match tokio::time::timeout_at(deadline, router.waker.wake(&upstream)).await {
+                    Err(_) if not_wakeable => return refuse(Reason::NoUpstream),
                     Err(_) => return refuse(Reason::WakingTimeout),
                     Ok((WakeOutcome::Ready { addr, woke }, leader)) => {
                         state.set_awake(&upstream.instance_id, addr);
@@ -463,13 +474,19 @@ async fn forward(
                     }
                     Ok((WakeOutcome::NotWakeable, _)) => {
                         // The routes are stale (the instance was replaced
-                        // or stopped): new ones are on their way.
-                        if !routes_changed(&mut routes, deadline).await {
+                        // or stopped) and new ones are on their way, or the
+                        // agent has just restarted and not yet taken the
+                        // instance back: wait for new routes, asking again.
+                        not_wakeable = true;
+                        let pause = wake_retry_pause(wake_tries);
+                        wake_tries += 1;
+                        if routes_changed(&mut routes, deadline.min(Instant::now() + pause)).await {
+                            match router.routes.snapshot().services.get(&service.id) {
+                                Some(s) => service = s.clone(),
+                                None => return refuse(Reason::NoUpstream),
+                            }
+                        } else if Instant::now() >= deadline {
                             return refuse(Reason::NoUpstream);
-                        }
-                        match router.routes.snapshot().services.get(&service.id) {
-                            Some(s) => service = s.clone(),
-                            None => return refuse(Reason::NoUpstream),
                         }
                         continue;
                     }
@@ -480,10 +497,15 @@ async fn forward(
                             attempts.failed.push(upstream.instance_id.clone());
                             continue;
                         }
-                        if Instant::now() + WAKE_RETRY_PAUSE >= deadline {
+                        // The agent is unreachable (restarting) or could not
+                        // start the instance in time: ask again.
+                        not_wakeable = false;
+                        let pause = wake_retry_pause(wake_tries);
+                        wake_tries += 1;
+                        tokio::time::sleep_until(deadline.min(Instant::now() + pause)).await;
+                        if Instant::now() >= deadline {
                             return refuse(Reason::WakingTimeout);
                         }
-                        tokio::time::sleep(WAKE_RETRY_PAUSE).await;
                         continue;
                     }
                 }

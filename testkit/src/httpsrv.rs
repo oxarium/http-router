@@ -83,7 +83,12 @@ pub fn server_config(pki: &TestPki, leaf: &Leaf) -> Arc<ServerConfig> {
 
 /// Serves `handler` on 127.0.0.1 (random port) until the task is aborted.
 pub async fn serve(config: Arc<ServerConfig>, handler: Handler) -> (SocketAddr, JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_on("127.0.0.1:0".parse().unwrap(), config, handler).await
+}
+
+/// As [`serve`], on `addr`.
+pub async fn serve_on(addr: SocketAddr, config: Arc<ServerConfig>, handler: Handler) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind(addr).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let acceptor = TlsAcceptor::from(config);
     let task = tokio::spawn(async move {

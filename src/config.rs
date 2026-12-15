@@ -60,7 +60,9 @@ pub struct Config {
     /// Idle connections kept per upstream address.
     pub upstream_idle_per_addr: usize,
 
-    /// How long a request is held while its instance wakes.
+    /// How long a request is held while its instance wakes. Long enough to
+    /// outlast a restart of the node agent or the control plane: the wake is
+    /// asked again until then (compute.md "Sleep and wake").
     pub wake_hold: Duration,
     /// How long a request is held for new routes (`releasing`).
     pub release_hold: Duration,
@@ -272,7 +274,7 @@ impl Config {
             upstream_connect_timeout: millis(env, &name("UPSTREAM_CONNECT_TIMEOUT_MS"), 2_000)?,
             upstream_idle_timeout: millis(env, &name("UPSTREAM_IDLE_TIMEOUT_MS"), 30_000)?,
             upstream_idle_per_addr: parse(env, &name("UPSTREAM_IDLE_PER_ADDRESS"))?.unwrap_or(32),
-            wake_hold: millis(env, &name("WAKE_HOLD_MS"), 10_000)?,
+            wake_hold: millis(env, &name("WAKE_HOLD_MS"), 30_000)?,
             release_hold: millis(env, &name("RELEASE_HOLD_MS"), 30_000)?,
             max_held: parse(env, &name("MAX_HELD"))?.unwrap_or(100),
             wake_cache: millis(env, &name("WAKE_CACHE_MS"), 15_000)?,
@@ -349,7 +351,7 @@ mod tests {
         assert_eq!(c.idle_stream_timeout, Duration::from_secs(300));
         assert_eq!(c.max_client_connections, 20_000);
         assert_eq!(c.upstream_idle_timeout, Duration::from_secs(30));
-        assert_eq!(c.wake_hold, Duration::from_secs(10));
+        assert_eq!(c.wake_hold, Duration::from_secs(30));
         assert_eq!(c.release_hold, Duration::from_secs(30));
         assert_eq!(c.max_held, 100);
         assert_eq!(c.retry_after_s, 2);

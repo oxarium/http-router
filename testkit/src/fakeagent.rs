@@ -43,6 +43,12 @@ impl Drop for FakeAgent {
 
 impl FakeAgent {
     pub async fn start(pki: &TestPki, node_id: &str, wake: WakeFn) -> Self {
+        Self::start_on(pki, node_id, "127.0.0.1:0".parse().unwrap(), wake).await
+    }
+
+    /// As [`FakeAgent::start`], listening on `addr`: an agent that comes
+    /// back after a restart.
+    pub async fn start_on(pki: &TestPki, node_id: &str, addr: SocketAddr, wake: WakeFn) -> Self {
         let calls = Arc::new(AtomicUsize::new(0));
         let callers = Arc::new(Mutex::new(Vec::new()));
         let (c, who) = (calls.clone(), callers.clone());
@@ -80,7 +86,7 @@ impl FakeAgent {
             })
         });
         let config = httpsrv::server_config(pki, &pki.node(node_id));
-        let (addr, task) = httpsrv::serve(config, handler).await;
+        let (addr, task) = httpsrv::serve_on(addr, config, handler).await;
         Self { addr, node_id: node_id.to_owned(), calls, callers, task }
     }
 

@@ -275,6 +275,58 @@ async fn wake_errors_are_retried_or_wait_for_routes() {
     assert!(started.elapsed() >= Duration::from_millis(3900), "{:?}", started.elapsed());
 }
 
+/// A cold request that arrives while the control plane and the node agent
+/// restart (demo.11): the router holds it and asks the agent again until it
+/// is back and has taken the instance back, instead of answering 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_outlasts_an_agent_and_control_plane_restart() {
+    let stack = Stack::start(&[]).await;
+    let app = SleepingApp::new();
+    let agent = FakeAgent::start(&stack.fleet, "node-7", app.waker(Duration::from_millis(10))).await;
+    let host = sleeping_service(&stack, "restart", &app, &agent).await;
+    let agent_addr = agent.addr;
+
+    // Both restart: no routes, and the agent's port refuses.
+    stack.cp.set_down(true);
+    drop(agent);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut conn = stack.h1(&host).await;
+    let started = Instant::now();
+    let pending = {
+        let host = host.clone();
+        tokio::spawn(async move { conn.get(&host, "/").await.unwrap() })
+    };
+
+    // The agent is back after 11 s, longer than the old 10 s hold. It
+    // answers `404 instance_not_found` until it has taken the instance back.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let unknown = Arc::new(Mutex::new(2u32));
+    let ready = app.waker(Duration::from_millis(10));
+    let restarted: WakeFn = {
+        let unknown = unknown.clone();
+        Arc::new(move |id| {
+            let (unknown, ready) = (unknown.clone(), ready.clone());
+            Box::pin(async move {
+                let fresh = {
+                    let mut left = unknown.lock().unwrap();
+                    let fresh = *left > 0;
+                    *left = left.saturating_sub(1);
+                    fresh
+                };
+                if fresh { WakeReply::Error(404, "instance_not_found") } else { ready(id).await }
+            })
+        })
+    };
+    let agent = FakeAgent::start_on(&stack.fleet, "node-7", agent_addr, restarted).await;
+    let r = pending.await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(r.status, 200, "{:?}", r.header("x-oxarium-error"));
+    assert!(elapsed >= Duration::from_secs(11) && elapsed < Duration::from_secs(25), "{elapsed:?}");
+    assert_eq!(agent.calls(), 3);
+    assert_eq!(app.requests(), 1);
+    stack.cp.set_down(false);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wake_requires_the_node_certificate_of_the_route() {
     let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_WAKE_HOLD_MS", "700")]).await;
