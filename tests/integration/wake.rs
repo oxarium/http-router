@@ -327,6 +327,46 @@ async fn a_wake_outlasts_an_agent_and_control_plane_restart() {
     stack.cp.set_down(false);
 }
 
+/// demo.12's eve (05:12Z): a cold start took about 18.5 s on a busy 1 GiB node. The agent
+/// gives up after its 10 s `APP_WAKE_TIMEOUT` (`503 wake_timeout`) while the start goes on;
+/// the request is asked again within the 30 s hold and served (the old 10 s hold answered
+/// `503 waking_timeout` after 10.2 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_start_slower_than_the_agents_wake_timeout_is_served() {
+    let stack = Stack::start(&[]).await;
+    let app = SleepingApp::new();
+    let ready = app.waker(Duration::from_millis(8_300));
+    let calls = Arc::new(Mutex::new(0u32));
+    let slow: WakeFn = {
+        let calls = calls.clone();
+        Arc::new(move |id| {
+            let (calls, ready) = (calls.clone(), ready.clone());
+            Box::pin(async move {
+                let first = {
+                    let mut n = calls.lock().unwrap();
+                    *n += 1;
+                    *n == 1
+                };
+                if first {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    WakeReply::Error(503, "wake_timeout")
+                } else {
+                    ready(id).await
+                }
+            })
+        })
+    };
+    let agent = FakeAgent::start(&stack.fleet, "node-7", slow).await;
+    let host = sleeping_service(&stack, "slow-start", &app, &agent).await;
+    let started = Instant::now();
+    let r = stack.h1(&host).await.get(&host, "/").await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(r.status, 200, "{:?}", r.header("x-oxarium-error"));
+    assert!(elapsed >= Duration::from_secs(18) && elapsed < Duration::from_secs(25), "{elapsed:?}");
+    assert_eq!(agent.calls(), 2);
+    assert_eq!(app.requests(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wake_requires_the_node_certificate_of_the_route() {
     let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_WAKE_HOLD_MS", "700")]).await;
