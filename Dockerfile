@@ -26,6 +26,7 @@ RUN cargo build --release --locked --package oxarium-http-router --bin oxarium-h
 
 FROM scratch
 COPY --from=builder /out/oxarium-http-router /oxarium-http-router
+COPY LICENSE THIRD-PARTY-NOTICES.md /
 # Unprivileged. Binding 443 and 80 as this user needs CAP_NET_BIND_SERVICE
 # in the ambient set (or `net.ipv4.ip_unprivileged_port_start=0`); see
 # README.md, "What the node agent must provide".

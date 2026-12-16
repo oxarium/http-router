@@ -39,6 +39,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
+      # Licence notices of what the binary links, regenerated from Cargo.lock (cargo on the
+      # runner only reads metadata, nothing is compiled). The Dockerfile copies the file into
+      # the image; it also ships next to the binary.
+      - name: Third-party notices
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 --locked --filter-platform x86_64-unknown-linux-musl \
+            | python3 scripts/third_party.py --package "$BIN" > THIRD-PARTY-NOTICES.md
+
       - name: Version from the tag (or the commit)
         id: v
         run: |
@@ -71,6 +80,7 @@ jobs:
           size=$(stat -c %s "$f")
           mkdir -p dist
           cp "$f" "dist/$BIN-${{ steps.v.outputs.version }}-linux-amd64"
+          cp LICENSE THIRD-PARTY-NOTICES.md dist/
           (cd dist && sha256sum * > SHA256SUMS)
           echo "binary: $size bytes, gzip $(gzip -9c "$f" | wc -c) bytes" >> "$GITHUB_STEP_SUMMARY"
 
