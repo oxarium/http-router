@@ -2,6 +2,7 @@
 name = "oxarium-http-router-testkit"
 version = "0.0.0"
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 description = "Test fixtures for oxarium-http-router: test PKI, fake control plane, fake agent, upstream servers, HTTP clients, load test"

@@ -16,8 +16,8 @@ ignore = []
 
 [licenses]
 confidence-threshold = 0.9
-# Permissive licences only: the project licence is still open, so nothing
-# copyleft (GPL, AGPL, LGPL, MPL) may enter the graph.
+# Permissive licences only (all compatible with the project's AGPL-3.0-only);
+# nothing copyleft (GPL, AGPL, LGPL, MPL) enters the graph.
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
@@ -29,7 +29,7 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
-# The workspace crates are `publish = false` (no license chosen yet).
+# The workspace crates are ours (AGPL-3.0-only, `publish = false`).
 private = { ignore = true }
 
 [bans]
