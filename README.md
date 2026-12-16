@@ -252,13 +252,21 @@ For a service whose snapshot entry has `analytics`, the router answers
 `GET /_oxarium/a.js` (the sdk's script, `assets/a.js`, pinned in
 `assets/a.js.pin`; `scripts/sync-analytics-script.sh` refreshes it) and
 `POST /_oxarium/e` on its hostnames; the app never sees these requests and
-they are not counted as its requests. An event (≤ 2 KiB, else `400`) is
+they are not counted as its requests. An event (≤ 4 KiB, else `400`) is
 answered `202` and dropped when the `User-Agent` is empty or on the bot list,
 the `Origin` is not the request's host, the address sent more than 60 this
 minute, it is malformed, or its path is excluded. Kept events get the visitor
 hash (`contract/insights.md`) and their arrival time and wait in the service's
 buffer: at most 2 000 per report, beyond that every n-th with a weight. Other
 paths pay one prefix check.
+
+With analytics v2 (`services[].analytics.v2: true`), events also carry the
+request's host, its `User-Agent` (≤ 256 bytes), the truncated client address
+(`net`: /24 for IPv4, /48 for IPv6) and the script's v2 fields: `title`,
+`screen`, `language`, `utm_term`, `utm_content`, `props` (≤ 30, ≤ 1 KiB),
+the `engagement` and `vitals` numbers, and `identity` (the app's access token
+from `oxarium.identify`, which only the control plane checks). Values out of
+bounds are left out; the event stays.
 
 ## What the backend must match
 

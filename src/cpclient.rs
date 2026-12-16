@@ -282,7 +282,7 @@ mod tests {
             for j in 0..events {
                 let e = crate::analytics::event(
                     format!(r#"{{"path":"/{}{j}"}}"#, "p".repeat(150)).as_bytes(),
-                    &crate::analytics::Collect { project_id: "p".into(), excluded: Box::new([]) },
+                    &crate::analytics::Collect { project_id: "p".into(), excluded: Box::new([]), v2: false },
                     Some(crate::analytics::Visitor(7)),
                     1_797_165_647,
                 )

@@ -175,7 +175,8 @@ async fn collect(
         Some(analytics::Dropped::Limit)
     } else {
         let visitor = salt.map(|s| analytics::visitor(s, &collect.project_id, address, user_agent));
-        analytics::event(&bytes, collect, visitor, now)
+        let ctx = analytics::Context { host, user_agent, address: Some(address) };
+        analytics::event_in(&bytes, collect, visitor, now, &ctx)
             .and_then(|event| {
                 service.state.analytics.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(event)
             })

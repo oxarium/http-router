@@ -280,6 +280,9 @@ struct RawCollect {
     /// Not in iteration 7's snapshot: honoured when a control plane sends it.
     #[serde(default)]
     excluded_paths: Vec<String>,
+    /// Analytics v2: events carry the request's details and the script's v2 fields.
+    #[serde(default)]
+    v2: bool,
 }
 
 // No `Debug`: `key_pem` is a secret.
@@ -490,7 +493,7 @@ fn parse_collect(raw: RawCollect, skipped: &mut Vec<String>, id: &str) -> Option
             None => skipped.push(format!("service {id}: invalid analytics excluded path")),
         }
     }
-    Some(Collect { project_id: raw.project_id.into(), excluded: excluded.into_boxed_slice() })
+    Some(Collect { project_id: raw.project_id.into(), excluded: excluded.into_boxed_slice(), v2: raw.v2 })
 }
 
 fn parse_service(

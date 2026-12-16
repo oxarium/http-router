@@ -525,6 +525,7 @@ mod tests {
             visitor: None,
             at: crate::analytics::At(0),
             weight: 1,
+            v2: None,
         };
         web.analytics.lock().unwrap().push(event.clone()).unwrap();
         web.analytics.lock().unwrap().push(event).unwrap();

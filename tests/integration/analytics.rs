@@ -143,7 +143,7 @@ async fn events_that_do_not_count_are_answered_and_not_sent() {
     assert_eq!(post_event(&mut conn, &host, "not json", Some(BROWSER), Some(&origin)).await, 202);
     // Refused.
     assert_eq!(conn.get(&host, "/_oxarium/e").await.unwrap().status, 400);
-    let big = format!(r#"{{"name":"pageview","path":"/{}"}}"#, "a".repeat(3000));
+    let big = format!(r#"{{"name":"pageview","path":"/{}"}}"#, "a".repeat(5000));
     assert_eq!(post_event(&mut conn, &host, &big, Some(BROWSER), Some(&origin)).await, 400);
     let mut conn = stack.h1(&host).await;
     let put = client::request(Method::PUT, &host, "/_oxarium/a.js").body(client::no_body()).unwrap();

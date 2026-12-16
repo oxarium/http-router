@@ -9,7 +9,7 @@
 //! service's [`Buffer`] for the next report.
 //!
 //! Costs: a request to any other path pays one length-and-prefix check.
-//! An event costs its body (≤ 2 KiB) and the event itself. Memory is
+//! An event costs its body (≤ 4 KiB) and the event itself. Memory is
 //! bounded: a buffer holds at most [`MAX_EVENTS`] events (beyond that every
 //! n-th event is kept with a weight), and the per-address limit table holds
 //! at most [`LIMIT_TABLE_CAP`] entries.
@@ -39,8 +39,9 @@ const SCRIPT_PIN: &str = include_str!("../assets/a.js.pin");
 pub const SCRIPT_PATH: &str = "/_oxarium/a.js";
 pub const EVENT_PATH: &str = "/_oxarium/e";
 
-/// Largest event body.
-pub const MAX_EVENT_BYTES: usize = 2048;
+/// Largest event body (4 KiB: a v2 event may carry properties and an
+/// identity token).
+pub const MAX_EVENT_BYTES: usize = 4096;
 /// Events per service per report (`fleet-protocol.md`).
 pub const MAX_EVENTS: usize = 2000;
 /// Largest weight of one event in a report.
@@ -178,6 +179,10 @@ pub struct Collect {
     /// Page views on these paths are not sent (the control plane drops them
     /// too; a control plane that does not send the rules loses nothing).
     pub excluded: Box<[Exclusion]>,
+    /// Analytics v2 (`services[].analytics.v2`): events also carry the
+    /// request's host, `User-Agent`, truncated address and the script's v2
+    /// fields ([`V2`]).
+    pub v2: bool,
 }
 
 impl Collect {
@@ -232,7 +237,7 @@ pub fn rfc3339(secs: u64) -> String {
 
 /// One event of a report (`services[].analytics[]`). A page view leaves
 /// `name` out.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<Box<str>>,
@@ -251,6 +256,72 @@ pub struct Event {
     pub at: At,
     #[serde(skip_serializing_if = "is_one")]
     pub weight: u32,
+    #[serde(flatten)]
+    pub v2: Option<Box<V2>>,
+}
+
+/// What an event of an analytics v2 service carries besides v1's fields
+/// (insights.md "Ingest"). The control plane parses the `User-Agent` and
+/// looks the address up, then drops both; it keeps only the identity
+/// token's `sub`.
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+pub struct V2 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ua: Option<Box<str>>,
+    /// The client address with its last 8 bits (IPv4) or 80 bits (IPv6) zeroed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utm_term: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utm_content: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub props: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engaged_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lcp_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inp_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cls: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttfb_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Box<str>>,
+}
+
+/// The request an event came in (v2 only).
+#[derive(Debug, Default)]
+pub struct Context<'a> {
+    pub host: &'a str,
+    pub user_agent: &'a [u8],
+    pub address: Option<IpAddr>,
+}
+
+/// The address with the host part cut: /24 for IPv4, /48 for IPv6.
+pub fn truncated(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V4(a) => {
+            let [x, y, z, _] = a.octets();
+            IpAddr::V4(std::net::Ipv4Addr::new(x, y, z, 0))
+        }
+        IpAddr::V6(a) => match a.to_ipv4_mapped() {
+            Some(v4) => truncated(IpAddr::V4(v4)),
+            None => {
+                let s = a.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0))
+            }
+        },
+    }
 }
 
 fn is_one(n: &u32) -> bool {
@@ -272,6 +343,83 @@ struct RawEvent {
     utm_medium: Option<String>,
     #[serde(default)]
     utm_campaign: Option<String>,
+    // ---- v2 (read only for v2 services).
+    #[serde(default)]
+    utm_term: Option<String>,
+    #[serde(default)]
+    utm_content: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    screen: Option<u32>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    props: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    engaged_ms: Option<u64>,
+    #[serde(default)]
+    lcp_ms: Option<u64>,
+    #[serde(default)]
+    inp_ms: Option<u64>,
+    #[serde(default)]
+    cls: Option<f64>,
+    #[serde(default)]
+    ttfb_ms: Option<u64>,
+    #[serde(default)]
+    identity: Option<String>,
+}
+
+/// Text of at most `max` characters without control characters, else none.
+fn short(value: Option<String>, max: usize) -> Option<Box<str>> {
+    value.filter(|v| !v.is_empty() && v.chars().count() <= max && !v.chars().any(char::is_control)).map(Into::into)
+}
+
+fn below(value: Option<u64>, max: u64) -> Option<u32> {
+    value.filter(|v| *v <= max).and_then(|v| u32::try_from(v).ok())
+}
+
+/// Custom properties: at most 30, values a string (≤ 200 characters), a
+/// number or a boolean, ≤ 1 KiB in all; otherwise none are kept.
+fn props(map: Option<serde_json::Map<String, serde_json::Value>>) -> Option<serde_json::Map<String, serde_json::Value>> {
+    use serde_json::Value;
+    let map = map.filter(|m| !m.is_empty() && m.len() <= 30)?;
+    let fine = map.iter().all(|(k, v)| {
+        valid_name(k)
+            && match v {
+                Value::String(s) => s.chars().count() <= 200,
+                Value::Number(_) | Value::Bool(_) => true,
+                _ => false,
+            }
+    });
+    (fine && serde_json::to_vec(&map).is_ok_and(|b| b.len() <= 1024)).then_some(map)
+}
+
+fn v2(raw: &mut RawEvent, ctx: &Context<'_>) -> V2 {
+    let ua = std::str::from_utf8(ctx.user_agent).ok().filter(|u| u.len() <= 256);
+    V2 {
+        host: short(Some(ctx.host.to_ascii_lowercase()), 253),
+        ua: ua.filter(|u| !u.is_empty()).map(Into::into),
+        net: ctx.address.map(|a| truncated(a).to_string().into()),
+        screen: raw.screen.filter(|s| (1..=20_000).contains(s)).and_then(|s| u16::try_from(s).ok()),
+        language: short(raw.language.take(), 35),
+        title: short(raw.title.take(), 200),
+        utm_term: utm(raw.utm_term.take()),
+        utm_content: utm(raw.utm_content.take()),
+        props: props(raw.props.take()),
+        engaged_ms: below(raw.engaged_ms, 86_400_000),
+        lcp_ms: below(raw.lcp_ms, 600_000),
+        inp_ms: below(raw.inp_ms, 600_000),
+        #[allow(clippy::cast_possible_truncation)]
+        cls: raw.cls.filter(|c| c.is_finite() && (0.0..=100.0).contains(c)).map(|c| c as f32),
+        ttfb_ms: below(raw.ttfb_ms, 600_000),
+        // A JWT: base64url and dots, at most 4 KiB (the body's cap is lower).
+        identity: raw
+            .identity
+            .take()
+            .filter(|t| t.len() <= 4096 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+            .map(Into::into),
+    }
 }
 
 /// Why an event was not kept (debug logs only; the client always gets
@@ -302,7 +450,19 @@ fn utm(value: Option<String>) -> Option<Box<str>> {
 
 /// Checks a script event and makes the report's event of it.
 pub fn event(body: &[u8], collect: &Collect, visitor: Option<Visitor>, at: u64) -> Result<Event, Dropped> {
-    let raw: RawEvent = serde_json::from_slice(body).map_err(|_| Dropped::Invalid)?;
+    event_in(body, collect, visitor, at, &Context::default())
+}
+
+/// [`event`], with the request it came in (what v2 services also send).
+pub fn event_in(
+    body: &[u8],
+    collect: &Collect,
+    visitor: Option<Visitor>,
+    at: u64,
+    ctx: &Context<'_>,
+) -> Result<Event, Dropped> {
+    let mut raw: RawEvent = serde_json::from_slice(body).map_err(|_| Dropped::Invalid)?;
+    let v2 = collect.v2.then(|| Box::new(v2(&mut raw, ctx)));
     let name = match raw.name.as_deref() {
         None | Some("pageview") => None,
         Some(n) if valid_name(n) => Some(Box::<str>::from(n)),
@@ -334,6 +494,7 @@ pub fn event(body: &[u8], collect: &Collect, visitor: Option<Visitor>, at: u64) 
         visitor,
         at: At(at),
         weight: 1,
+        v2,
     })
 }
 
@@ -765,7 +926,11 @@ mod tests {
     use super::*;
 
     fn collect(excluded: &[&str]) -> Collect {
-        Collect { project_id: "p".into(), excluded: excluded.iter().map(|r| Exclusion::parse(r).unwrap()).collect() }
+        Collect {
+            project_id: "p".into(),
+            excluded: excluded.iter().map(|r| Exclusion::parse(r).unwrap()).collect(),
+            v2: false,
+        }
     }
 
     fn pageview(path: &str) -> Event {
@@ -779,7 +944,7 @@ mod tests {
         let digest = ring::digest::digest(&ring::digest::SHA256, SCRIPT);
         let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, sum, "assets/a.js differs from its pin: run scripts/sync-analytics-script.sh");
-        assert!(SCRIPT.len() <= 1536, "the script is {} bytes; the contract allows 1.5 KiB", SCRIPT.len());
+        assert!(SCRIPT.len() <= 3072, "the script is {} bytes; the contract allows 3 KiB", SCRIPT.len());
         let text = std::str::from_utf8(SCRIPT).unwrap();
         assert!(text.contains(EVENT_PATH));
     }
@@ -863,6 +1028,36 @@ mod tests {
         // Long UTM values are left out, the event stays.
         let e = event(format!(r#"{{"path":"/","utm_source":"{}"}}"#, "s".repeat(61)).as_bytes(), &c, v, 0).unwrap();
         assert_eq!(e.utm_source, None);
+        assert!(event(br#"{"path":"/","title":"Home","identity":"a.b.c"}"#, &c, v, 0).unwrap().v2.is_none(), "v1");
+    }
+
+    #[test]
+    fn v2_events_carry_the_request_and_the_script_fields() {
+        let mut c = collect(&[]);
+        c.v2 = true;
+        let ctx = Context { host: "Shop.Example", user_agent: b"Mozilla/5.0", address: Some("203.0.113.77".parse().unwrap()) };
+        let body = br#"{"name":"signup","title":"Pricing","screen":390,"language":"id-ID","utm_term":"shoes",
+            "props":{"plan":"pro","seats":3},"identity":"eyJh.eyJz.c2ln"}"#;
+        let e = event_in(body, &c, Some(Visitor(1)), 1_797_165_647, &ctx).unwrap();
+        let json = serde_json::to_value(&e).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "name": "signup", "visitor": "0000000000000001", "at": "2026-12-13T12:40:47Z",
+                                 "host": "shop.example", "ua": "Mozilla/5.0", "net": "203.0.113.0", "screen": 390,
+                                 "language": "id-ID", "title": "Pricing", "utm_term": "shoes",
+                                 "props": { "plan": "pro", "seats": 3 }, "identity": "eyJh.eyJz.c2ln" })
+        );
+        let vitals = br#"{"name":"vitals","path":"/","lcp_ms":1800,"inp_ms":900000,"cls":0.12,"ttfb_ms":200}"#;
+        let e = event_in(vitals, &c, None, 0, &ctx).unwrap();
+        let v2 = e.v2.unwrap();
+        assert_eq!((v2.lcp_ms, v2.inp_ms, v2.ttfb_ms), (Some(1800), None, Some(200)), "out of bounds: left out");
+        assert!((v2.cls.unwrap() - 0.12).abs() < 1e-6);
+        // Bad properties go, bad tokens go; the event stays.
+        let odd = br#"{"name":"track","props":{"Bad Key":1},"identity":"<script>"}"#;
+        let v2 = event_in(odd, &c, None, 0, &ctx).unwrap().v2.unwrap();
+        assert_eq!((v2.props, v2.identity), (None, None));
+        assert_eq!(truncated("2001:db8:1:2:3:4:5:6".parse().unwrap()).to_string(), "2001:db8:1::");
+        assert_eq!(truncated("::ffff:198.51.100.9".parse().unwrap()).to_string(), "198.51.100.0");
     }
 
     #[test]
