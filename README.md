@@ -20,4 +20,6 @@ The output is a single static binary (Rust, tokio, hyper, rustls; no OpenSSL).
 
 ## Licence
 
-Not chosen yet. Until a `LICENSE` file is added, no licence is granted.
+[GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`). If you run a modified
+version as a network service, its users must be able to get its source. Contributions: see
+[CONTRIBUTING.md](CONTRIBUTING.md).
