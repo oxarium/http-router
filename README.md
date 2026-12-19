@@ -1,9 +1,14 @@
 # oxarium-http-router
 
+[![ci](https://github.com/oxarium/http-router/actions/workflows/ci.yml/badge.svg)](https://github.com/oxarium/http-router/actions/workflows/ci.yml)
+
 The internet-facing HTTP/TLS router of Oxarium. It terminates TLS for app hostnames, routes
 requests by `Host` to app instances, wakes sleeping instances through the node agent and serves
 `<service>.internal` to the instances themselves. The node agent runs it; routes and certificates
 come from the control plane and live in memory only.
+
+**Status:** early development, version 0.1, with no release yet. APIs, configuration and the
+self-host layout may still change before 1.0.
 
 Using Oxarium? Start at **[oxarium/oxarium](https://github.com/oxarium/oxarium)**: installation, documentation and issues.
 
