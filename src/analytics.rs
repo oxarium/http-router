@@ -381,7 +381,9 @@ fn below(value: Option<u64>, max: u64) -> Option<u32> {
 
 /// Custom properties: at most 30, values a string (≤ 200 characters), a
 /// number or a boolean, ≤ 1 KiB in all; otherwise none are kept.
-fn props(map: Option<serde_json::Map<String, serde_json::Value>>) -> Option<serde_json::Map<String, serde_json::Value>> {
+fn props(
+    map: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
     use serde_json::Value;
     let map = map.filter(|m| !m.is_empty() && m.len() <= 30)?;
     let fine = map.iter().all(|(k, v)| {
@@ -1035,7 +1037,11 @@ mod tests {
     fn v2_events_carry_the_request_and_the_script_fields() {
         let mut c = collect(&[]);
         c.v2 = true;
-        let ctx = Context { host: "Shop.Example", user_agent: b"Mozilla/5.0", address: Some("203.0.113.77".parse().unwrap()) };
+        let ctx = Context {
+            host: "Shop.Example",
+            user_agent: b"Mozilla/5.0",
+            address: Some("203.0.113.77".parse().unwrap()),
+        };
         let body = br#"{"name":"signup","title":"Pricing","screen":390,"language":"id-ID","utm_term":"shoes",
             "props":{"plan":"pro","seats":3},"identity":"eyJh.eyJz.c2ln"}"#;
         let e = event_in(body, &c, Some(Visitor(1)), 1_797_165_647, &ctx).unwrap();
