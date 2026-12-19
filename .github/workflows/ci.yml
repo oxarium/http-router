@@ -1,0 +1,73 @@
+# Every push and pull request: formatting, clippy (warnings are errors), the unit and integration tests, licence and
+# advisory checks (cargo-deny), and the third-party notices kept in step with Cargo.lock.
+# Actions are pinned by commit SHA; only GITHUB_TOKEN is used, read-only.
+name: ci
+
+on:
+  push:
+    branches: [main, "ci/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_DENY_VERSION: "0.22.3"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Third-party notices match Cargo.lock
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 --locked --filter-platform x86_64-unknown-linux-musl \
+            | python3 scripts/third_party.py --package oxarium-http-router > THIRD-PARTY-NOTICES.md
+          git diff --exit-code -- THIRD-PARTY-NOTICES.md ||
+            { echo "::error::THIRD-PARTY-NOTICES.md is out of date: regenerate it (scripts/third_party.py)"; exit 1; }
+
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: cargo-deny-${{ env.CARGO_DENY_VERSION }}
+      - name: cargo-deny
+        run: command -v cargo-deny >/dev/null || cargo install --locked "cargo-deny@$CARGO_DENY_VERSION"
+      - name: Licences, advisories, bans, sources
+        run: cargo deny --locked check
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Unit tests
+        run: cargo test --locked --workspace --lib --bins
+      - name: Integration tests
+        run: cargo test --locked --test integration
