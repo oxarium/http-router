@@ -80,7 +80,6 @@ pub const APP_RECEIVE_BUFFER: u32 = 64 << 10;
 /// scale fits it.
 async fn connect_app(addr: SocketAddr) -> io::Result<TcpStream> {
     let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
-    socket.set_recv_buffer_size(APP_RECEIVE_BUFFER)?;
     socket.connect(addr).await
 }
 
