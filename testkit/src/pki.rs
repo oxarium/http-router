@@ -72,6 +72,11 @@ impl TestPki {
         self.ca.pem()
     }
 
+    /// The CA certificate (DER), for a client in another process.
+    pub fn ca_der(&self) -> Vec<u8> {
+        self.ca.der().to_vec()
+    }
+
     pub fn roots(&self) -> Arc<RootCertStore> {
         let mut roots = RootCertStore::empty();
         roots.add(self.ca.der().clone()).unwrap();

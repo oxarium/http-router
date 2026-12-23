@@ -4,8 +4,14 @@
 //!
 //! ```text
 //! attack --image <router image> [--memory-mb 128] [--kernel-mb 0] [--seconds 30] [--scenario a,b,…]
-//!        [--https-port 0]
+//!        [--https-port 0] [--veth CLIENT_NS,APP_NS,LISTEN_IP,APP_IP]
 //! ```
+//!
+//! `--veth`: the speed scenarios with the client and the app each in its own network namespace
+//! (veth pairs to the host, set up by the caller: MTU 1500, offloads off, `netem` on the
+//! client's link), the router on the host listening on LISTEN_IP, the app on APP_IP. The client
+//! and the app run as this binary again (`attack --serve-app IP`, `attack --client MODE ADDR
+//! CA_FILE`) through `sudo ip netns exec … setpriv`; HTTP/1.1 and HTTP/2, 100 MB each way.
 //!
 //! - `cost`: what an idle TLS connection costs, HTTP/1.1 and HTTP/2;
 //! - `idle`: 20 000 idle TLS connections of one address;
@@ -67,6 +73,43 @@ struct Args {
     seconds: u64,
     scenarios: Vec<String>,
     https_port: u16,
+    veth: Option<Veth>,
+}
+
+/// `--veth CLIENT_NS,APP_NS,LISTEN_IP,APP_IP`.
+#[derive(Clone)]
+struct Veth {
+    client_ns: String,
+    app_ns: String,
+    listen_ip: IpAddr,
+    app_ip: IpAddr,
+}
+
+impl Veth {
+    fn parse(v: &str) -> Self {
+        let f: Vec<&str> = v.split(',').collect();
+        assert_eq!(f.len(), 4, "--veth CLIENT_NS,APP_NS,LISTEN_IP,APP_IP");
+        Self {
+            client_ns: f[0].to_owned(),
+            app_ns: f[1].to_owned(),
+            listen_ip: f[2].parse().expect("LISTEN_IP"),
+            app_ip: f[3].parse().expect("APP_IP"),
+        }
+    }
+
+    /// This binary again, in a namespace, as the calling user.
+    fn command(ns: &str, args: &[&str]) -> tokio::process::Command {
+        let uid_gid = std::env::var("UID_GID").expect("UID_GID=uid:gid");
+        let (uid, gid) = uid_gid.split_once(':').expect("UID_GID=uid:gid");
+        let exe = std::env::current_exe().unwrap().display().to_string();
+        let mut c = tokio::process::Command::new("sudo");
+        c.args(["-n", "ip", "netns", "exec", ns, "setpriv", "--reuid", uid, "--regid", gid, "--clear-groups", "--"])
+            .arg(exe)
+            .args(args)
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null());
+        c
+    }
 }
 
 fn args() -> Args {
@@ -90,6 +133,7 @@ fn args() -> Args {
         .map(str::to_owned)
         .to_vec(),
         https_port: 0,
+        veth: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -101,6 +145,7 @@ fn args() -> Args {
             "--seconds" => out.seconds = value.parse().expect("--seconds"),
             "--scenario" => out.scenarios = value.split(',').map(str::to_owned).collect(),
             "--https-port" => out.https_port = value.parse().expect("--https-port"),
+            "--veth" => out.veth = Some(Veth::parse(&value)),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -143,7 +188,12 @@ fn app() -> upstream::Handler {
                 upstream::text(200, "read")
             }
             "/sink" => {
-                let n = req.into_body().collect().await.map(|b| b.to_bytes().len()).unwrap_or(0);
+                // Counted, not kept: a 100 MB upload costs the app nothing.
+                let mut body = req.into_body();
+                let mut n = 0usize;
+                while let Some(Ok(frame)) = body.frame().await {
+                    n += frame.data_ref().map_or(0, Bytes::len);
+                }
                 upstream::text(200, &n.to_string())
             }
             _ => upstream::text(200, "ok"),
@@ -276,8 +326,9 @@ impl Router {
         fleet.write_identity(&dir, &fleet.service("http-router-attack"));
         let port = |p: u16| if p == 0 { free_port() } else { p };
         let addr = |p: u16| SocketAddr::from(([127, 0, 0, 1], p));
+        let listen = args.veth.as_ref().map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |v| v.listen_ip);
         let (https, http, internal, health) =
-            (addr(port(args.https_port)), addr(free_port()), addr(free_port()), addr(free_port()));
+            (SocketAddr::new(listen, port(args.https_port)), addr(free_port()), addr(free_port()), addr(free_port()));
         let name = format!("oxarium-httprouter-test-attack-{}", std::process::id());
         let _ = std::process::Command::new("docker").args(["rm", "-f", &name]).output();
         let uid_gid = std::env::var("UID_GID").unwrap_or_else(|_| "65532:65532".into());
@@ -948,6 +999,75 @@ async fn download_speed(router: &Router, tls: TlsOptions) -> String {
     )
 }
 
+/// The app alone, on `ip` (for `--veth`): prints its address, serves until killed.
+async fn serve_app(ip: IpAddr) {
+    let app = Upstream::start_on(ip, app()).await;
+    println!("{}", app.addr);
+    std::future::pending::<()>().await;
+}
+
+/// One transfer of 100 MB through the router at `target` (for `--veth`): `h1-down`, `h2-down`,
+/// `h1-up`, `h2-up`. Prints one line.
+async fn veth_client(mode: &str, target: SocketAddr, ca: Vec<u8>) -> String {
+    const SIZE: u64 = 100_000_000;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca.into()).expect("CA");
+    let tls = TlsOptions::new(Arc::new(roots));
+    let limit = Duration::from_secs(180);
+    let t = Instant::now();
+    let moved: u64 = match mode {
+        "h1-down" => {
+            let mut s = client::tls_connect(target, HOST, &tls).await.expect("connect");
+            let head = format!("GET /bytes/{SIZE} HTTP/1.1\r\nhost: {HOST}\r\nconnection: close\r\n\r\n");
+            s.write_all(head.as_bytes()).await.expect("write");
+            let mut buf = vec![0u8; 256 << 10];
+            let mut read = 0u64;
+            while let Ok(Ok(n)) = tokio::time::timeout(limit, s.read(&mut buf)).await {
+                if n == 0 {
+                    break;
+                }
+                read += n as u64;
+            }
+            read
+        }
+        "h2-down" => {
+            let mut c = H2::tls(target, HOST, &tls).await.expect("HTTP/2 connection");
+            let req = H2::request(Method::GET, HOST, &format!("/bytes/{SIZE}")).body(client::no_body()).unwrap();
+            let mut body = c.start(req).await.expect("HTTP/2 download").into_body();
+            let mut read = 0u64;
+            while let Ok(Some(Ok(frame))) = tokio::time::timeout(limit, body.frame()).await {
+                read += frame.data_ref().map_or(0, |d| d.len() as u64);
+            }
+            read
+        }
+        "h1-up" => {
+            let mut s = client::tls_connect(target, HOST, &tls).await.expect("connect");
+            let head =
+                format!("POST /sink HTTP/1.1\r\nhost: {HOST}\r\ncontent-length: {SIZE}\r\nconnection: close\r\n\r\n");
+            s.write_all(head.as_bytes()).await.expect("write");
+            let chunk = vec![b'x'; 256 << 10];
+            let mut sent = 0u64;
+            while sent < SIZE {
+                let n = (SIZE - sent).min(chunk.len() as u64) as usize;
+                s.write_all(&chunk[..n]).await.expect("upload");
+                sent += n as u64;
+            }
+            s.flush().await.expect("flush");
+            let head = tokio::time::timeout(limit, client::read_head(&mut s)).await.expect("answer").expect("answer");
+            if head.starts_with("HTTP/1.1 200") { sent } else { 0 }
+        }
+        "h2-up" => {
+            let mut c = H2::tls(target, HOST, &tls).await.expect("HTTP/2 connection");
+            let req = H2::request(Method::POST, HOST, "/sink").body(RepeatBody::new(SIZE).boxed()).unwrap();
+            let r = c.send(req).await.expect("upload");
+            if r.status == 200 { SIZE } else { 0 }
+        }
+        other => panic!("unknown client mode {other}"),
+    };
+    let secs = t.elapsed().as_secs_f64();
+    format!("{mode} {:.1} MB, {secs:.2} s, {:.1} MB/s", moved as f64 / 1e6, moved as f64 / 1e6 / secs)
+}
+
 /// One 50 MB upload over HTTP/2 to an app that reads as fast as it can.
 async fn upload_speed(https: SocketAddr, tls: TlsOptions) -> String {
     const SIZE: u64 = 50_000_000;
@@ -961,18 +1081,48 @@ async fn upload_speed(https: SocketAddr, tls: TlsOptions) -> String {
 
 #[tokio::main]
 async fn main() {
-    let args = args();
     oxarium_http_router_testkit::init_crypto();
+    let argv: Vec<String> = std::env::args().collect();
+    match argv.get(1).map(String::as_str) {
+        Some("--serve-app") => return serve_app(argv[2].parse().expect("--serve-app IP")).await,
+        Some("--client") => {
+            let ca = std::fs::read(&argv[4]).expect("CA file");
+            println!("{}", veth_client(&argv[2], argv[3].parse().expect("ADDR"), ca).await);
+            return;
+        }
+        _ => {}
+    }
+    let args = args();
     let fleet = TestPki::new();
     let sites = TestPki::with_name("Oxarium Attack Public CA");
     let cp = FakeCp::start(&fleet).await;
-    let app = Upstream::start(app()).await;
+    // With --veth the app runs in its namespace (its first line is its address); in-process otherwise.
+    // Kept until the end: the app's process (killed on drop) or the app itself.
+    let (app_addr, _app_process, _app) = match &args.veth {
+        Some(v) => {
+            let ip = v.app_ip.to_string();
+            let mut child = Veth::command(&v.app_ns, &["--serve-app", &ip])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("the app in its namespace");
+            let mut out = tokio::io::BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            tokio::io::AsyncBufReadExt::read_line(&mut out, &mut line).await.expect("the app's address");
+            (line.trim().parse::<SocketAddr>().expect("the app's address"), Some((child, out)), None)
+        }
+        None => {
+            let app = Upstream::start(app()).await;
+            (app.addr, None, Some(app))
+        }
+    };
+    let ca_file = std::env::temp_dir().join(format!("oxarium-http-router-attack-ca-{}.der", std::process::id()));
+    std::fs::write(&ca_file, sites.ca_der()).unwrap();
     let wildcard = sites.site(&["*.apps.oxarium.test"]);
     cp.update(|r| {
         r.certificate(CertSpec::new("wild", &["*.apps.oxarium.test"], &wildcard));
         // No limit of the service's own: the caps under test are the router's.
         let mut service =
-            ServiceSpec::new("attack", "env-a", "attack").upstream(UpstreamSpec::running("attack-1", app.addr));
+            ServiceSpec::new("attack", "env-a", "attack").upstream(UpstreamSpec::running("attack-1", app_addr));
         service.max_requests = None;
         r.service(service);
         r.host(HOST, "attack", Some("wild"));
@@ -1027,6 +1177,25 @@ async fn main() {
             "stalled" => (stalled(https, t, end).await, true),
             "websockets" => (websockets(&router, t, end, args.memory_mb).await, true),
             "stalled-budget" => (stalled_budget(&router, t, end, args.memory_mb).await, true),
+            "upload-speed" | "download-speed" if args.veth.is_some() => {
+                let v = args.veth.as_ref().unwrap();
+                let modes = if name == "upload-speed" { ["h1-up", "h2-up"] } else { ["h1-down", "h2-down"] };
+                let mut lines = Vec::new();
+                for mode in modes {
+                    let cpu = || router.cgroup().map_or(0, |d| cpu_usec(&d));
+                    let before = cpu();
+                    let target = router.https.to_string();
+                    let ca = ca_file.display().to_string();
+                    let out = Veth::command(&v.client_ns, &["--client", mode, &target, &ca])
+                        .output()
+                        .await
+                        .expect("the client in its namespace");
+                    let cpu_ms = cpu().saturating_sub(before) as f64 / 1000.0;
+                    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    lines.push(format!("{text}, router CPU {cpu_ms:.0} ms"));
+                }
+                (lines.join("; "), true)
+            }
             "upload-speed" => (upload_speed(https, t.h2()).await, true),
             "download-speed" => (download_speed(&router, t).await, true),
             other => (format!("unknown scenario {other}"), false),
