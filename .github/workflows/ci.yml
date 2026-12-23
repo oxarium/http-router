@@ -127,6 +127,7 @@ jobs:
           { echo '```'; cat attack.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
       - name: One 50 MB upload and one 100 MB download at 0, 30 and 100 ms round trip
+        if: success() || failure()
         run: |
           set -euo pipefail
           export UID_GID="$(id -u):$(id -g)"

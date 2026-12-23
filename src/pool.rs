@@ -14,8 +14,10 @@ use tokio::net::TcpStream;
 
 use crate::body::UpBody;
 
-/// Largest response head (and read buffer) per upstream connection.
-const MAX_RESPONSE_BUFFER: usize = 64 * 1024;
+/// Largest response head (and read buffer) per upstream connection. The chunks of an answer
+/// are cut from this buffer and keep it alive while a client that does not read leaves them
+/// queued: with 64 KiB a stalled request held about 300 KiB.
+const MAX_RESPONSE_BUFFER: usize = 16 * 1024;
 /// The receive buffer the router asks for on its sockets to apps (the kernel doubles it to what
 /// an unread socket starts with, 128 KiB; it only stops it from growing to `tcp_rmem`'s 6 MiB).
 /// The router stops reading an app whose client does not read: without it each such socket
