@@ -925,8 +925,24 @@ async fn download_speed(router: &Router, tls: TlsOptions) -> String {
     }
     let secs = t.elapsed().as_secs_f64();
     let cpu_ms = cpu().saturating_sub(before) as f64 / 1000.0;
-    format!(
+    let h1 = format!(
         "100 MB download over HTTP/1.1: {:.1} MB read, {secs:.1} s, {:.1} MB/s, router CPU {cpu_ms:.0} ms",
+        read as f64 / 1e6,
+        read as f64 / 1e6 / secs
+    );
+    drop(s);
+    let mut c = H2::tls(router.https, HOST, &tls).await.expect("HTTP/2 connection");
+    let (t, before) = (Instant::now(), cpu());
+    let req = H2::request(Method::GET, HOST, &format!("/bytes/{SIZE}")).body(client::no_body()).unwrap();
+    let mut body = c.start(req).await.expect("HTTP/2 download").into_body();
+    let mut read = 0u64;
+    while let Ok(Some(Ok(frame))) = tokio::time::timeout(Duration::from_secs(30), body.frame()).await {
+        read += frame.data_ref().map_or(0, |d| d.len() as u64);
+    }
+    let secs = t.elapsed().as_secs_f64();
+    let cpu_ms = cpu().saturating_sub(before) as f64 / 1000.0;
+    format!(
+        "{h1}; over HTTP/2: {:.1} MB read, {secs:.1} s, {:.1} MB/s, router CPU {cpu_ms:.0} ms",
         read as f64 / 1e6,
         read as f64 / 1e6 / secs
     )
