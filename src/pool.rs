@@ -16,6 +16,20 @@ use crate::body::UpBody;
 
 /// Largest response head (and read buffer) per upstream connection.
 const MAX_RESPONSE_BUFFER: usize = 64 * 1024;
+/// The receive buffer the router asks for on its sockets to apps (the kernel doubles it to what
+/// an unread socket starts with, 128 KiB; it only stops it from growing to `tcp_rmem`'s 6 MiB).
+/// The router stops reading an app whose client does not read: without it each such socket
+/// holds megabytes of the answer in the kernel, charged to the router's container. Never on
+/// client sockets: a small window slows uploads from far away.
+pub const APP_RECEIVE_BUFFER: u32 = 64 << 10;
+
+/// Connects to an app with [`APP_RECEIVE_BUFFER`], set before `connect` so that the window
+/// scale fits it.
+async fn connect_app(addr: SocketAddr) -> io::Result<TcpStream> {
+    let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+    socket.set_recv_buffer_size(APP_RECEIVE_BUFFER)?;
+    socket.connect(addr).await
+}
 
 /// One upstream connection, ready for a request.
 pub struct Conn {
@@ -76,7 +90,7 @@ impl Pool {
 
     /// Opens a new connection to `addr`.
     pub async fn connect(&self, addr: SocketAddr) -> io::Result<Conn> {
-        let stream = match tokio::time::timeout(self.connect_timeout, TcpStream::connect(addr)).await {
+        let stream = match tokio::time::timeout(self.connect_timeout, connect_app(addr)).await {
             Ok(r) => r?,
             Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out")),
         };

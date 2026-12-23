@@ -714,7 +714,7 @@ async fn forward(
             (Some(upstream_side), Some(client_side)) => {
                 let idle = config.idle_stream_timeout;
                 let source = track.release_request();
-                let budget = relay::Budget { limit: router.requests.clone(), source };
+                let budget = relay::Budget { limit: router.requests.clone(), source, idle };
                 tokio::spawn(tunnel(client_side, upstream_side, track, idle, budget));
                 RespBody::Empty
             }

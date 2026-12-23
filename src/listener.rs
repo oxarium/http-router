@@ -72,6 +72,12 @@ pub async fn run(router: Arc<Router>, listener: TcpListener, kind: Kind) {
         if let Err(error) = socket2::SockRef::from(&stream).set_tcp_notsent_lowat(CLIENT_NOTSENT_LOWAT) {
             tracing::warn!(%error, "cannot bound what the kernel keeps unsent for a client");
         }
+        // How long sent data may stay unacknowledged (the kernel's default is about 15 minutes):
+        // as long as a stream may be idle, not shorter, as a paused stream closes its window.
+        let user_timeout = Some(router.config.idle_stream_timeout);
+        if let Err(error) = socket2::SockRef::from(&stream).set_tcp_user_timeout(user_timeout) {
+            tracing::warn!(%error, "cannot set the TCP user timeout of a client");
+        }
         let router = router.clone();
         tokio::spawn(async move {
             let _slot = slot;

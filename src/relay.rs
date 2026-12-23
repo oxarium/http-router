@@ -15,6 +15,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::Instant;
 
 use crate::config::TLS_BUFFER_LIMIT;
 use crate::limits::{Limit, Slot, Source};
@@ -30,6 +31,9 @@ const RETRY: Duration = Duration::from_millis(100);
 pub struct Budget {
     pub limit: Arc<Limit>,
     pub source: Option<Source>,
+    /// A tunnel that finds no share for this long ends, as an idle one does (its streams'
+    /// idle timers run only while they are polled).
+    pub idle: Duration,
 }
 
 #[derive(Default)]
@@ -125,6 +129,7 @@ where
     let (mut up_done, mut down_done) = (false, false);
     let mut share: Option<Slot> = None;
     let mut retry: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut waiting_since: Option<Instant> = None;
     poll_fn(|cx| {
         // A share before reading anything; without one, ask again soon.
         let may_read = match &budget {
@@ -135,8 +140,14 @@ where
                     false
                 } else if let Some(slot) = b.limit.take(b.source, TUNNEL_COST) {
                     retry = None;
+                    waiting_since = None;
                     share = Some(slot);
                     true
+                } else if waiting_since.get_or_insert_with(Instant::now).elapsed() >= b.idle {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "no share within the idle timeout",
+                    )));
                 } else {
                     let mut t = Box::pin(tokio::time::sleep(RETRY));
                     let _ = t.as_mut().poll(cx);
@@ -212,7 +223,7 @@ mod tests {
         let limit = Limit::new(TUNNEL_COST, TUNNEL_COST);
         let (mut client, mut client_far) = tokio::io::duplex(64);
         let (mut upstream, mut upstream_far) = tokio::io::duplex(1 << 20);
-        let budget = Budget { limit: limit.clone(), source: None };
+        let budget = Budget { limit: limit.clone(), source: None, idle: Duration::from_secs(60) };
         let task = tokio::spawn(async move { relay(&mut client_far, &mut upstream_far, Some(budget)).await });
         // Nobody reads what the app sends: the tunnel holds its share.
         upstream.write_all(&[1u8; 4096]).await.unwrap();
@@ -225,5 +236,19 @@ mod tests {
         assert!(limit.take(None, 1).is_some(), "the share is back");
         drop((client, upstream));
         let _ = task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_without_a_share_ends_after_the_idle_timeout() {
+        let limit = Limit::new(TUNNEL_COST, TUNNEL_COST);
+        let taken = limit.take(None, TUNNEL_COST).unwrap();
+        let (_client, mut client_far) = tokio::io::duplex(64);
+        let (_upstream, mut upstream_far) = tokio::io::duplex(64);
+        let budget = Budget { limit: limit.clone(), source: None, idle: Duration::from_secs(5) };
+        let started = tokio::time::Instant::now();
+        let ended = relay(&mut client_far, &mut upstream_far, Some(budget)).await;
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= Duration::from_secs(5));
+        drop(taken);
     }
 }
