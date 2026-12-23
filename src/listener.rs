@@ -69,7 +69,7 @@ pub async fn run(router: Arc<Router>, listener: TcpListener, kind: Kind) {
         // What the kernel keeps unsent for a client: without it the send buffer of a client that
         // read fast and then stopped grows to tcp_wmem's 4 MiB, charged to the router's container
         // where no budget sees it. What is under way is not bounded by it.
-        if let Err(error) = socket2::SockRef::from(&stream).set_tcp_notsent_lowat(CLIENT_NOTSENT_LOWAT) {
+        if let Err(error) = socket2::SockRef::from(&stream).set_tcp_notsent_lowat(u32::MAX) {
             tracing::warn!(%error, "cannot bound what the kernel keeps unsent for a client");
         }
         // How long sent data may stay unacknowledged (the kernel's default is about 15 minutes):
