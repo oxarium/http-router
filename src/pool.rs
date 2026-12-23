@@ -150,7 +150,7 @@ impl Pool {
         let _ = stream.set_nodelay(true);
         let (sender, conn) = http1::Builder::new()
             .max_buf_size(MAX_RESPONSE_BUFFER)
-            .handshake::<_, UpBody>(TokioIo::new(AppStream::new(stream)))
+            .handshake::<_, UpBody>(TokioIo::new(stream))
             .await
             .map_err(io::Error::other)?;
         tokio::spawn(async move {
