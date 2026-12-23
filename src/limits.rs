@@ -75,6 +75,13 @@ pub struct Slot {
     amount: usize,
 }
 
+impl Slot {
+    /// The source it is counted for (`None`: only in the total).
+    pub fn source(&self) -> Option<Source> {
+        self.source
+    }
+}
+
 impl Drop for Slot {
     fn drop(&mut self) {
         let mut used = self.limit.used.lock().unwrap_or_else(PoisonError::into_inner);

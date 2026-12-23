@@ -24,6 +24,7 @@ use crate::io::{Counted, EofSignal, IdleStream};
 use crate::limits::{Slot, Source};
 use crate::pages::{self, Reason};
 use crate::pool::Conn;
+use crate::relay;
 use crate::router::Router;
 use crate::routes::{Service, ServiceStatus, Upstream, UpstreamState};
 use crate::stats::ServiceState;
@@ -712,8 +713,9 @@ async fn forward(
         let body = match (upstream_upgrade, client_upgrade.take()) {
             (Some(upstream_side), Some(client_side)) => {
                 let idle = config.idle_stream_timeout;
-                track.release_request();
-                tokio::spawn(tunnel(client_side, upstream_side, track, idle));
+                let source = track.release_request();
+                let budget = relay::Budget { limit: router.requests.clone(), source };
+                tokio::spawn(tunnel(client_side, upstream_side, track, idle, budget));
                 RespBody::Empty
             }
             _ => {
@@ -731,7 +733,7 @@ async fn forward(
 
 /// Relays an upgraded (WebSocket) connection until either side closes or
 /// nothing has moved for the idle timeout.
-async fn tunnel(client: OnUpgrade, upstream: OnUpgrade, track: Track, idle: Duration) {
+async fn tunnel(client: OnUpgrade, upstream: OnUpgrade, track: Track, idle: Duration, budget: relay::Budget) {
     let (client, upstream) = match tokio::try_join!(client, upstream) {
         Ok(pair) => pair,
         Err(error) => {
@@ -752,7 +754,7 @@ async fn tunnel(client: OnUpgrade, upstream: OnUpgrade, track: Track, idle: Dura
         tokio::time::sleep(TUNNEL_LINGER).await;
     };
     tokio::select! {
-        _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+        _ = relay::relay(&mut client, &mut upstream, Some(budget)) => {}
         () = linger => {}
     }
     drop(track);

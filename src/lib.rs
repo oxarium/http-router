@@ -23,6 +23,7 @@ pub mod pages;
 pub mod pool;
 pub mod proxy;
 pub mod rand;
+pub mod relay;
 pub mod router;
 pub mod routes;
 pub mod stats;

@@ -16,7 +16,7 @@ use hyper::body::Incoming;
 use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
 
-use crate::limits::Slot;
+use crate::limits::{Slot, Source};
 use crate::pool::{Conn, Pool};
 use crate::stats::ServiceState;
 
@@ -258,9 +258,11 @@ impl Track {
         self.request = Some(request);
     }
 
-    /// An upgraded connection (a WebSocket) is a connection now, no longer a request in flight.
-    pub fn release_request(&mut self) {
-        self.request = None;
+    /// An upgraded connection (a WebSocket) is a connection now, no longer a request in flight:
+    /// its share goes back (the tunnel takes its own while it moves data, crate::relay). The
+    /// source it was counted for.
+    pub fn release_request(&mut self) -> Option<Source> {
+        self.request.take().and_then(|slot| slot.source())
     }
 
     pub fn state(&self) -> &Arc<ServiceState> {
