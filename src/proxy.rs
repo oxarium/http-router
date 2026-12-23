@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use crate::analytics::{self, Reserved};
 use crate::body::{ReqProgress, RespBody, Track, UpBody};
-use crate::config::{REQUEST_BODY_COST, REQUEST_HEAD_COST};
+use crate::config::{REQUEST_HEAD_COST, request_body_cost};
 use crate::headers::{self, Forwarding, RequestHost};
 use crate::io::{Counted, EofSignal, IdleStream};
 use crate::limits::{Slot, Source};
@@ -134,8 +134,9 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
     } else {
         Some(Source::of(peer))
     };
-    // A request costs its send buffer and upstream buffers; with a body, also its window.
-    let cost = REQUEST_HEAD_COST + if body.is_end_stream() { 0 } else { REQUEST_BODY_COST };
+    // A request costs its send buffer and upstream buffers; with a body, also what of it may
+    // be sent before the app reads.
+    let cost = REQUEST_HEAD_COST + request_body_cost(body.is_end_stream(), body.size_hint().upper());
     let Some(request) = router.requests.take(source, cost) else {
         service.state.counters.shed.fetch_add(1, Ordering::Relaxed);
         router.overloaded.fetch_add(1, Ordering::Relaxed);

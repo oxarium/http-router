@@ -14,6 +14,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
+use crate::config::TLS_BUFFER_LIMIT;
+
 use crate::config::{H2_CONNECTION_WINDOW, H2_SEND_BUFFER, H2_STREAM_WINDOW};
 use crate::io::IdleStream;
 use crate::limits::{Slot, Source};
@@ -101,7 +103,7 @@ fn h1_builder(router: &Router) -> http1::Builder {
 async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAddr) {
     let config = &router.config;
     let acceptor = TlsAcceptor::from(router.tls.clone());
-    let tls = match tokio::time::timeout(config.tls_handshake_timeout, acceptor.accept(stream)).await {
+    let mut tls = match tokio::time::timeout(config.tls_handshake_timeout, acceptor.accept(stream)).await {
         Ok(Ok(tls)) => tls,
         Ok(Err(error)) => {
             // Includes clients without SNI and names without a certificate.
@@ -113,6 +115,9 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
             return;
         }
     };
+    // rustls keeps up to 64 KiB of ciphertext the socket did not take; at most this much here
+    // (part of REQUEST_HEAD_COST).
+    tls.get_mut().1.set_buffer_limit(Some(TLS_BUFFER_LIMIT));
     let (_, session) = tls.get_ref();
     let Some(sni) = session.server_name() else {
         return;

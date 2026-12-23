@@ -118,10 +118,24 @@ pub const H2_SEND_BUFFER: usize = 16 << 10;
 /// one upload is as fast as the connection allows (256 KiB is 2.5 MiB/s at 100 ms).
 pub const H2_CONNECTION_WINDOW: u32 = 256 << 10;
 pub const H2_STREAM_WINDOW: u32 = H2_CONNECTION_WINDOW;
-/// What a request in flight may make the router hold: its send buffer and the buffers of its
-/// upstream connection; with a body, also its window.
-pub const REQUEST_HEAD_COST: usize = H2_SEND_BUFFER + (32 << 10);
+/// The most ciphertext a client's TLS session keeps that the socket has not taken (rustls's
+/// default is 64 KiB).
+pub const TLS_BUFFER_LIMIT: usize = 32 << 10;
+/// What a request in flight may make the router hold: its send buffer, the buffers of its
+/// upstream connection and the client's TLS buffer; with a body, also what of it may be sent
+/// before the app reads ([`request_body_cost`]).
+pub const REQUEST_HEAD_COST: usize = H2_SEND_BUFFER + (32 << 10) + TLS_BUFFER_LIMIT;
+/// A body of unknown length costs the window.
 pub const REQUEST_BODY_COST: usize = H2_STREAM_WINDOW as usize;
+
+/// What a request's body costs: its length when it is known and smaller than the window (a
+/// `POST` of a form or of GraphQL is a few KiB), the window otherwise.
+pub fn request_body_cost(end_stream: bool, upper: Option<u64>) -> usize {
+    if end_stream {
+        return 0;
+    }
+    upper.map_or(REQUEST_BODY_COST, |n| usize::try_from(n).unwrap_or(usize::MAX).min(REQUEST_BODY_COST))
+}
 /// What an idle upstream connection costs (its read buffer, at most, and socket buffers).
 pub const UPSTREAM_IDLE_COST: usize = 64 << 10;
 
@@ -413,6 +427,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_body_costs_its_known_length_up_to_the_window() {
+        assert_eq!(request_body_cost(true, Some(0)), 0);
+        assert_eq!(request_body_cost(false, Some(4096)), 4096);
+        assert_eq!(request_body_cost(false, Some(50 << 20)), REQUEST_BODY_COST);
+        assert_eq!(request_body_cost(false, None), REQUEST_BODY_COST);
+    }
+
+    #[test]
     fn the_caps_follow_the_memory_limit() {
         let base = [
             ("OXARIUM_CONTROL_PLANE_URL", "https://cp.internal:8443"),
@@ -429,7 +451,7 @@ mod tests {
         assert_eq!(c.max_client_connections, (64 << 20) / CONNECTION_COST);
         assert_eq!(c.request_budget_bytes, 32 << 20);
         // Several hundred open event streams (requests without a body) fit.
-        assert!(c.request_budget_bytes / REQUEST_HEAD_COST >= 600);
+        assert!(c.request_budget_bytes / REQUEST_HEAD_COST >= 400);
         assert_eq!(c.max_upstream_idle, (8 << 20) / UPSTREAM_IDLE_COST);
         // A cap set by hand above what the limit allows is lowered, with a warning; one below it is kept.
         let c = with(&[
