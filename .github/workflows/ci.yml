@@ -122,7 +122,7 @@ jobs:
           done
           { echo '```'; cat attack.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
-      - name: One 50 MB upload at 0, 30 and 100 ms round trip
+      - name: One 50 MB upload and one 100 MB download at 0, 30 and 100 ms round trip
         run: |
           set -euo pipefail
           export UID_GID="$(id -u):$(id -g)"
@@ -135,7 +135,7 @@ jobs:
               sudo tc filter add dev lo protocol ip parent 1:0 prio 3 u32 match ip sport 8443 0xffff flowid 1:3
             fi
             for side in base head; do
-              timeout 300 target/release/attack --image "oxarium-http-router:$side" --scenario upload-speed --https-port 8443 \
+              timeout 300 target/release/attack --image "oxarium-http-router:$side" --scenario upload-speed,download-speed --https-port 8443 \
                 | sed "s/^/$side, $rtt ms: /" | tee -a upload.txt
             done
             sudo tc qdisc del dev lo root 2>/dev/null || true

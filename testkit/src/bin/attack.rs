@@ -19,7 +19,9 @@
 //!   HTTP/1.1 and half over HTTP/2, each reads 1 MiB of a large answer and stops: what a
 //!   request really holds (`REQUEST_HEAD_COST`);
 //! - `upload-speed`: how long one 50 MB upload over HTTP/2 takes (no attack; run it under
-//!   `tc netem` for the round-trip times).
+//!   `tc netem` for the round-trip times);
+//! - `download-speed`: how long one 100 MB download over HTTP/1.1 takes, and the router's CPU
+//!   time for it.
 //!
 //! The attacker connects from 127.0.0.1, the normal client from 127.0.0.2. The test process
 //! needs about 25 000 file descriptors (`ulimit -n 65536`). The router runs with
@@ -96,6 +98,10 @@ fn app() -> upstream::Handler {
         let path = req.uri().path().to_owned();
         match path.as_str() {
             "/big" => Response::new(RepeatBody::new(1 << 30).boxed()),
+            p if p.starts_with("/bytes/") => {
+                let n = p["/bytes/".len()..].parse().unwrap_or(0);
+                Response::builder().header("content-length", n).body(RepeatBody::new(n).boxed()).unwrap()
+            }
             "/events" => {
                 let (tx, body) = ChannelBody::new(4);
                 tokio::spawn(async move {
@@ -696,6 +702,37 @@ async fn stalled_budget(router: &Router, tls: TlsOptions, end: Instant, memory_m
     )
 }
 
+/// The CPU time of a cgroup so far.
+fn cpu_usec(dir: &str) -> u64 {
+    let stat = std::fs::read_to_string(format!("{dir}/cpu.stat")).unwrap_or_default();
+    stat.lines().find_map(|l| l.strip_prefix("usage_usec ")?.trim().parse().ok()).unwrap_or(0)
+}
+
+/// One 100 MB download over HTTP/1.1 (TLS), read as fast as the client can.
+async fn download_speed(router: &Router, tls: TlsOptions) -> String {
+    const SIZE: u64 = 100_000_000;
+    let cpu = || router.cgroup().map_or(0, |d| cpu_usec(&d));
+    let mut s = client::tls_connect_from(Some(ATTACKER), router.https, HOST, &tls).await.expect("connect");
+    let (t, before) = (Instant::now(), cpu());
+    let head = format!("GET /bytes/{SIZE} HTTP/1.1\r\nhost: {HOST}\r\nconnection: close\r\n\r\n");
+    s.write_all(head.as_bytes()).await.expect("write");
+    let mut buf = vec![0u8; 256 << 10];
+    let mut read = 0u64;
+    while let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(30), s.read(&mut buf)).await {
+        if n == 0 {
+            break;
+        }
+        read += n as u64;
+    }
+    let secs = t.elapsed().as_secs_f64();
+    let cpu_ms = cpu().saturating_sub(before) as f64 / 1000.0;
+    format!(
+        "100 MB download over HTTP/1.1: {:.1} MB read, {secs:.1} s, {:.1} MB/s, router CPU {cpu_ms:.0} ms",
+        read as f64 / 1e6,
+        read as f64 / 1e6 / secs
+    )
+}
+
 /// One 50 MB upload over HTTP/2 to an app that reads as fast as it can.
 async fn upload_speed(https: SocketAddr, tls: TlsOptions) -> String {
     const SIZE: u64 = 50_000_000;
@@ -751,7 +788,7 @@ async fn main() {
             })
         });
         let seconds = Duration::from_secs(args.seconds);
-        let probing = name != "upload-speed" && name != "cost";
+        let probing = !matches!(name.as_str(), "upload-speed" | "download-speed" | "cost");
         let probe = probing.then(|| tokio::spawn(probes(router.https, tls.clone(), seconds)));
         let end = Instant::now() + seconds;
         let (https, t) = (router.https, tls.clone());
@@ -766,6 +803,7 @@ async fn main() {
             "stalled" => (stalled(https, t, end).await, true),
             "stalled-budget" => (stalled_budget(&router, t, end, args.memory_mb).await, true),
             "upload-speed" => (upload_speed(https, t.h2()).await, true),
+            "download-speed" => (download_speed(&router, t).await, true),
             other => (format!("unknown scenario {other}"), false),
         };
         let probes = match probe {
