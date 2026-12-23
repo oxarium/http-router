@@ -20,7 +20,9 @@ impl Source {
     }
 }
 
-/// Things counted all together (`total`) and per [`Source`] (`per_source`).
+/// An amount (connections, or bytes requests may hold) counted all together (`total`) and per
+/// [`Source`]: one gets up to half while less than half is in use, `per_source` (a quarter)
+/// after that, so that a lone office or proxy is not cut short.
 pub struct Limit {
     total: usize,
     per_source: usize,
@@ -38,22 +40,27 @@ impl Limit {
         Arc::new(Self { total, per_source, used: Mutex::new(Used::default()) })
     }
 
-    /// One more, or `None` over a cap. `source: None` (a trusted proxy, whose clients are
+    /// `amount` more, or `None` over a cap. `source: None` (a trusted proxy, whose clients are
     /// counted by their own address where it is known) counts only towards the total.
-    pub fn take(self: &Arc<Self>, source: Option<Source>) -> Option<Slot> {
+    pub fn take(self: &Arc<Self>, source: Option<Source>, amount: usize) -> Option<Slot> {
         let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
-        if used.all >= self.total {
+        let all = used.all + amount;
+        if all > self.total {
             return None;
         }
         if let Some(source) = source {
+            let allowed = if all <= self.total / 2 { self.total / 2 } else { self.per_source };
             let n = used.by_source.entry(source).or_insert(0);
-            if *n >= self.per_source {
+            if *n + amount > allowed {
+                if *n == 0 {
+                    used.by_source.remove(&source);
+                }
                 return None;
             }
-            *n += 1;
+            *n += amount;
         }
-        used.all += 1;
-        Some(Slot { limit: self.clone(), source })
+        used.all = all;
+        Some(Slot { limit: self.clone(), source, amount })
     }
 
     pub fn used(&self) -> usize {
@@ -65,16 +72,17 @@ impl Limit {
 pub struct Slot {
     limit: Arc<Limit>,
     source: Option<Source>,
+    amount: usize,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         let mut used = self.limit.used.lock().unwrap_or_else(PoisonError::into_inner);
-        used.all -= 1;
+        used.all -= self.amount;
         if let Some(source) = self.source
             && let Some(n) = used.by_source.get_mut(&source)
         {
-            *n -= 1;
+            *n -= self.amount;
             if *n == 0 {
                 used.by_source.remove(&source);
             }
@@ -91,17 +99,26 @@ mod tests {
     }
 
     #[test]
-    fn an_address_gets_its_share_and_the_total_holds() {
-        let limit = Limit::new(4, 2);
+    fn an_address_gets_half_alone_a_quarter_after_and_the_total_holds() {
+        let limit = Limit::new(8, 2);
         let a = Some(Source::of(ip("203.0.113.1")));
-        let (a1, _a2) = (limit.take(a).unwrap(), limit.take(a).unwrap());
-        assert!(limit.take(a).is_none(), "a third of one address");
-        let _b = limit.take(Some(Source::of(ip("203.0.113.2")))).unwrap();
-        let _proxy = limit.take(None).unwrap();
-        assert!(limit.take(None).is_none(), "the total");
-        drop(a1);
-        assert!(limit.take(a).is_some());
+        let b = Some(Source::of(ip("203.0.113.2")));
+        // Alone: half.
+        let held: Vec<Slot> = (0..4).map(|_| limit.take(a, 1).unwrap()).collect();
+        // With half in use, a quarter, which it has already.
+        assert!(limit.take(a, 1).is_none(), "a fifth of one address");
+        let _b = (limit.take(b, 1).unwrap(), limit.take(b, 1).unwrap());
+        assert!(limit.take(b, 1).is_none(), "a third of the second address");
+        let _proxy = (limit.take(None, 1).unwrap(), limit.take(None, 1).unwrap());
+        assert!(limit.take(None, 1).is_none(), "the total");
+        assert_eq!(limit.used(), 8);
+        drop(held);
         assert_eq!(limit.used(), 4);
+        let _again = limit.take(a, 2).unwrap();
+        assert_eq!(limit.used(), 6);
+        // Alone, more than a quarter at once fits in half.
+        let big = Limit::new(100, 25);
+        assert!(big.take(a, 40).is_some());
     }
 
     #[test]

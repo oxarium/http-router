@@ -34,7 +34,7 @@ fn take_slot(router: &Router, peer: SocketAddr) -> Option<Slot> {
     let ip = peer.ip().to_canonical();
     let trusted = router.config.trusted_proxies.iter().any(|net| net.contains(ip))
         || router.routes.snapshot().trusted_proxies.iter().any(|net| net.contains(ip));
-    router.connections.take((!trusted).then(|| Source::of(ip)))
+    router.connections.take((!trusted).then(|| Source::of(ip)), 1)
 }
 
 /// Resolves when shutdown begins.
@@ -183,7 +183,7 @@ where
         // What a client that does not read can make the router hold per
         // stream (hyper's default is 400 KiB), and what one that sends faster
         // than the app reads (hyper's default is 1 MiB per stream and per
-        // connection): crate::config::REQUEST_COST.
+        // connection): crate::config::REQUEST_HEAD_COST and REQUEST_BODY_COST.
         .max_send_buf_size(H2_SEND_BUFFER)
         .initial_stream_window_size(H2_STREAM_WINDOW)
         .initial_connection_window_size(H2_CONNECTION_WINDOW)
@@ -239,7 +239,8 @@ pub async fn run_health(router: Arc<Router>, listener: TcpListener) {
                     "services": snapshot.services.len(),
                     "certificates": snapshot.certificate_count(),
                     "connections": router.connections.used(),
-                    "requests_in_flight": router.requests.used(),
+                    "request_bytes_in_flight": router.requests.used(),
+                    "overloaded": router.overloaded.load(std::sync::atomic::Ordering::Relaxed),
                     "upstream_idle_connections": router.pool.idle_count(),
                 })
                 .to_string();

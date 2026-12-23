@@ -43,11 +43,14 @@ pub struct Config {
     /// Connections of one client address (IPv6: its /64; trusted proxies are not counted):
     /// a quarter of all.
     pub max_connections_per_source: usize,
-    /// Requests in flight: what they may hold together is a quarter of the limit
-    /// ([`REQUEST_COST`] each). Over it: `503 overloaded`.
-    pub max_requests: usize,
-    /// Requests in flight of one client address: a quarter of all.
-    pub max_requests_per_source: usize,
+    /// What requests in flight may make the router hold together, in bytes: a quarter of the
+    /// limit ([`REQUEST_HEAD_COST`] each, and [`REQUEST_BODY_COST`] more with a body). One
+    /// client address gets half while less than half is in use, a quarter after that. Over it:
+    /// `503 overloaded`.
+    pub request_budget_bytes: usize,
+    /// Idle upstream connections to all apps together: a sixteenth of the limit at
+    /// [`UPSTREAM_IDLE_COST`].
+    pub max_upstream_idle: usize,
     /// Caps set by hand above what the limit allows, lowered (logged at start).
     pub warnings: Vec<String>,
     /// Largest request head.
@@ -110,13 +113,17 @@ pub const MAX_CONNECTIONS: usize = 20_000;
 pub const CONNECTION_COST: usize = 32 << 10;
 /// Response bytes buffered per HTTP/2 stream for a client that does not read.
 pub const H2_SEND_BUFFER: usize = 16 << 10;
-/// What an HTTP/2 client may send on one stream before the app has read it, and on all streams
-/// of its connection together (the flow-control windows the router announces).
-pub const H2_STREAM_WINDOW: u32 = 64 << 10;
+/// What an HTTP/2 client may send before the app has read it, on all streams of its connection
+/// together (the flow-control window the router announces); one stream may use all of it, so
+/// one upload is as fast as the connection allows (256 KiB is 2.5 MiB/s at 100 ms).
 pub const H2_CONNECTION_WINDOW: u32 = 256 << 10;
-/// What one request in flight may make the router hold: its stream's window and send buffer,
-/// and the buffers of its upstream connection.
-pub const REQUEST_COST: usize = H2_STREAM_WINDOW as usize + H2_SEND_BUFFER + (32 << 10);
+pub const H2_STREAM_WINDOW: u32 = H2_CONNECTION_WINDOW;
+/// What a request in flight may make the router hold: its send buffer and the buffers of its
+/// upstream connection; with a body, also its window.
+pub const REQUEST_HEAD_COST: usize = H2_SEND_BUFFER + (32 << 10);
+pub const REQUEST_BODY_COST: usize = H2_STREAM_WINDOW as usize;
+/// What an idle upstream connection costs (its read buffer, at most, and socket buffers).
+pub const UPSTREAM_IDLE_COST: usize = 64 << 10;
 
 /// Derives a cap from the memory limit; one set by hand above what it allows is lowered.
 fn bounded(name: &str, set: Option<usize>, allowed: usize, warnings: &mut Vec<String>) -> usize {
@@ -311,10 +318,10 @@ impl Config {
             (memory_bytes / 2 / CONNECTION_COST).min(MAX_CONNECTIONS),
             &mut warnings,
         );
-        let max_requests = bounded(
-            &name("MAX_REQUESTS"),
-            parse(env, &name("MAX_REQUESTS"))?,
-            memory_bytes / 4 / REQUEST_COST,
+        let request_budget_bytes = bounded(
+            &name("REQUEST_BUDGET_BYTES"),
+            parse(env, &name("REQUEST_BUDGET_BYTES"))?,
+            memory_bytes / 4,
             &mut warnings,
         );
         let config = Self {
@@ -331,8 +338,8 @@ impl Config {
             memory_bytes,
             max_client_connections,
             max_connections_per_source: (max_client_connections / 4).max(1),
-            max_requests,
-            max_requests_per_source: (max_requests / 4).max(1),
+            request_budget_bytes,
+            max_upstream_idle: (memory_bytes / 16 / UPSTREAM_IDLE_COST).max(1),
             warnings,
             max_head_bytes: parse(env, &name("MAX_HEAD_BYTES"))?.unwrap_or(32 * 1024),
             max_body_bytes: parse(env, &name("MAX_BODY_BYTES"))?.unwrap_or(100 << 20),
@@ -365,7 +372,7 @@ impl Config {
         const P: &str = "OXARIUM_HTTP_ROUTER_";
         let positive = [
             ("MAX_CLIENT_CONNECTIONS", self.max_client_connections),
-            ("MAX_REQUESTS", self.max_requests),
+            ("REQUEST_BUDGET_BYTES", self.request_budget_bytes),
             ("H2_MAX_STREAMS", self.h2_max_streams as usize),
             ("MAX_HELD", self.max_held),
         ];
@@ -420,18 +427,19 @@ mod tests {
         // 128 MiB (the installer's choice under 2 GiB).
         let c = with(&[("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", "134217728")]).unwrap();
         assert_eq!(c.max_client_connections, (64 << 20) / CONNECTION_COST);
-        assert_eq!(c.max_requests, (32 << 20) / REQUEST_COST);
-        // What requests may hold stays under a quarter of the limit.
-        assert!(c.max_requests * REQUEST_COST <= c.memory_bytes / 4);
+        assert_eq!(c.request_budget_bytes, 32 << 20);
+        // Several hundred open event streams (requests without a body) fit.
+        assert!(c.request_budget_bytes / REQUEST_HEAD_COST >= 600);
+        assert_eq!(c.max_upstream_idle, (8 << 20) / UPSTREAM_IDLE_COST);
         // A cap set by hand above what the limit allows is lowered, with a warning; one below it is kept.
         let c = with(&[
             ("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", "134217728"),
             ("OXARIUM_HTTP_ROUTER_MAX_CLIENT_CONNECTIONS", "20000"),
-            ("OXARIUM_HTTP_ROUTER_MAX_REQUESTS", "10"),
+            ("OXARIUM_HTTP_ROUTER_REQUEST_BUDGET_BYTES", "1048576"),
         ])
         .unwrap();
         assert_eq!(c.max_client_connections, (64 << 20) / CONNECTION_COST);
-        assert_eq!(c.max_requests, 10);
+        assert_eq!(c.request_budget_bytes, 1 << 20);
         assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
         // A big limit still has 20 000 connections at most.
         let c = with(&[("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", "17179869184")]).unwrap();
@@ -459,8 +467,7 @@ mod tests {
         assert_eq!(c.memory_bytes, 256 << 20);
         assert_eq!(c.max_client_connections, ((128 << 20) / CONNECTION_COST).min(MAX_CONNECTIONS));
         assert_eq!(c.max_connections_per_source, c.max_client_connections / 4);
-        assert_eq!(c.max_requests, (64 << 20) / REQUEST_COST);
-        assert_eq!(c.max_requests_per_source, c.max_requests / 4);
+        assert_eq!(c.request_budget_bytes, 64 << 20);
         assert!(c.warnings.is_empty());
         assert_eq!(c.upstream_idle_timeout, Duration::from_secs(30));
         assert_eq!(c.wake_hold, Duration::from_secs(30));

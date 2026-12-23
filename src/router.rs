@@ -29,8 +29,10 @@ pub struct Router {
     pub tls: Arc<ServerConfig>,
     /// Client connections on all listeners (crate::limits).
     pub connections: Arc<Limit>,
-    /// Requests in flight, from routing to the last body byte.
+    /// What requests in flight may hold, in bytes, from routing to the last body byte.
     pub requests: Arc<Limit>,
+    /// Requests refused with `503 overloaded` since the start (`GET /healthz`).
+    pub overloaded: std::sync::atomic::AtomicU64,
     shutdown: watch::Sender<bool>,
     stopped: watch::Sender<bool>,
 }
@@ -40,8 +42,12 @@ impl Router {
         let identity = Arc::new(IdentityStore::new(config.identity_dir.clone()));
         let routes = Arc::new(RouteStore::new());
         let tls = crate::tls::public_listener(Arc::new(CertificateResolver(routes.clone())))?;
-        let pool =
-            Pool::new(config.upstream_idle_timeout, config.upstream_idle_per_addr, config.upstream_connect_timeout);
+        let pool = Pool::new(
+            config.upstream_idle_timeout,
+            config.upstream_idle_per_addr,
+            config.max_upstream_idle,
+            config.upstream_connect_timeout,
+        );
         let (shutdown, _) = watch::channel(false);
         let (stopped, _) = watch::channel(false);
         Ok(Arc::new(Self {
@@ -53,7 +59,8 @@ impl Router {
             analytics_limit: Limiter::default(),
             tls: Arc::new(tls),
             connections: Limit::new(config.max_client_connections, config.max_connections_per_source),
-            requests: Limit::new(config.max_requests, config.max_requests_per_source),
+            requests: Limit::new(config.request_budget_bytes, config.request_budget_bytes / 4),
+            overloaded: std::sync::atomic::AtomicU64::new(0),
             shutdown,
             stopped,
             config,

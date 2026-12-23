@@ -73,7 +73,7 @@ fn serve() -> ExitCode {
             health = %config.health_listen,
             memory_bytes = config.memory_bytes,
             max_client_connections = config.max_client_connections,
-            max_requests = config.max_requests,
+            request_budget_bytes = config.request_budget_bytes,
             "oxarium-http-router starting"
         );
         for w in &config.warnings {

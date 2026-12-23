@@ -34,12 +34,15 @@ pub struct Pool {
     idle: Mutex<HashMap<SocketAddr, Vec<Idle>>>,
     idle_timeout: Duration,
     max_idle_per_addr: usize,
+    /// Idle connections to all upstreams together (many apps one after the other leave
+    /// `max_idle_per_addr` each): over it, the oldest goes.
+    max_idle: usize,
     connect_timeout: Duration,
 }
 
 impl Pool {
-    pub fn new(idle_timeout: Duration, max_idle_per_addr: usize, connect_timeout: Duration) -> Self {
-        Self { idle: Mutex::new(HashMap::new()), idle_timeout, max_idle_per_addr, connect_timeout }
+    pub fn new(idle_timeout: Duration, max_idle_per_addr: usize, max_idle: usize, connect_timeout: Duration) -> Self {
+        Self { idle: Mutex::new(HashMap::new()), idle_timeout, max_idle_per_addr, max_idle, connect_timeout }
     }
 
     fn take(&self, addr: SocketAddr) -> Option<Idle> {
@@ -97,10 +100,22 @@ impl Pool {
             return;
         }
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        let list = idle.entry(conn.addr).or_default();
-        if list.len() < self.max_idle_per_addr {
-            list.push(Idle { sender: conn.sender, since: Instant::now() });
+        if idle.get(&conn.addr).is_some_and(|l| l.len() >= self.max_idle_per_addr) {
+            return;
         }
+        if idle.values().map(Vec::len).sum::<usize>() >= self.max_idle {
+            // The oldest of all goes (lists are oldest first).
+            let oldest = idle.iter().filter_map(|(a, l)| Some((*a, l.first()?.since))).min_by_key(|(_, since)| *since);
+            if let Some((addr, _)) = oldest
+                && let Some(list) = idle.get_mut(&addr)
+            {
+                list.remove(0);
+                if list.is_empty() {
+                    idle.remove(&addr);
+                }
+            }
+        }
+        idle.entry(conn.addr).or_default().push(Idle { sender: conn.sender, since: Instant::now() });
     }
 
     /// Closes connections idle for longer than the idle timeout (and those
