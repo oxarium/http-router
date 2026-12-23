@@ -4,7 +4,6 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use hyper::server::conn::{http1, http2};
@@ -15,7 +14,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
+use crate::config::{H2_CONNECTION_WINDOW, H2_SEND_BUFFER, H2_STREAM_WINDOW};
 use crate::io::IdleStream;
+use crate::limits::{Slot, Source};
 use crate::proxy::{self, ConnInfo, Listener};
 use crate::router::Router;
 
@@ -27,19 +28,13 @@ pub enum Kind {
     Internal,
 }
 
-/// Counts a client connection for its lifetime.
-struct ConnSlot(Arc<Router>);
-
-impl Drop for ConnSlot {
-    fn drop(&mut self) {
-        self.0.connections.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-fn take_slot(router: &Arc<Router>) -> Option<ConnSlot> {
-    let n = router.connections.fetch_add(1, Ordering::AcqRel) + 1;
-    let slot = ConnSlot(router.clone());
-    (n <= router.config.max_client_connections).then_some(slot)
+/// Counts a client connection for its lifetime, by its address unless it comes from a
+/// trusted proxy (which carries many clients).
+fn take_slot(router: &Router, peer: SocketAddr) -> Option<Slot> {
+    let ip = peer.ip().to_canonical();
+    let trusted = router.config.trusted_proxies.iter().any(|net| net.contains(ip))
+        || router.routes.snapshot().trusted_proxies.iter().any(|net| net.contains(ip));
+    router.connections.take((!trusted).then(|| Source::of(ip)))
 }
 
 /// Resolves when shutdown begins.
@@ -64,8 +59,8 @@ pub async fn run(router: Arc<Router>, listener: TcpListener, kind: Kind) {
             },
             () = stopping(&mut shutdown) => return,
         };
-        let Some(slot) = take_slot(&router) else {
-            tracing::debug!(%peer, "connection refused: too many client connections");
+        let Some(slot) = take_slot(&router, peer) else {
+            tracing::debug!(%peer, "connection refused: too many client connections (of this address or all)");
             continue;
         };
         let _ = stream.set_nodelay(true);
@@ -85,8 +80,6 @@ pub async fn run(router: Arc<Router>, listener: TcpListener, kind: Kind) {
     }
 }
 
-/// Response bytes buffered per HTTP/2 stream.
-const H2_SEND_BUFFER: usize = 64 * 1024;
 /// Longest a connection waits for the router's first routes snapshot (fleet-protocol.md).
 const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_secs(10);
 
@@ -188,8 +181,12 @@ where
         .timer(TokioTimer::new())
         .max_concurrent_streams(config.h2_max_streams)
         // What a client that does not read can make the router hold per
-        // stream (hyper's default is 400 KiB).
+        // stream (hyper's default is 400 KiB), and what one that sends faster
+        // than the app reads (hyper's default is 1 MiB per stream and per
+        // connection): crate::config::REQUEST_COST.
         .max_send_buf_size(H2_SEND_BUFFER)
+        .initial_stream_window_size(H2_STREAM_WINDOW)
+        .initial_connection_window_size(H2_CONNECTION_WINDOW)
         .max_header_list_size(u32::try_from(config.max_head_bytes).unwrap_or(u32::MAX));
     let conn = builder.serve_connection(io, service);
     tokio::pin!(conn);
@@ -241,7 +238,8 @@ pub async fn run_health(router: Arc<Router>, listener: TcpListener) {
                     "hosts": snapshot.hosts.len(),
                     "services": snapshot.services.len(),
                     "certificates": snapshot.certificate_count(),
-                    "connections": router.connections.load(Ordering::Relaxed),
+                    "connections": router.connections.used(),
+                    "requests_in_flight": router.requests.used(),
                     "upstream_idle_connections": router.pool.idle_count(),
                 })
                 .to_string();

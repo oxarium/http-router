@@ -16,6 +16,7 @@ use hyper::body::Incoming;
 use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
 
+use crate::limits::Slot;
 use crate::pool::{Conn, Pool};
 use crate::stats::ServiceState;
 
@@ -241,13 +242,25 @@ impl Body for UpBody {
 pub struct Track {
     state: Arc<ServiceState>,
     bytes_out: u64,
+    /// The request's place among those in flight (crate::limits).
+    request: Option<Slot>,
 }
 
 impl Track {
     /// Counts the request against the service's concurrency.
     pub fn start(state: Arc<ServiceState>) -> Self {
         state.in_flight.fetch_add(1, Ordering::AcqRel);
-        Self { state, bytes_out: 0 }
+        Self { state, bytes_out: 0, request: None }
+    }
+
+    /// Keeps the request counted among those in flight until the last body byte.
+    pub fn hold(&mut self, request: Slot) {
+        self.request = Some(request);
+    }
+
+    /// An upgraded connection (a WebSocket) is a connection now, no longer a request in flight.
+    pub fn release_request(&mut self) {
+        self.request = None;
     }
 
     pub fn state(&self) -> &Arc<ServiceState> {

@@ -34,6 +34,9 @@ pub enum Reason {
     Suspended,
     /// The service is at its limit of concurrent or held requests.
     TooManyRequests,
+    /// The router is at its limit of requests in flight, all or of this client
+    /// (fleet-protocol.md "The routers bound themselves").
+    Overloaded,
     /// The upstream refused, reset or answered garbage.
     UpstreamFailed,
     /// The upstream did not send a response head in time.
@@ -53,6 +56,7 @@ impl Reason {
             Self::NoUpstream => "no_upstream",
             Self::Suspended => "suspended",
             Self::TooManyRequests => "too_many_requests",
+            Self::Overloaded => "overloaded",
             Self::UpstreamFailed => "upstream_failed",
             Self::UpstreamTimeout => "upstream_timeout",
         }
@@ -66,7 +70,7 @@ impl Reason {
             Self::Misdirected => StatusCode::MISDIRECTED_REQUEST,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::HeadTooLarge => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-            Self::WakingTimeout | Self::NoUpstream | Self::Suspended | Self::TooManyRequests => {
+            Self::WakingTimeout | Self::NoUpstream | Self::Suspended | Self::TooManyRequests | Self::Overloaded => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             Self::UpstreamFailed => StatusCode::BAD_GATEWAY,
@@ -76,7 +80,7 @@ impl Reason {
 
     /// Whether the client should simply try again shortly (`Retry-After`).
     fn retryable(self) -> bool {
-        matches!(self, Self::WakingTimeout | Self::NoUpstream | Self::TooManyRequests)
+        matches!(self, Self::WakingTimeout | Self::NoUpstream | Self::TooManyRequests | Self::Overloaded)
     }
 
     fn message(self) -> &'static str {
@@ -91,6 +95,7 @@ impl Reason {
             Self::NoUpstream => "The application is not running right now.",
             Self::Suspended => "This application is suspended.",
             Self::TooManyRequests => "The application is busy. Try again in a moment.",
+            Self::Overloaded => "Too many requests at once. Try again in a moment.",
             Self::UpstreamFailed => "The application did not answer correctly.",
             Self::UpstreamTimeout => "The application took too long to answer.",
         }

@@ -391,29 +391,84 @@ async fn concurrent_requests_over_the_service_limit_get_503() {
     assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
 }
 
+fn local(last: u8) -> std::net::IpAddr {
+    std::net::IpAddr::from([127, 0, 0, last])
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn client_connections_are_capped() {
-    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MAX_CLIENT_CONNECTIONS", "3")]).await;
+async fn client_connections_are_capped_per_address_and_in_all() {
+    // 8 in all, so 2 per address (fleet-protocol.md "The routers bound themselves").
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MAX_CLIENT_CONNECTIONS", "8")]).await;
     let a = Upstream::start(echo("a")).await;
     let host = stack.app("alpha", a.addr).await;
     let mut open = Vec::new();
-    for _ in 0..3 {
-        let mut conn = stack.h1(&host).await;
+    for _ in 0..2 {
+        let mut conn = H1::tls_from(local(1), stack.https, &host, &stack.tls()).await.unwrap();
         assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
         open.push(conn);
     }
-    // Over the cap (the listeners share it): closed at once.
-    assert!(H1::tls(stack.https, &host, &stack.tls()).await.is_err());
-    let mut plain = H1::plain(stack.http, None).await.unwrap();
+    // A third of the same address: closed at once, on any listener.
+    assert!(H1::tls_from(local(1), stack.https, &host, &stack.tls()).await.is_err());
+    let mut plain = H1::plain(stack.http, Some(local(1))).await.unwrap();
     assert!(plain.get(&host, "/").await.is_err());
-    // A closed connection makes room.
-    open.pop();
     drop(plain);
+    // Other addresses fill the rest, then nobody gets in.
+    let mut others = Vec::new();
+    for last in [2, 2, 3, 3, 4, 4] {
+        let mut conn = H1::tls_from(local(last), stack.https, &host, &stack.tls()).await.unwrap();
+        assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
+        others.push(conn);
+    }
+    assert!(H1::tls_from(local(5), stack.https, &host, &stack.tls()).await.is_err());
+    // A closed connection makes room for its address.
+    drop(others);
+    open.pop();
     eventually("a connection slot to free up", Duration::from_secs(20), || async {
-        match H1::tls(stack.https, &host, &stack.tls()).await {
+        match H1::tls_from(local(1), stack.https, &host, &stack.tls()).await {
             Ok(mut conn) => conn.get(&host, "/").await.is_ok_and(|r| r.status == 200),
             Err(_) => false,
         }
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_in_flight_are_capped_per_address() {
+    // 8 in flight in all, so 2 per address.
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MAX_REQUESTS", "8")]).await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let blocked = {
+        let gate = gate.clone();
+        Upstream::start(handler(move |_| {
+            let gate = gate.clone();
+            async move {
+                let _permit = gate.acquire().await;
+                upstream::text(200, "done")
+            }
+        }))
+        .await
+    };
+    let host = stack.app("busy", blocked.addr).await;
+    let mut waiting = Vec::new();
+    for _ in 0..2 {
+        let mut conn = H1::tls_from(local(1), stack.https, &host, &stack.tls()).await.unwrap();
+        let host = host.clone();
+        waiting.push(tokio::spawn(async move { conn.get(&host, "/").await.unwrap() }));
+    }
+    eventually("two requests to reach the upstream", Duration::from_secs(20), || async { blocked.requests() == 2 })
+        .await;
+    let mut conn = H1::tls_from(local(1), stack.https, &host, &stack.tls()).await.unwrap();
+    let r = conn.get(&host, "/").await.unwrap();
+    assert_eq!(r.status, 503);
+    assert_eq!(r.header("x-oxarium-error"), Some("overloaded"));
+    assert_eq!(r.header("retry-after"), Some("2"));
+    // Another client is served meanwhile.
+    let mut other = H1::tls_from(local(2), stack.https, &host, &stack.tls()).await.unwrap();
+    let served = tokio::spawn(async move { other.get(&host, "/").await.unwrap() });
+    eventually("the other client's request", Duration::from_secs(20), || async { blocked.requests() == 3 }).await;
+    gate.add_permits(10);
+    for w in waiting {
+        assert_eq!(w.await.unwrap().status, 200);
+    }
+    assert_eq!(served.await.unwrap().status, 200);
 }

@@ -71,8 +71,14 @@ fn serve() -> ExitCode {
             http = ?config.http_listen,
             internal = %config.internal_listen,
             health = %config.health_listen,
+            memory_bytes = config.memory_bytes,
+            max_client_connections = config.max_client_connections,
+            max_requests = config.max_requests,
             "oxarium-http-router starting"
         );
+        for w in &config.warnings {
+            tracing::warn!("{w}");
+        }
         let router = match oxarium_http_router::start(config, listeners) {
             Ok(r) => r,
             Err(e) => {

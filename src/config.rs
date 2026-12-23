@@ -34,8 +34,22 @@ pub struct Config {
     /// in addition to `trusted_proxies` of the routes snapshot.
     pub trusted_proxies: Vec<Cidr>,
 
-    /// Client connections on all listeners together.
+    /// The memory limit the router must stay under (`OXARIUM_HTTP_ROUTER_MEMORY_BYTES`, from
+    /// the workload's `resources.memory_bytes`); the caps below follow from it
+    /// (fleet-protocol.md "The routers bound themselves").
+    pub memory_bytes: usize,
+    /// Client connections on all listeners together: half of the limit at [`CONNECTION_COST`].
     pub max_client_connections: usize,
+    /// Connections of one client address (IPv6: its /64; trusted proxies are not counted):
+    /// a quarter of all.
+    pub max_connections_per_source: usize,
+    /// Requests in flight: what they may hold together is a quarter of the limit
+    /// ([`REQUEST_COST`] each). Over it: `503 overloaded`.
+    pub max_requests: usize,
+    /// Requests in flight of one client address: a quarter of all.
+    pub max_requests_per_source: usize,
+    /// Caps set by hand above what the limit allows, lowered (logged at start).
+    pub warnings: Vec<String>,
     /// Largest request head.
     pub max_head_bytes: usize,
     /// Largest request body when the route carries no limit.
@@ -85,6 +99,35 @@ pub struct Config {
     pub worker_threads: Option<usize>,
     pub log_json: bool,
     pub log_level: tracing::Level,
+}
+
+/// The limit when the control plane names none (`HTTP_ROUTER_MEMORY_MB`'s default).
+pub const DEFAULT_MEMORY: usize = 256 << 20;
+/// All client connections at most, whatever the limit.
+pub const MAX_CONNECTIONS: usize = 20_000;
+/// What one idle client connection costs the router (a TLS one, kernel socket buffers
+/// included), measured with `loadtest attack --scenario cost` on the release binary.
+pub const CONNECTION_COST: usize = 32 << 10;
+/// Response bytes buffered per HTTP/2 stream for a client that does not read.
+pub const H2_SEND_BUFFER: usize = 16 << 10;
+/// What an HTTP/2 client may send on one stream before the app has read it, and on all streams
+/// of its connection together (the flow-control windows the router announces).
+pub const H2_STREAM_WINDOW: u32 = 64 << 10;
+pub const H2_CONNECTION_WINDOW: u32 = 256 << 10;
+/// What one request in flight may make the router hold: its stream's window and send buffer,
+/// and the buffers of its upstream connection.
+pub const REQUEST_COST: usize = H2_STREAM_WINDOW as usize + H2_SEND_BUFFER + (32 << 10);
+
+/// Derives a cap from the memory limit; one set by hand above what it allows is lowered.
+fn bounded(name: &str, set: Option<usize>, allowed: usize, warnings: &mut Vec<String>) -> usize {
+    match set {
+        Some(v) if v > allowed => {
+            warnings.push(format!("{name}={v} is more than the memory limit allows: {allowed}"));
+            allowed
+        }
+        Some(v) => v,
+        None => allowed,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,6 +300,23 @@ impl Config {
             other => return Err(ConfigError(format!("{}: unknown format `{other}`", name("LOG_FORMAT")))),
         };
 
+        let memory_bytes: usize = parse(env, &name("MEMORY_BYTES"))?.unwrap_or(DEFAULT_MEMORY);
+        if memory_bytes < 32 << 20 {
+            return Err(ConfigError(format!("{} must be at least 32 MiB", name("MEMORY_BYTES"))));
+        }
+        let mut warnings = Vec::new();
+        let max_client_connections = bounded(
+            &name("MAX_CLIENT_CONNECTIONS"),
+            parse(env, &name("MAX_CLIENT_CONNECTIONS"))?,
+            (memory_bytes / 2 / CONNECTION_COST).min(MAX_CONNECTIONS),
+            &mut warnings,
+        );
+        let max_requests = bounded(
+            &name("MAX_REQUESTS"),
+            parse(env, &name("MAX_REQUESTS"))?,
+            memory_bytes / 4 / REQUEST_COST,
+            &mut warnings,
+        );
         let config = Self {
             node_id: env.var("OXARIUM_NODE_ID").unwrap_or_default(),
             instance_id: env.var("OXARIUM_INSTANCE_ID").unwrap_or_default(),
@@ -268,7 +328,12 @@ impl Config {
             health_listen,
             public_https_port: parse(env, &name("PUBLIC_HTTPS_PORT"))?.unwrap_or(443),
             trusted_proxies,
-            max_client_connections: parse(env, &name("MAX_CLIENT_CONNECTIONS"))?.unwrap_or(20_000),
+            memory_bytes,
+            max_client_connections,
+            max_connections_per_source: (max_client_connections / 4).max(1),
+            max_requests,
+            max_requests_per_source: (max_requests / 4).max(1),
+            warnings,
             max_head_bytes: parse(env, &name("MAX_HEAD_BYTES"))?.unwrap_or(32 * 1024),
             max_body_bytes: parse(env, &name("MAX_BODY_BYTES"))?.unwrap_or(100 << 20),
             response_head_timeout: millis(env, &name("RESPONSE_HEAD_TIMEOUT_MS"), 60_000)?,
@@ -300,6 +365,7 @@ impl Config {
         const P: &str = "OXARIUM_HTTP_ROUTER_";
         let positive = [
             ("MAX_CLIENT_CONNECTIONS", self.max_client_connections),
+            ("MAX_REQUESTS", self.max_requests),
             ("H2_MAX_STREAMS", self.h2_max_streams as usize),
             ("MAX_HELD", self.max_held),
         ];
@@ -340,6 +406,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_caps_follow_the_memory_limit() {
+        let base = [
+            ("OXARIUM_CONTROL_PLANE_URL", "https://cp.internal:8443"),
+            ("OXARIUM_OVERLAY_ADDRESS", "10.90.0.7"),
+            ("OXARIUM_ADVERTISE_ADDRESS", "203.0.113.5"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let env: std::collections::HashMap<String, String> =
+                base.iter().chain(extra).map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            Config::from_env(&env)
+        };
+        // 128 MiB (the installer's choice under 2 GiB).
+        let c = with(&[("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", "134217728")]).unwrap();
+        assert_eq!(c.max_client_connections, (64 << 20) / CONNECTION_COST);
+        assert_eq!(c.max_requests, (32 << 20) / REQUEST_COST);
+        // What requests may hold stays under a quarter of the limit.
+        assert!(c.max_requests * REQUEST_COST <= c.memory_bytes / 4);
+        // A cap set by hand above what the limit allows is lowered, with a warning; one below it is kept.
+        let c = with(&[
+            ("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", "134217728"),
+            ("OXARIUM_HTTP_ROUTER_MAX_CLIENT_CONNECTIONS", "20000"),
+            ("OXARIUM_HTTP_ROUTER_MAX_REQUESTS", "10"),
+        ])
+        .unwrap();
+        assert_eq!(c.max_client_connections, (64 << 20) / CONNECTION_COST);
+        assert_eq!(c.max_requests, 10);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        // A big limit still has 20 000 connections at most.
+        let c = with(&[("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", "17179869184")]).unwrap();
+        assert_eq!(c.max_client_connections, MAX_CONNECTIONS);
+        assert!(with(&[("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", "1048576")]).is_err());
+    }
+
+    #[test]
     fn defaults_follow_the_contract() {
         let env = [
             ("OXARIUM_CONTROL_PLANE_URL", "https://cp.internal:8443"),
@@ -355,7 +455,13 @@ mod tests {
         assert_eq!(c.max_body_bytes, 100 << 20);
         assert_eq!(c.response_head_timeout, Duration::from_secs(60));
         assert_eq!(c.idle_stream_timeout, Duration::from_secs(300));
-        assert_eq!(c.max_client_connections, 20_000);
+        // 256 MiB: half for connections, a quarter for what requests hold.
+        assert_eq!(c.memory_bytes, 256 << 20);
+        assert_eq!(c.max_client_connections, ((128 << 20) / CONNECTION_COST).min(MAX_CONNECTIONS));
+        assert_eq!(c.max_connections_per_source, c.max_client_connections / 4);
+        assert_eq!(c.max_requests, (64 << 20) / REQUEST_COST);
+        assert_eq!(c.max_requests_per_source, c.max_requests / 4);
+        assert!(c.warnings.is_empty());
         assert_eq!(c.upstream_idle_timeout, Duration::from_secs(30));
         assert_eq!(c.wake_hold, Duration::from_secs(30));
         assert_eq!(c.release_hold, Duration::from_secs(30));

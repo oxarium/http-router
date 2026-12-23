@@ -1,7 +1,6 @@
 //! The shared router state and its background tasks.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use rustls::ServerConfig;
@@ -10,6 +9,7 @@ use tokio::sync::watch;
 use crate::analytics::Limiter;
 use crate::config::Config;
 use crate::identity::IdentityStore;
+use crate::limits::Limit;
 use crate::pool::Pool;
 use crate::routes::{CertificateResolver, RouteStore, Skipped, Snapshot};
 use crate::stats::ServiceRegistry;
@@ -27,8 +27,10 @@ pub struct Router {
     /// TLS configuration of the `https` listener; certificates come from
     /// the current snapshot at every handshake.
     pub tls: Arc<ServerConfig>,
-    /// Client connections on all listeners.
-    pub connections: AtomicUsize,
+    /// Client connections on all listeners (crate::limits).
+    pub connections: Arc<Limit>,
+    /// Requests in flight, from routing to the last body byte.
+    pub requests: Arc<Limit>,
     shutdown: watch::Sender<bool>,
     stopped: watch::Sender<bool>,
 }
@@ -50,7 +52,8 @@ impl Router {
             services: ServiceRegistry::default(),
             analytics_limit: Limiter::default(),
             tls: Arc::new(tls),
-            connections: AtomicUsize::new(0),
+            connections: Limit::new(config.max_client_connections, config.max_connections_per_source),
+            requests: Limit::new(config.max_requests, config.max_requests_per_source),
             shutdown,
             stopped,
             config,

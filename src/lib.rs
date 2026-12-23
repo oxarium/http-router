@@ -17,6 +17,7 @@ pub mod https;
 pub mod identity;
 pub mod internal_source;
 pub mod io;
+pub mod limits;
 pub mod listener;
 pub mod pages;
 pub mod pool;
@@ -171,7 +172,7 @@ fn background(router: &Arc<Router>, task: impl std::future::Future<Output = ()> 
 pub async fn shutdown(router: &Arc<Router>) {
     router.begin_shutdown();
     let deadline = tokio::time::Instant::now() + router.config.shutdown_grace;
-    while router.connections.load(std::sync::atomic::Ordering::Acquire) > 0 && tokio::time::Instant::now() < deadline {
+    while router.connections.used() > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     router.pool.close_all();

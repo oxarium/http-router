@@ -115,6 +115,16 @@ pub async fn tls_connect(
     server_name: &str,
     options: &TlsOptions,
 ) -> io::Result<TlsStream<TcpStream>> {
+    tls_connect_from(None, addr, server_name, options).await
+}
+
+/// [`tls_connect`] from a chosen local address (another client, as the router counts them).
+pub async fn tls_connect_from(
+    local: Option<IpAddr>,
+    addr: SocketAddr,
+    server_name: &str,
+    options: &TlsOptions,
+) -> io::Result<TlsStream<TcpStream>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&options.versions)
@@ -123,7 +133,7 @@ pub async fn tls_connect(
         .with_no_client_auth();
     config.alpn_protocols = options.alpn.clone();
     config.enable_sni = options.send_sni;
-    let stream = tcp_connect(addr, None).await?;
+    let stream = tcp_connect(addr, local).await?;
     let name = ServerName::try_from(server_name.to_owned()).map_err(io::Error::other)?;
     TlsConnector::from(Arc::new(config)).connect(name, stream).await
 }
@@ -164,6 +174,16 @@ impl H1 {
 
     pub async fn tls(addr: SocketAddr, server_name: &str, options: &TlsOptions) -> io::Result<Self> {
         Ok(Self::over(tls_connect(addr, server_name, options).await?).await)
+    }
+
+    /// [`Self::tls`] from a chosen local address.
+    pub async fn tls_from(
+        local: IpAddr,
+        addr: SocketAddr,
+        server_name: &str,
+        options: &TlsOptions,
+    ) -> io::Result<Self> {
+        Ok(Self::over(tls_connect_from(Some(local), addr, server_name, options).await?).await)
     }
 
     /// Sends a request; the response body is still streaming.

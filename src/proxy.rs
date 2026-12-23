@@ -20,6 +20,7 @@ use crate::analytics::{self, Reserved};
 use crate::body::{ReqProgress, RespBody, Track, UpBody};
 use crate::headers::{self, Forwarding, RequestHost};
 use crate::io::{Counted, EofSignal, IdleStream};
+use crate::limits::{Slot, Source};
 use crate::pages::{self, Reason};
 use crate::pool::Conn;
 use crate::router::Router;
@@ -124,10 +125,23 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
     };
     drop(snapshot);
 
+    // Counted by the client's address; a trusted proxy's clients by the address it names, and
+    // when it names none, only in the total.
+    let source = if trusted {
+        let address = analytics::client_address(&parts.headers, peer, true);
+        (address != peer).then(|| Source::of(address))
+    } else {
+        Some(Source::of(peer))
+    };
+    let Some(request) = router.requests.take(source) else {
+        service.state.counters.shed.fetch_add(1, Ordering::Relaxed);
+        return refuse(Reason::Overloaded);
+    };
     let forwarding =
         Forwarding { peer, trusted, proto, host: &host.raw, request_id: &request_id, prefix: prefix.as_ref() };
     let method = parts.method.clone();
-    let response = forward(router, service.clone(), parts, body, &forwarding, cookie_domain.as_deref(), started).await;
+    let response =
+        forward(router, service.clone(), parts, body, &forwarding, cookie_domain.as_deref(), started, request).await;
     tracing::debug!(
         service = %service.id,
         host = %host_for_log(&host),
@@ -405,6 +419,7 @@ async fn send(
 
 /// Forwards a request to `service` and returns what goes back to the
 /// client.
+#[allow(clippy::too_many_arguments)]
 async fn forward(
     router: &Arc<Router>,
     mut service: Arc<Service>,
@@ -413,6 +428,7 @@ async fn forward(
     forwarding: &Forwarding<'_>,
     cookie_domain: Option<&str>,
     started: Instant,
+    request: Slot,
 ) -> Response<RespBody> {
     let config = &router.config;
     let state = service.state.clone();
@@ -423,6 +439,7 @@ async fn forward(
         Ordering::Relaxed,
     );
     let mut track = Track::start(state.clone());
+    track.hold(request);
 
     // Every answer the router gives itself goes through here.
     let refuse = |reason: Reason| {
@@ -690,6 +707,7 @@ async fn forward(
         let body = match (upstream_upgrade, client_upgrade.take()) {
             (Some(upstream_side), Some(client_side)) => {
                 let idle = config.idle_stream_timeout;
+                track.release_request();
                 tokio::spawn(tunnel(client_side, upstream_side, track, idle));
                 RespBody::Empty
             }
