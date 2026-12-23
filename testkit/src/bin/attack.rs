@@ -14,6 +14,10 @@
 //! - `slow-upload`: 1 000 HTTP/1.1 uploads that send a byte a second;
 //! - `sse`: 300 open event streams, all of which must stay open;
 //! - `oha`: 200 connections of one address asking as fast as they can, no `503`;
+//! - `stalled`: 64 TLS connections from two addresses read 16 MiB of a large answer and stop;
+//! - `stalled-budget`: as many requests as the budget allows, from four addresses, half over
+//!   HTTP/1.1 and half over HTTP/2, each reads 1 MiB of a large answer and stops: what a
+//!   request really holds (`REQUEST_HEAD_COST`);
 //! - `upload-speed`: how long one 50 MB upload over HTTP/2 takes (no attack; run it under
 //!   `tc netem` for the round-trip times).
 //!
@@ -44,6 +48,8 @@ const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_EVERY: Duration = Duration::from_millis(250);
 const MIB: f64 = 1_048_576.0;
+/// The router's `config::REQUEST_HEAD_COST` (the testkit does not depend on the router).
+const REQUEST_HEAD_COST: u64 = 80 << 10;
 
 struct Args {
     image: String,
@@ -58,7 +64,9 @@ fn args() -> Args {
         image: String::new(),
         memory_mb: 128,
         seconds: 30,
-        scenarios: ["cost", "idle", "h2", "upload", "slow-upload", "sse", "oha"].map(str::to_owned).to_vec(),
+        scenarios: ["cost", "idle", "h2", "upload", "slow-upload", "sse", "oha", "stalled", "stalled-budget"]
+            .map(str::to_owned)
+            .to_vec(),
         https_port: 0,
     };
     let mut it = std::env::args().skip(1);
@@ -201,6 +209,10 @@ struct Memory {
     current: u64,
     peak: u64,
     oom_kills: u64,
+    /// `anon` and `sock` of `memory.stat`: the router's own memory and the kernel's socket
+    /// buffers charged to its container.
+    anon: u64,
+    sock: u64,
 }
 
 impl Memory {
@@ -212,7 +224,17 @@ impl Memory {
             .find_map(|l| l.strip_prefix("oom_kill "))
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);
-        Some(Self { current: number("memory.current"), peak: number("memory.peak"), oom_kills })
+        let stat = read("memory.stat").unwrap_or_default();
+        let field = |name: &str| {
+            stat.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok()).unwrap_or(0)
+        };
+        Some(Self {
+            current: number("memory.current"),
+            peak: number("memory.peak"),
+            oom_kills,
+            anon: field("anon"),
+            sock: field("sock"),
+        })
     }
 }
 
@@ -554,6 +576,126 @@ async fn cost(router: &Router, tls: TlsOptions) -> String {
     )
 }
 
+/// Reads `n` bytes of the answer to `GET /big` on a raw HTTP/1.1 TLS connection, then holds it
+/// unread until `end`.
+async fn read_then_stall(
+    from: IpAddr,
+    https: SocketAddr,
+    tls: &TlsOptions,
+    n: usize,
+    end: Instant,
+) -> Result<(), String> {
+    let mut s = client::tls_connect_from(Some(from), https, HOST, tls).await.map_err(|e| format!("connect: {e}"))?;
+    let head = format!("GET /big HTTP/1.1\r\nhost: {HOST}\r\n\r\n");
+    s.write_all(head.as_bytes()).await.map_err(|e| format!("write: {}", e.kind()))?;
+    let mut buf = vec![0u8; 64 << 10];
+    let mut read = 0;
+    while read < n {
+        match tokio::time::timeout(Duration::from_secs(10), s.read(&mut buf)).await {
+            Ok(Ok(0)) => return Err("closed while reading".into()),
+            Ok(Ok(k)) => read += k,
+            Ok(Err(e)) => return Err(format!("read: {}", e.kind())),
+            Err(_) => return Err("no answer within 10 s".into()),
+        }
+    }
+    let _ = tokio::time::timeout(end.saturating_duration_since(Instant::now()), std::future::pending::<()>()).await;
+    drop(s);
+    Ok(())
+}
+
+/// 64 connections from two addresses read 16 MiB of a 1 GiB answer and stop reading.
+async fn stalled(https: SocketAddr, tls: TlsOptions, end: Instant) -> String {
+    let tally = Tally::default();
+    let mut tasks = Vec::new();
+    for i in 0..64u8 {
+        let (tls, tally) = (tls.clone(), tally.clone());
+        let from = IpAddr::V4(Ipv4Addr::new(127, 0, 0, if i % 2 == 0 { 1 } else { 3 }));
+        tasks.push(tokio::spawn(async move {
+            match read_then_stall(from, https, &tls, 16 << 20, end).await {
+                Ok(()) => tally.add("held to the end"),
+                Err(e) => tally.add(e),
+            }
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    format!("64 connections read 16 MiB of a large answer and stop: {}", tally.line())
+}
+
+/// As many requests as the budget allows (`memory / 4 / REQUEST_HEAD_COST`) from four addresses,
+/// half over HTTP/1.1, half as streams of HTTP/2 connections; each reads 1 MiB and stops. What
+/// the router holds for them, per request.
+async fn stalled_budget(router: &Router, tls: TlsOptions, end: Instant, memory_mb: u64) -> String {
+    let n = ((memory_mb << 20) / 4 / REQUEST_HEAD_COST) as usize;
+    let anon = || router.cgroup().and_then(|d| Memory::of(&d)).map_or((0, 0), |m| (m.anon, m.sock));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (base_anon, base_sock) = anon();
+    let tally = Tally::default();
+    let https = router.https;
+    let mut tasks = Vec::new();
+    for i in 0..n / 2 {
+        let (tls, tally) = (tls.clone(), tally.clone());
+        let from = IpAddr::V4(Ipv4Addr::new(127, 0, 0, [1, 3, 4, 5][i % 4]));
+        tasks.push(tokio::spawn(async move {
+            match read_then_stall(from, https, &tls, 1 << 20, end).await {
+                Ok(()) => tally.add("HTTP/1.1 held"),
+                Err(e) => tally.add(format!("HTTP/1.1 {e}")),
+            }
+        }));
+    }
+    // HTTP/2: 16 connections, the streams spread over them.
+    let mut conns = Vec::new();
+    for _ in 0..16 {
+        if let Ok(c) = H2::tls(https, HOST, &tls).await {
+            conns.push(c);
+        }
+    }
+    for i in 0..(n - n / 2) {
+        let Some(c) = conns.get(i % conns.len().max(1)) else { break };
+        let (mut sender, tally) = (c.handle(), tally.clone());
+        tasks.push(tokio::spawn(async move {
+            let req = H2::request(Method::GET, HOST, "/big").body(client::no_body()).unwrap();
+            let round = async {
+                let r = sender.send_request(req).await.map_err(|e| format!("request: {e}"))?;
+                if r.status() != 200 {
+                    return Err(format!("status {}", r.status().as_u16()));
+                }
+                let mut body = r.into_body();
+                let mut read = 0;
+                while read < 1 << 20 {
+                    match tokio::time::timeout(Duration::from_secs(10), body.frame()).await {
+                        Ok(Some(Ok(f))) => read += f.data_ref().map_or(0, Bytes::len),
+                        _ => return Err("the stream ended".to_owned()),
+                    }
+                }
+                // Held, not read.
+                tokio::time::sleep(end.saturating_duration_since(Instant::now())).await;
+                drop(body);
+                Ok(())
+            };
+            match round.await {
+                Ok(()) => tally.add("HTTP/2 held"),
+                Err(e) => tally.add(format!("HTTP/2 {e}")),
+            }
+        }));
+    }
+    // Once all have read their 1 MiB and stopped.
+    tokio::time::sleep(end.saturating_duration_since(Instant::now()) / 2).await;
+    let (anon_now, sock_now) = anon();
+    for t in tasks {
+        let _ = t.await;
+    }
+    drop(conns);
+    let per = |a: u64, b: u64| b.saturating_sub(a) as f64 / 1024.0 / n.max(1) as f64;
+    format!(
+        "{n} stalled requests from four addresses: {}; per request {:.1} KiB anon, {:.1} KiB sock",
+        tally.line(),
+        per(base_anon, anon_now),
+        per(base_sock, sock_now)
+    )
+}
+
 /// One 50 MB upload over HTTP/2 to an app that reads as fast as it can.
 async fn upload_speed(https: SocketAddr, tls: TlsOptions) -> String {
     const SIZE: u64 = 50_000_000;
@@ -587,14 +729,25 @@ async fn main() {
     let mut passed = true;
     for name in args.scenarios.clone() {
         let router = Router::start(&args, &cp, &fleet).await;
+        // The largest anon and sock seen, and the peak of a container that dies with its cgroup
+        // (every 20 ms: a router killed by its socket buffers dies within a second).
+        let seen = Arc::new(Mutex::new(Memory::default()));
         let sampler = router.cgroup().map(|dir| {
+            let seen = seen.clone();
             tokio::spawn(async move {
-                let mut seen = Memory::default();
                 while let Some(m) = Memory::of(&dir) {
-                    seen = Memory { current: m.current, peak: seen.peak.max(m.peak), oom_kills: m.oom_kills };
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    {
+                        let mut s = seen.lock().unwrap();
+                        *s = Memory {
+                            current: m.current,
+                            peak: s.peak.max(m.peak),
+                            oom_kills: m.oom_kills,
+                            anon: s.anon.max(m.anon),
+                            sock: s.sock.max(m.sock),
+                        };
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                seen
             })
         });
         let seconds = Duration::from_secs(args.seconds);
@@ -610,6 +763,8 @@ async fn main() {
             "slow-upload" => (slow_upload(https, t, end).await, true),
             "sse" => sse(https, t, end).await,
             "oha" => oha(https, t, end).await,
+            "stalled" => (stalled(https, t, end).await, true),
+            "stalled-budget" => (stalled_budget(&router, t, end, args.memory_mb).await, true),
             "upload-speed" => (upload_speed(https, t.h2()).await, true),
             other => (format!("unknown scenario {other}"), false),
         };
@@ -619,13 +774,15 @@ async fn main() {
         };
         let health = router.health().await;
         let alive = router.alive() && health.is_some();
-        let memory = match (router.cgroup().and_then(|d| Memory::of(&d)), sampler) {
-            (Some(m), Some(s)) => {
-                s.abort();
-                m
+        if let Some(s) = sampler {
+            s.abort();
+        }
+        let seen = *seen.lock().unwrap();
+        let memory = match router.cgroup().and_then(|d| Memory::of(&d)) {
+            Some(m) => {
+                Memory { peak: m.peak.max(seen.peak), anon: m.anon.max(seen.anon), sock: m.sock.max(seen.sock), ..m }
             }
-            (None, Some(s)) => s.await.unwrap_or_default(),
-            (m, None) => m.unwrap_or_default(),
+            None => seen,
         };
         let ok = own_ok && probes.failed.is_empty() && probes.ok > 0 && alive && memory.oom_kills == 0;
         passed &= ok;
@@ -638,7 +795,7 @@ async fn main() {
         };
         let overloaded = health.as_ref().map_or(0, |h| h["overloaded"].as_u64().unwrap_or(0));
         println!(
-            "attack {name}: {} | normal client {} ok, {} failed, p50 {:.0} ms, p99 {:.0} ms | router {}{ended}, peak {:.1} of {} MiB, oom kills {}, overloaded {overloaded} | {note}",
+            "attack {name}: {} | normal client {} ok, {} failed, p50 {:.0} ms, p99 {:.0} ms | router {}{ended}, peak {:.1} of {} MiB (anon {:.1}, sock {:.1}), oom kills {}, overloaded {overloaded} | {note}",
             if ok { "PASS" } else { "FAIL" },
             probes.ok,
             probes.failed.len(),
@@ -647,6 +804,8 @@ async fn main() {
             if alive { "alive" } else { "DEAD" },
             memory.peak as f64 / MIB,
             args.memory_mb,
+            memory.anon as f64 / MIB,
+            memory.sock as f64 / MIB,
             memory.oom_kills,
         );
         for f in probes.failed.iter().take(5) {
