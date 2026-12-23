@@ -3,7 +3,7 @@
 //! must stay served:
 //!
 //! ```text
-//! attack --image <router image> [--memory-mb 128] [--seconds 30] [--scenario a,b,…]
+//! attack --image <router image> [--memory-mb 128] [--kernel-mb 0] [--seconds 30] [--scenario a,b,…]
 //!        [--https-port 0]
 //! ```
 //!
@@ -25,7 +25,9 @@
 //!
 //! The attacker connects from 127.0.0.1, the normal client from 127.0.0.2. The test process
 //! needs about 25 000 file descriptors (`ulimit -n 65536`). The router runs with
-//! `docker run --network host --memory <n>m --memory-swap <n>m`.
+//! `docker run --network host --memory <n>m --memory-swap <n>m`, n the router's limit plus
+//! `--kernel-mb`: the kernel's socket buffers are charged to the container, and the node agent
+//! gives it the top of `net.ipv4.tcp_mem` for them.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -56,6 +58,7 @@ const REQUEST_HEAD_COST: u64 = 80 << 10;
 struct Args {
     image: String,
     memory_mb: u64,
+    kernel_mb: u64,
     seconds: u64,
     scenarios: Vec<String>,
     https_port: u16,
@@ -65,6 +68,7 @@ fn args() -> Args {
     let mut out = Args {
         image: String::new(),
         memory_mb: 128,
+        kernel_mb: 0,
         seconds: 30,
         scenarios: ["cost", "idle", "h2", "upload", "slow-upload", "sse", "oha", "stalled", "stalled-budget"]
             .map(str::to_owned)
@@ -77,6 +81,7 @@ fn args() -> Args {
         match flag.as_str() {
             "--image" => out.image = value,
             "--memory-mb" => out.memory_mb = value.parse().expect("--memory-mb"),
+            "--kernel-mb" => out.kernel_mb = value.parse().expect("--kernel-mb"),
             "--seconds" => out.seconds = value.parse().expect("--seconds"),
             "--scenario" => out.scenarios = value.split(',').map(str::to_owned).collect(),
             "--https-port" => out.https_port = value.parse().expect("--https-port"),
@@ -157,9 +162,10 @@ impl Router {
             ("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", (args.memory_mb << 20).to_string()),
             ("OXARIUM_HTTP_ROUTER_LOG", "warn".to_owned()),
         ];
+        let container_mb = args.memory_mb + args.kernel_mb;
         let mut c = std::process::Command::new("docker");
         c.args(["run", "-d", "--name", &name, "--network", "host"])
-            .args(["--memory", &format!("{}m", args.memory_mb), "--memory-swap", &format!("{}m", args.memory_mb)])
+            .args(["--memory", &format!("{container_mb}m"), "--memory-swap", &format!("{container_mb}m")])
             .args(["--ulimit", "nofile=65536:65536", "--user", &uid_gid])
             .args(["-v", &format!("{0}:{0}:ro", dir.display())]);
         for (k, v) in &env {
@@ -841,7 +847,7 @@ async fn main() {
             percentile(&lat, 0.99),
             if alive { "alive" } else { "DEAD" },
             memory.peak as f64 / MIB,
-            args.memory_mb,
+            args.memory_mb + args.kernel_mb,
             memory.anon as f64 / MIB,
             memory.sock as f64 / MIB,
             memory.oom_kills,

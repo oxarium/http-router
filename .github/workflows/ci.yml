@@ -108,15 +108,19 @@ jobs:
           key: attack
       - name: attack
         run: cargo build --release --locked -p oxarium-http-router-testkit --bin attack
-      - name: Attacks at 128 MiB, main and the head
+      - name: Attacks at 128 MiB, the kernel's buffers at a 1 GB server's limit, main and the head
         run: |
           set -uo pipefail
           ulimit -n 65536
           export UID_GID="$(id -u):$(id -g)"
+          # A 1 GB server's tcp_mem (a sixteenth of its memory x 0.75, 1, 1.5, in pages; the runner's
+          # is 16 times that), and the container gets its top beside the router's 128 MiB, as the
+          # node agent gives it: the kernel's socket buffers are charged to the container.
+          sudo sysctl -w net.ipv4.tcp_mem="11700 15600 23400"
           status=0
           for side in base head; do
             echo "## $side" | tee -a attack.txt
-            if ! timeout 1200 target/release/attack --image "oxarium-http-router:$side" --memory-mb 128 --seconds 30 | tee -a attack.txt; then
+            if ! timeout 1200 target/release/attack --image "oxarium-http-router:$side" --memory-mb 128 --kernel-mb 91 --seconds 30 | tee -a attack.txt; then
               [ "$side" = head ] && status=1
             fi
           done
