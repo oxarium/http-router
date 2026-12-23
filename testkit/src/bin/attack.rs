@@ -307,7 +307,14 @@ impl Router {
         let router = Self { name, https, health, dir };
         let deadline = Instant::now() + Duration::from_secs(30);
         while !router.health().await.is_some_and(|h| h["routes_loaded"] == true) {
-            assert!(Instant::now() < deadline, "the router did not load its routes");
+            if Instant::now() >= deadline {
+                let logs = std::process::Command::new("docker").args(["logs", "--tail", "30", &router.name]).output();
+                if let Ok(o) = logs {
+                    eprintln!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+                }
+                eprintln!("{}", router.inspect("state {{.State.Status}}, exit {{.State.ExitCode}}"));
+                panic!("the router did not load its routes");
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         router
@@ -386,6 +393,49 @@ struct Probes {
     ok: u64,
     failed: Vec<String>,
     latencies_ms: Vec<f64>,
+    /// When each of `latencies_ms` was measured.
+    at: Vec<Instant>,
+}
+
+impl Probes {
+    /// The p99 of the probes within 2 s of `when`.
+    fn p99_near(&self, when: Instant) -> Option<f64> {
+        let mut near: Vec<f64> = self
+            .at
+            .iter()
+            .zip(&self.latencies_ms)
+            .filter(|(t, _)| {
+                let (a, b) = (**t, when);
+                a.max(b) - a.min(b) <= Duration::from_secs(2)
+            })
+            .map(|(_, l)| *l)
+            .collect();
+        near.sort_by(f64::total_cmp);
+        (!near.is_empty()).then(|| percentile(&near, 0.99))
+    }
+}
+
+/// The `mem` of the TCP line of `/proc/net/sockstat`: the machine's TCP buffers in pages, what
+/// `net.ipv4.tcp_mem` bounds.
+fn tcp_mem_pages() -> u64 {
+    let stat = std::fs::read_to_string("/proc/net/sockstat").unwrap_or_default();
+    let line = stat.lines().find(|l| l.starts_with("TCP:")).unwrap_or_default();
+    let mut words = line.split_whitespace();
+    while let Some(w) = words.next() {
+        if w == "mem" {
+            return words.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        }
+    }
+    0
+}
+
+/// When the router's memory was highest, and the machine's TCP memory then and at most.
+#[derive(Clone, Copy, Default)]
+struct Peak {
+    current: u64,
+    at: Option<Instant>,
+    tcp_pages: u64,
+    tcp_pages_most: u64,
 }
 
 /// The normal client: a new TLS connection and a `GET` every 250 ms from 127.0.0.2.
@@ -403,6 +453,7 @@ async fn probes(https: SocketAddr, tls: TlsOptions, seconds: Duration) -> Probes
             Ok(Ok(())) => {
                 out.ok += 1;
                 out.latencies_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                out.at.push(t);
             }
             Ok(Err(e)) => out.failed.push(format!("after {:.1} s: {e}", t.elapsed().as_secs_f64())),
             Err(_) => out.failed.push(format!("no answer within {} s", PROBE_TIMEOUT.as_secs())),
@@ -728,6 +779,7 @@ async fn read_then_stall(
     tls: &TlsOptions,
     n: usize,
     end: Instant,
+    reached: &AtomicU64,
 ) -> Result<(), String> {
     let mut s = client::tls_connect_from(Some(from), https, HOST, tls).await.map_err(|e| format!("connect: {e}"))?;
     let head = format!("GET /big HTTP/1.1\r\nhost: {HOST}\r\n\r\n");
@@ -742,6 +794,7 @@ async fn read_then_stall(
             Err(_) => return Err("no answer within 10 s".into()),
         }
     }
+    reached.fetch_add(1, Ordering::Relaxed);
     let _ = tokio::time::timeout(end.saturating_duration_since(Instant::now()), std::future::pending::<()>()).await;
     drop(s);
     Ok(())
@@ -755,7 +808,7 @@ async fn stalled(https: SocketAddr, tls: TlsOptions, end: Instant) -> String {
         let (tls, tally) = (tls.clone(), tally.clone());
         let from = IpAddr::V4(Ipv4Addr::new(127, 0, 0, if i % 2 == 0 { 1 } else { 3 }));
         tasks.push(tokio::spawn(async move {
-            match read_then_stall(from, https, &tls, 16 << 20, end).await {
+            match read_then_stall(from, https, &tls, 16 << 20, end, &AtomicU64::new(0)).await {
                 Ok(()) => tally.add("held to the end"),
                 Err(e) => tally.add(e),
             }
@@ -777,12 +830,14 @@ async fn stalled_budget(router: &Router, tls: TlsOptions, end: Instant, memory_m
     let (base_anon, base_sock) = anon();
     let tally = Tally::default();
     let https = router.https;
+    // Requests stalled so far, over HTTP/1.1 (a connection each) and HTTP/2.
+    let (h1_stalled, h2_stalled) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let mut tasks = Vec::new();
     for i in 0..n / 2 {
-        let (tls, tally) = (tls.clone(), tally.clone());
+        let (tls, tally, reached) = (tls.clone(), tally.clone(), h1_stalled.clone());
         let from = IpAddr::V4(Ipv4Addr::new(127, 0, 0, [1, 3, 4, 5][i % 4]));
         tasks.push(tokio::spawn(async move {
-            match read_then_stall(from, https, &tls, 1 << 20, end).await {
+            match read_then_stall(from, https, &tls, 1 << 20, end, &reached).await {
                 Ok(()) => tally.add("HTTP/1.1 held"),
                 Err(e) => tally.add(format!("HTTP/1.1 {e}")),
             }
@@ -797,7 +852,7 @@ async fn stalled_budget(router: &Router, tls: TlsOptions, end: Instant, memory_m
     }
     for i in 0..(n - n / 2) {
         let Some(c) = conns.get(i % conns.len().max(1)) else { break };
-        let (mut sender, tally) = (c.handle(), tally.clone());
+        let (mut sender, tally, reached) = (c.handle(), tally.clone(), h2_stalled.clone());
         tasks.push(tokio::spawn(async move {
             let req = H2::request(Method::GET, HOST, "/big").body(client::no_body()).unwrap();
             let round = async {
@@ -814,6 +869,7 @@ async fn stalled_budget(router: &Router, tls: TlsOptions, end: Instant, memory_m
                     }
                 }
                 // Held, not read.
+                reached.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(end.saturating_duration_since(Instant::now())).await;
                 drop(body);
                 Ok(())
@@ -827,16 +883,21 @@ async fn stalled_budget(router: &Router, tls: TlsOptions, end: Instant, memory_m
     // Once all have read their 1 MiB and stopped.
     tokio::time::sleep(end.saturating_duration_since(Instant::now()) / 2).await;
     let (anon_now, sock_now) = anon();
+    let (h1, h2) = (h1_stalled.load(Ordering::Relaxed), h2_stalled.load(Ordering::Relaxed));
     for t in tasks {
         let _ = t.await;
     }
+    let h2_conns = conns.len() as u64;
     drop(conns);
-    let per = |a: u64, b: u64| b.saturating_sub(a) as f64 / 1024.0 / n.max(1) as f64;
+    // Less what their connections cost idle (HTTP/1.1: one each).
+    let connections = (h1 + h2_conns) * CONNECTION_COST;
+    let held = (h1 + h2).max(1) as f64;
+    let per = |a: u64, b: u64, less: u64| b.saturating_sub(a).saturating_sub(less) as f64 / 1024.0 / held;
     format!(
-        "{n} stalled requests from four addresses: {}; per request {:.1} KiB anon, {:.1} KiB sock",
+        "{n} asked from four addresses: {}; {h1} HTTP/1.1 and {h2} HTTP/2 stalled at the measurement; per stalled request, less its connection: {:.1} KiB anon, {:.1} KiB sock",
         tally.line(),
-        per(base_anon, anon_now),
-        per(base_sock, sock_now)
+        per(base_anon, anon_now, connections),
+        per(base_sock, sock_now, 0)
     )
 }
 
@@ -907,10 +968,19 @@ async fn main() {
         // The largest anon and sock seen, and the peak of a container that dies with its cgroup
         // (every 20 ms: a router killed by its socket buffers dies within a second).
         let seen = Arc::new(Mutex::new(Memory::default()));
+        let peak = Arc::new(Mutex::new(Peak::default()));
         let sampler = router.cgroup().map(|dir| {
-            let seen = seen.clone();
+            let (seen, peak) = (seen.clone(), peak.clone());
             tokio::spawn(async move {
                 while let Some(m) = Memory::of(&dir) {
+                    {
+                        let tcp = tcp_mem_pages();
+                        let mut p = peak.lock().unwrap();
+                        p.tcp_pages_most = p.tcp_pages_most.max(tcp);
+                        if m.current > p.current {
+                            (p.current, p.at, p.tcp_pages) = (m.current, Some(Instant::now()), tcp);
+                        }
+                    }
                     {
                         let mut s = seen.lock().unwrap();
                         *s = Memory {
@@ -971,8 +1041,14 @@ async fn main() {
             format!(" ({})", router.inspect("exit {{.State.ExitCode}}, OOM-killed {{.State.OOMKilled}}"))
         };
         let overloaded = health.as_ref().map_or(0, |h| h["overloaded"].as_u64().unwrap_or(0));
+        let peak = *peak.lock().unwrap();
+        let near = peak.at.and_then(|at| probes.p99_near(at)).map_or("-".to_owned(), |p| format!("{p:.0} ms"));
+        let at_peak = format!(
+            "at the peak: machine TCP mem {} pages ({} at most), normal client p99 {near}",
+            peak.tcp_pages, peak.tcp_pages_most
+        );
         println!(
-            "attack {name}: {} | normal client {} ok, {} failed, p50 {:.0} ms, p99 {:.0} ms | router {}{ended}, peak {:.1} of {} MiB (anon {:.1}, sock {:.1}), oom kills {}, overloaded {overloaded} | {note}",
+            "attack {name}: {} | normal client {} ok, {} failed, p50 {:.0} ms, p99 {:.0} ms | router {}{ended}, peak {:.1} of {} MiB (anon {:.1}, sock {:.1}), oom kills {}, overloaded {overloaded} | {at_peak} | {note}",
             if ok { "PASS" } else { "FAIL" },
             probes.ok,
             probes.failed.len(),
