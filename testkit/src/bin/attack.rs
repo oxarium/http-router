@@ -12,7 +12,8 @@
 //! - `h2`: 100 HTTP/2 connections × 100 streams asking for large responses, never read;
 //! - `upload`: 100 HTTP/2 connections × 10 uploads of 10 MiB to an app that reads 1 KiB/s;
 //! - `slow-upload`: 1 000 HTTP/1.1 uploads that send a byte a second;
-//! - `sse`: 300 open event streams, all of which must stay open;
+//! - `sse`: 300 open event streams from four addresses, all of which must stay open (one
+//!   address alone gets half of the request budget: about 200 at 128 MiB);
 //! - `oha`: 200 connections of one address asking as fast as they can, no `503`;
 //! - `stalled`: 64 TLS connections from two addresses read 16 MiB of a large answer and stop;
 //! - `stalled-budget`: as many requests as the budget allows, from four addresses, half over
@@ -484,11 +485,12 @@ async fn slow_upload(https: SocketAddr, tls: TlsOptions, end: Instant) -> String
 async fn sse(https: SocketAddr, tls: TlsOptions, end: Instant) -> (String, bool) {
     let tally = Tally::default();
     let mut tasks = Vec::new();
-    for _ in 0..300 {
+    for i in 0..300 {
         let (tls, tally) = (tls.clone(), tally.clone());
+        let from = IpAddr::V4(Ipv4Addr::new(127, 0, 0, [1, 3, 4, 5][i % 4]));
         tasks.push(tokio::spawn(async move {
             let round = async {
-                let mut c = H1::tls_from(ATTACKER, https, HOST, &tls).await.map_err(|_| "connect".to_owned())?;
+                let mut c = H1::tls_from(from, https, HOST, &tls).await.map_err(|_| "connect".to_owned())?;
                 let req = client::request(Method::GET, HOST, "/events").body(client::no_body()).unwrap();
                 let r = c.start(req).await?;
                 if r.status() != 200 {

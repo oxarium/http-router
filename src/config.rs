@@ -109,8 +109,9 @@ pub const DEFAULT_MEMORY: usize = 256 << 20;
 /// All client connections at most, whatever the limit.
 pub const MAX_CONNECTIONS: usize = 20_000;
 /// What one idle client connection costs the router (a TLS one, kernel socket buffers
-/// included), measured with `loadtest attack --scenario cost` on the release binary.
-pub const CONNECTION_COST: usize = 32 << 10;
+/// included), measured with `attack --scenario cost` on the release image in its container:
+/// 31.5 KiB over HTTP/1.1, 38.8 KiB over HTTP/2 (1 000 of each), so the larger, rounded up.
+pub const CONNECTION_COST: usize = 40 << 10;
 /// Response bytes buffered per HTTP/2 stream for a client that does not read.
 pub const H2_SEND_BUFFER: usize = 16 << 10;
 /// What an HTTP/2 client may send before the app has read it, on all streams of its connection
