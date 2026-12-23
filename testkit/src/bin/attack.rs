@@ -1,0 +1,659 @@
+//! Attacks on the router's memory (fleet-protocol.md "The routers bound themselves"), each against
+//! a fresh router in a container with its real limit, while a normal client from another address
+//! must stay served:
+//!
+//! ```text
+//! attack --image <router image> [--memory-mb 128] [--seconds 30] [--scenario a,b,…]
+//!        [--https-port 0]
+//! ```
+//!
+//! - `cost`: what an idle TLS connection costs, HTTP/1.1 and HTTP/2;
+//! - `idle`: 20 000 idle TLS connections of one address;
+//! - `h2`: 100 HTTP/2 connections × 100 streams asking for large responses, never read;
+//! - `upload`: 100 HTTP/2 connections × 10 uploads of 10 MiB to an app that reads 1 KiB/s;
+//! - `slow-upload`: 1 000 HTTP/1.1 uploads that send a byte a second;
+//! - `sse`: 300 open event streams, all of which must stay open;
+//! - `oha`: 200 connections of one address asking as fast as they can, no `503`;
+//! - `upload-speed`: how long one 50 MB upload over HTTP/2 takes (no attack; run it under
+//!   `tc netem` for the round-trip times).
+//!
+//! The attacker connects from 127.0.0.1, the normal client from 127.0.0.2. The test process
+//! needs about 25 000 file descriptors (`ulimit -n 65536`). The router runs with
+//! `docker run --network host --memory <n>m --memory-swap <n>m`.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http::{Method, Request, Response};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use oxarium_http_router_testkit::client::{self, H1, H2, TlsOptions};
+use oxarium_http_router_testkit::fakecp::FakeCp;
+use oxarium_http_router_testkit::pki::TestPki;
+use oxarium_http_router_testkit::routes::{CertSpec, ServiceSpec, UpstreamSpec};
+use oxarium_http_router_testkit::upstream::{self, ChannelBody, RepeatBody, Upstream, handler};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const HOST: &str = "attack.apps.oxarium.test";
+const ATTACKER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_EVERY: Duration = Duration::from_millis(250);
+const MIB: f64 = 1_048_576.0;
+
+struct Args {
+    image: String,
+    memory_mb: u64,
+    seconds: u64,
+    scenarios: Vec<String>,
+    https_port: u16,
+}
+
+fn args() -> Args {
+    let mut out = Args {
+        image: String::new(),
+        memory_mb: 128,
+        seconds: 30,
+        scenarios: ["cost", "idle", "h2", "upload", "slow-upload", "sse", "oha"].map(str::to_owned).to_vec(),
+        https_port: 0,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        let value = it.next().unwrap_or_else(|| panic!("{flag} needs a value"));
+        match flag.as_str() {
+            "--image" => out.image = value,
+            "--memory-mb" => out.memory_mb = value.parse().expect("--memory-mb"),
+            "--seconds" => out.seconds = value.parse().expect("--seconds"),
+            "--scenario" => out.scenarios = value.split(',').map(str::to_owned).collect(),
+            "--https-port" => out.https_port = value.parse().expect("--https-port"),
+            other => panic!("unknown flag {other}"),
+        }
+    }
+    assert!(!out.image.is_empty(), "--image <router image> is required");
+    out
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// The app behind the router: `/` a small answer, `/big` 1 GiB, `/events` an event stream,
+/// `/slow` reads its body at 1 KiB/s, `/sink` reads it as fast as it can.
+fn app() -> upstream::Handler {
+    handler(|req: Request<Incoming>| async move {
+        let path = req.uri().path().to_owned();
+        match path.as_str() {
+            "/big" => Response::new(RepeatBody::new(1 << 30).boxed()),
+            "/events" => {
+                let (tx, body) = ChannelBody::new(4);
+                tokio::spawn(async move {
+                    while tx.send(Bytes::from_static(b"data: tick\n\n")).await.is_ok() {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                });
+                Response::builder().header("content-type", "text/event-stream").body(body.boxed()).unwrap()
+            }
+            "/slow" => {
+                let mut body = req.into_body();
+                while let Some(Ok(_)) = body.frame().await {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                upstream::text(200, "read")
+            }
+            "/sink" => {
+                let n = req.into_body().collect().await.map(|b| b.to_bytes().len()).unwrap_or(0);
+                upstream::text(200, &n.to_string())
+            }
+            _ => upstream::text(200, "ok"),
+        }
+    })
+}
+
+struct Router {
+    name: String,
+    https: SocketAddr,
+    health: SocketAddr,
+    dir: std::path::PathBuf,
+}
+
+impl Router {
+    async fn start(args: &Args, cp: &FakeCp, fleet: &TestPki) -> Self {
+        let dir = std::env::temp_dir().join(format!("oxarium-http-router-attack-{}", std::process::id()));
+        fleet.write_identity(&dir, &fleet.service("http-router-attack"));
+        let port = |p: u16| if p == 0 { free_port() } else { p };
+        let addr = |p: u16| SocketAddr::from(([127, 0, 0, 1], p));
+        let (https, http, internal, health) =
+            (addr(port(args.https_port)), addr(free_port()), addr(free_port()), addr(free_port()));
+        let name = format!("oxarium-httprouter-test-attack-{}", std::process::id());
+        let _ = std::process::Command::new("docker").args(["rm", "-f", &name]).output();
+        let uid_gid = std::env::var("UID_GID").unwrap_or_else(|_| "65532:65532".into());
+        let env = [
+            ("OXARIUM_NODE_ID", "node-attack".to_owned()),
+            ("OXARIUM_INSTANCE_ID", "http-router-attack".to_owned()),
+            ("OXARIUM_CONTROL_PLANE_URL", cp.url()),
+            ("OXARIUM_IDENTITY_DIR", dir.display().to_string()),
+            ("OXARIUM_HTTP_ROUTER_HTTPS_LISTEN", https.to_string()),
+            ("OXARIUM_HTTP_ROUTER_HTTP_LISTEN", http.to_string()),
+            ("OXARIUM_HTTP_ROUTER_INTERNAL_LISTEN", internal.to_string()),
+            ("OXARIUM_HTTP_ROUTER_HEALTH_LISTEN", health.to_string()),
+            ("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", (args.memory_mb << 20).to_string()),
+            ("OXARIUM_HTTP_ROUTER_LOG", "warn".to_owned()),
+        ];
+        let mut c = std::process::Command::new("docker");
+        c.args(["run", "-d", "--name", &name, "--network", "host"])
+            .args(["--memory", &format!("{}m", args.memory_mb), "--memory-swap", &format!("{}m", args.memory_mb)])
+            .args(["--ulimit", "nofile=65536:65536", "--user", &uid_gid])
+            .args(["-v", &format!("{0}:{0}:ro", dir.display())]);
+        for (k, v) in &env {
+            c.args(["-e", &format!("{k}={v}")]);
+        }
+        let out = c.args([args.image.as_str(), "serve"]).output().expect("docker run");
+        assert!(out.status.success(), "docker run: {}", String::from_utf8_lossy(&out.stderr));
+        let router = Self { name, https, health, dir };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !router.health().await.is_some_and(|h| h["routes_loaded"] == true) {
+            assert!(Instant::now() < deadline, "the router did not load its routes");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        router
+    }
+
+    async fn health(&self) -> Option<serde_json::Value> {
+        let mut s = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(self.health))
+            .await
+            .ok()?
+            .ok()?;
+        s.write_all(b"GET /healthz HTTP/1.1\r\nhost: x\r\n\r\n").await.ok()?;
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut out)).await.ok()?.ok()?;
+        let text = String::from_utf8_lossy(&out);
+        serde_json::from_str(text.split("\r\n\r\n").nth(1)?).ok()
+    }
+
+    fn inspect(&self, format: &str) -> String {
+        let out = std::process::Command::new("docker").args(["inspect", "-f", format, &self.name]).output();
+        out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).unwrap_or_default()
+    }
+
+    fn alive(&self) -> bool {
+        self.inspect("{{.State.Running}}") == "true"
+    }
+
+    fn cgroup(&self) -> Option<String> {
+        let id = self.inspect("{{.Id}}");
+        [format!("/sys/fs/cgroup/system.slice/docker-{id}.scope"), format!("/sys/fs/cgroup/docker/{id}")]
+            .into_iter()
+            .find(|d| std::path::Path::new(d).join("memory.current").exists())
+    }
+
+    fn stop(&self) {
+        let _ = std::process::Command::new("docker").args(["rm", "-f", &self.name]).output();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Memory {
+    current: u64,
+    peak: u64,
+    oom_kills: u64,
+}
+
+impl Memory {
+    fn of(dir: &str) -> Option<Self> {
+        let read = |f: &str| std::fs::read_to_string(format!("{dir}/{f}")).ok();
+        let number = |f: &str| read(f).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        let oom_kills = read("memory.events")?
+            .lines()
+            .find_map(|l| l.strip_prefix("oom_kill "))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        Some(Self { current: number("memory.current"), peak: number("memory.peak"), oom_kills })
+    }
+}
+
+#[derive(Default)]
+struct Probes {
+    ok: u64,
+    failed: Vec<String>,
+    latencies_ms: Vec<f64>,
+}
+
+/// The normal client: a new TLS connection and a `GET` every 250 ms from 127.0.0.2.
+async fn probes(https: SocketAddr, tls: TlsOptions, seconds: Duration) -> Probes {
+    let mut out = Probes::default();
+    let end = Instant::now() + seconds;
+    while Instant::now() < end {
+        let t = Instant::now();
+        let round = async {
+            let mut c = H1::tls_from(CLIENT, https, HOST, &tls).await.map_err(|e| format!("connect: {e}"))?;
+            let r = c.get(HOST, "/").await?;
+            if r.status == 200 { Ok(()) } else { Err(format!("status {}", r.status)) }
+        };
+        match tokio::time::timeout(PROBE_TIMEOUT, round).await {
+            Ok(Ok(())) => {
+                out.ok += 1;
+                out.latencies_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            Ok(Err(e)) => out.failed.push(format!("after {:.1} s: {e}", t.elapsed().as_secs_f64())),
+            Err(_) => out.failed.push(format!("no answer within {} s", PROBE_TIMEOUT.as_secs())),
+        }
+        tokio::time::sleep(PROBE_EVERY).await;
+    }
+    out
+}
+
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    sorted[((sorted.len() - 1) as f64 * q).round() as usize]
+}
+
+/// How rounds ended, by outcome.
+#[derive(Clone, Default)]
+struct Tally(Arc<Mutex<BTreeMap<String, u64>>>);
+
+impl Tally {
+    fn add(&self, outcome: impl Into<String>) {
+        *self.0.lock().unwrap().entry(outcome.into()).or_default() += 1;
+    }
+
+    fn line(&self) -> String {
+        self.0.lock().unwrap().iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", ")
+    }
+
+    fn count(&self, outcome: &str) -> u64 {
+        self.0.lock().unwrap().get(outcome).copied().unwrap_or(0)
+    }
+}
+
+fn left(end: Instant) -> Duration {
+    end.saturating_duration_since(Instant::now()) + Duration::from_secs(10)
+}
+
+async fn idle(https: SocketAddr, tls: TlsOptions, end: Instant) -> String {
+    let tally = Tally::default();
+    let open = Arc::new(AtomicU64::new(0));
+    let most = Arc::new(AtomicU64::new(0));
+    let mut tasks = Vec::new();
+    for i in 0..20_000u64 {
+        let (tls, tally, open, most) = (tls.clone(), tally.clone(), open.clone(), most.clone());
+        tasks.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_micros(i * 50)).await;
+            while Instant::now() < end {
+                match client::tls_connect_from(Some(ATTACKER), https, HOST, &tls).await {
+                    Ok(mut s) => {
+                        tally.add("connected");
+                        let n = open.fetch_add(1, Ordering::Relaxed) + 1;
+                        most.fetch_max(n, Ordering::Relaxed);
+                        let mut buf = [0u8; 64];
+                        let _ = tokio::time::timeout(left(end), s.read(&mut buf)).await;
+                        open.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    Err(_) => tally.add("refused"),
+                }
+                // Without a pause this is a SYN flood, which no cap of the router's can answer.
+                tokio::time::sleep(Duration::from_millis(5_000 + i % 1_000)).await;
+            }
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    format!(
+        "20 000 idle TLS connections of one address: {}, open at most {}",
+        tally.line(),
+        most.load(Ordering::Relaxed)
+    )
+}
+
+/// HPACK: a literal header field without indexing, with a new name (RFC 7541 6.2.2).
+fn literal(out: &mut Vec<u8>, name: &str, value: &str) {
+    out.push(0);
+    out.push(name.len() as u8);
+    out.extend_from_slice(name.as_bytes());
+    out.push(value.len() as u8);
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+    out.push(kind);
+    out.push(flags);
+    out.extend_from_slice(&stream.to_be_bytes());
+    out.extend_from_slice(payload);
+}
+
+/// 100 connections that open 100 streams each for `/big` and never read a byte.
+async fn h2_unread(https: SocketAddr, tls: TlsOptions, end: Instant) -> String {
+    let tally = Tally::default();
+    let mut tasks = Vec::new();
+    for _ in 0..100 {
+        let (tls, tally) = (tls.clone(), tally.clone());
+        tasks.push(tokio::spawn(async move {
+            while Instant::now() < end {
+                let Ok(mut s) = client::tls_connect_from(Some(ATTACKER), https, HOST, &tls.clone().h2()).await else {
+                    tally.add("refused");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                };
+                let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+                frame(&mut out, 0x4, 0, 0, &[]);
+                for i in 0..100u32 {
+                    let mut block = Vec::new();
+                    literal(&mut block, ":method", "GET");
+                    literal(&mut block, ":scheme", "https");
+                    literal(&mut block, ":path", "/big");
+                    literal(&mut block, ":authority", HOST);
+                    frame(&mut out, 0x1, 0x5, 2 * i + 1, &block);
+                }
+                if s.write_all(&out).await.is_err() {
+                    tally.add("closed while asking");
+                    continue;
+                }
+                tally.add("asked for 100 streams");
+                // Never read; hold until the end or until the router closes.
+                tokio::time::sleep(left(end)).await;
+            }
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    format!("100 HTTP/2 connections × 100 streams never read: {}", tally.line())
+}
+
+/// 100 connections × 10 uploads of 10 MiB to an app that reads 1 KiB/s.
+async fn upload(https: SocketAddr, tls: TlsOptions, end: Instant) -> String {
+    let tally = Tally::default();
+    let mut tasks = Vec::new();
+    for _ in 0..100 {
+        let (tls, tally) = (tls.clone(), tally.clone());
+        tasks.push(tokio::spawn(async move {
+            while Instant::now() < end {
+                let Ok(conn) = H2::tls(https, HOST, &tls).await else {
+                    tally.add("refused");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                };
+                let mut streams = Vec::new();
+                for _ in 0..10 {
+                    let mut sender = conn.handle();
+                    let tally = tally.clone();
+                    streams.push(tokio::spawn(async move {
+                        let body = RepeatBody::new(10 << 20).boxed();
+                        let req = H2::request(Method::POST, HOST, "/slow").body(body).unwrap();
+                        match sender.send_request(req).await {
+                            Ok(r) => tally.add(format!("status {}", r.status().as_u16())),
+                            Err(_) => tally.add("stream ended"),
+                        }
+                    }));
+                }
+                let _ = tokio::time::timeout(left(end), async {
+                    for s in streams {
+                        let _ = s.await;
+                    }
+                })
+                .await;
+            }
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    format!("100 HTTP/2 connections × 10 uploads to an app reading 1 KiB/s: {}", tally.line())
+}
+
+/// 1 000 HTTP/1.1 uploads of a declared 10 MiB that send a byte a second.
+async fn slow_upload(https: SocketAddr, tls: TlsOptions, end: Instant) -> String {
+    let tally = Tally::default();
+    let mut tasks = Vec::new();
+    for _ in 0..1000 {
+        let (tls, tally) = (tls.clone(), tally.clone());
+        tasks.push(tokio::spawn(async move {
+            while Instant::now() < end {
+                let Ok(mut s) = client::tls_connect_from(Some(ATTACKER), https, HOST, &tls).await else {
+                    tally.add("refused");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                };
+                let head = format!("POST /slow HTTP/1.1\r\nhost: {HOST}\r\ncontent-length: 10485760\r\n\r\n");
+                if s.write_all(head.as_bytes()).await.is_err() {
+                    tally.add("closed");
+                    continue;
+                }
+                let outcome = loop {
+                    if Instant::now() >= end {
+                        break "held to the end";
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if s.write_all(b"x").await.is_err() {
+                        break "closed by the router";
+                    }
+                };
+                tally.add(outcome);
+            }
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    format!("1 000 uploads sending a byte a second: {}", tally.line())
+}
+
+/// 300 open event streams; every one must stay open to the end.
+async fn sse(https: SocketAddr, tls: TlsOptions, end: Instant) -> (String, bool) {
+    let tally = Tally::default();
+    let mut tasks = Vec::new();
+    for _ in 0..300 {
+        let (tls, tally) = (tls.clone(), tally.clone());
+        tasks.push(tokio::spawn(async move {
+            let round = async {
+                let mut c = H1::tls_from(ATTACKER, https, HOST, &tls).await.map_err(|_| "connect".to_owned())?;
+                let req = client::request(Method::GET, HOST, "/events").body(client::no_body()).unwrap();
+                let r = c.start(req).await?;
+                if r.status() != 200 {
+                    return Err(format!("status {}", r.status().as_u16()));
+                }
+                let mut body = r.into_body();
+                while Instant::now() < end {
+                    match tokio::time::timeout(Duration::from_secs(5), body.frame()).await {
+                        Ok(Some(Ok(_))) => {}
+                        _ => return Err("the stream ended".to_owned()),
+                    }
+                }
+                Ok(())
+            };
+            match round.await {
+                Ok(()) => tally.add("open to the end"),
+                Err(e) => tally.add(e),
+            }
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    let all_open = tally.count("open to the end") == 300;
+    (format!("300 event streams: {}", tally.line()), all_open)
+}
+
+/// 200 connections of one address asking as fast as they can; none may get a 503.
+async fn oha(https: SocketAddr, tls: TlsOptions, end: Instant) -> (String, bool) {
+    let tally = Tally::default();
+    let done = Arc::new(AtomicU64::new(0));
+    let mut tasks = Vec::new();
+    for _ in 0..200 {
+        let (tls, tally, done) = (tls.clone(), tally.clone(), done.clone());
+        tasks.push(tokio::spawn(async move {
+            let Ok(mut c) = H1::tls_from(ATTACKER, https, HOST, &tls).await else {
+                tally.add("connect failed");
+                return;
+            };
+            while Instant::now() < end {
+                match c.get(HOST, "/").await {
+                    Ok(r) if r.status == 200 => {
+                        done.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(r) => tally.add(format!("status {}", r.status)),
+                    Err(e) => {
+                        tally.add(format!("failed: {e}"));
+                        return;
+                    }
+                }
+            }
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    let clean = tally.0.lock().unwrap().is_empty();
+    let n = done.load(Ordering::Relaxed);
+    (format!("200 connections of one address: {n} answered 200, others: [{}]", tally.line()), clean)
+}
+
+/// What an idle TLS connection costs: 1 000 HTTP/1.1 after one request each, then 1 000 HTTP/2.
+async fn cost(router: &Router, tls: TlsOptions) -> String {
+    let settle = || tokio::time::sleep(Duration::from_secs(3));
+    let current = || router.cgroup().and_then(|d| Memory::of(&d)).map_or(0, |m| m.current);
+    settle().await;
+    let base = current();
+    let mut h1 = Vec::new();
+    for i in 0..1000u32 {
+        let from = IpAddr::V4(Ipv4Addr::new(127, 0, 1, (i % 200) as u8 + 1));
+        if let Ok(mut c) = H1::tls_from(from, router.https, HOST, &tls).await
+            && c.get(HOST, "/").await.is_ok()
+        {
+            h1.push(c);
+        }
+    }
+    settle().await;
+    let with_h1 = current();
+    let mut h2 = Vec::new();
+    for _ in 0..1000 {
+        if let Ok(mut c) = H2::tls(router.https, HOST, &tls).await
+            && c.get(HOST, "/").await.is_ok()
+        {
+            h2.push(c);
+        }
+    }
+    settle().await;
+    let with_h2 = current();
+    let kib = |a: u64, b: u64, n: usize| if n == 0 { 0.0 } else { b.saturating_sub(a) as f64 / 1024.0 / n as f64 };
+    format!(
+        "per connection: {:.1} KiB TLS HTTP/1.1 idle ({}), {:.1} KiB TLS HTTP/2 idle ({}); base {:.1} MiB",
+        kib(base, with_h1, h1.len()),
+        h1.len(),
+        kib(with_h1, with_h2, h2.len()),
+        h2.len(),
+        base as f64 / MIB
+    )
+}
+
+/// One 50 MB upload over HTTP/2 to an app that reads as fast as it can.
+async fn upload_speed(https: SocketAddr, tls: TlsOptions) -> String {
+    const SIZE: u64 = 50_000_000;
+    let mut c = H2::tls(https, HOST, &tls).await.expect("HTTP/2 connection");
+    let t = Instant::now();
+    let req = H2::request(Method::POST, HOST, "/sink").body(RepeatBody::new(SIZE).boxed()).unwrap();
+    let r = c.send(req).await.expect("upload");
+    let s = t.elapsed().as_secs_f64();
+    format!("50 MB upload over HTTP/2: status {}, {:.1} s, {:.1} MB/s", r.status, s, SIZE as f64 / 1e6 / s)
+}
+
+#[tokio::main]
+async fn main() {
+    let args = args();
+    oxarium_http_router_testkit::init_crypto();
+    let fleet = TestPki::new();
+    let sites = TestPki::with_name("Oxarium Attack Public CA");
+    let cp = FakeCp::start(&fleet).await;
+    let app = Upstream::start(app()).await;
+    let wildcard = sites.site(&["*.apps.oxarium.test"]);
+    cp.update(|r| {
+        r.certificate(CertSpec::new("wild", &["*.apps.oxarium.test"], &wildcard));
+        // No limit of the service's own: the caps under test are the router's.
+        let mut service =
+            ServiceSpec::new("attack", "env-a", "attack").upstream(UpstreamSpec::running("attack-1", app.addr));
+        service.max_requests = None;
+        r.service(service);
+        r.host(HOST, "attack", Some("wild"));
+    });
+    let tls = TlsOptions::new(sites.roots());
+    let mut passed = true;
+    for name in args.scenarios.clone() {
+        let router = Router::start(&args, &cp, &fleet).await;
+        let sampler = router.cgroup().map(|dir| {
+            tokio::spawn(async move {
+                let mut seen = Memory::default();
+                while let Some(m) = Memory::of(&dir) {
+                    seen = Memory { current: m.current, peak: seen.peak.max(m.peak), oom_kills: m.oom_kills };
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                seen
+            })
+        });
+        let seconds = Duration::from_secs(args.seconds);
+        let probing = name != "upload-speed" && name != "cost";
+        let probe = probing.then(|| tokio::spawn(probes(router.https, tls.clone(), seconds)));
+        let end = Instant::now() + seconds;
+        let (https, t) = (router.https, tls.clone());
+        let (note, own_ok) = match name.as_str() {
+            "cost" => (cost(&router, t).await, true),
+            "idle" => (idle(https, t, end).await, true),
+            "h2" => (h2_unread(https, t, end).await, true),
+            "upload" => (upload(https, t.h2(), end).await, true),
+            "slow-upload" => (slow_upload(https, t, end).await, true),
+            "sse" => sse(https, t, end).await,
+            "oha" => oha(https, t, end).await,
+            "upload-speed" => (upload_speed(https, t.h2()).await, true),
+            other => (format!("unknown scenario {other}"), false),
+        };
+        let probes = match probe {
+            Some(p) => p.await.unwrap_or_default(),
+            None => Probes { ok: 1, ..Probes::default() },
+        };
+        let health = router.health().await;
+        let alive = router.alive() && health.is_some();
+        let memory = match (router.cgroup().and_then(|d| Memory::of(&d)), sampler) {
+            (Some(m), Some(s)) => {
+                s.abort();
+                m
+            }
+            (None, Some(s)) => s.await.unwrap_or_default(),
+            (m, None) => m.unwrap_or_default(),
+        };
+        let ok = own_ok && probes.failed.is_empty() && probes.ok > 0 && alive && memory.oom_kills == 0;
+        passed &= ok;
+        let mut lat = probes.latencies_ms.clone();
+        lat.sort_by(f64::total_cmp);
+        let ended = if alive {
+            String::new()
+        } else {
+            format!(" ({})", router.inspect("exit {{.State.ExitCode}}, OOM-killed {{.State.OOMKilled}}"))
+        };
+        let overloaded = health.as_ref().map_or(0, |h| h["overloaded"].as_u64().unwrap_or(0));
+        println!(
+            "attack {name}: {} | normal client {} ok, {} failed, p50 {:.0} ms, p99 {:.0} ms | router {}{ended}, peak {:.1} of {} MiB, oom kills {}, overloaded {overloaded} | {note}",
+            if ok { "PASS" } else { "FAIL" },
+            probes.ok,
+            probes.failed.len(),
+            percentile(&lat, 0.50),
+            percentile(&lat, 0.99),
+            if alive { "alive" } else { "DEAD" },
+            memory.peak as f64 / MIB,
+            args.memory_mb,
+            memory.oom_kills,
+        );
+        for f in probes.failed.iter().take(5) {
+            println!("  normal client failed: {f}");
+        }
+        router.stop();
+    }
+    drop(app);
+    std::process::exit(i32::from(!passed));
+}

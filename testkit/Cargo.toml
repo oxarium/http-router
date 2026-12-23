@@ -11,6 +11,10 @@ description = "Test fixtures for oxarium-http-router: test PKI, fake control pla
 name = "loadtest"
 path = "src/bin/loadtest.rs"
 
+[[bin]]
+name = "attack"
+path = "src/bin/attack.rs"
+
 [dependencies]
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "process", "signal", "fs"] }
 bytes = "1.12.2"
