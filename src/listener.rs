@@ -14,7 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
-use crate::config::TLS_BUFFER_LIMIT;
+use crate::config::{CLIENT_NOTSENT_LOWAT, TLS_BUFFER_LIMIT};
 
 use crate::config::{H2_CONNECTION_WINDOW, H2_SEND_BUFFER, H2_STREAM_WINDOW};
 use crate::io::IdleStream;
@@ -66,6 +66,12 @@ pub async fn run(router: Arc<Router>, listener: TcpListener, kind: Kind) {
             continue;
         };
         let _ = stream.set_nodelay(true);
+        // What the kernel keeps unsent for a client: without it the send buffer of a client that
+        // read fast and then stopped grows to tcp_wmem's 4 MiB, charged to the router's container
+        // where no budget sees it. What is under way is not bounded by it.
+        if let Err(error) = socket2::SockRef::from(&stream).set_tcp_notsent_lowat(CLIENT_NOTSENT_LOWAT) {
+            tracing::warn!(%error, "cannot bound what the kernel keeps unsent for a client");
+        }
         let router = router.clone();
         tokio::spawn(async move {
             let _slot = slot;

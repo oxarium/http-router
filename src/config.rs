@@ -118,6 +118,8 @@ pub const H2_SEND_BUFFER: usize = 16 << 10;
 /// one upload is as fast as the connection allows (256 KiB is 2.5 MiB/s at 100 ms).
 pub const H2_CONNECTION_WINDOW: u32 = 256 << 10;
 pub const H2_STREAM_WINDOW: u32 = H2_CONNECTION_WINDOW;
+/// What the kernel keeps unsent for a client (`TCP_NOTSENT_LOWAT`).
+pub const CLIENT_NOTSENT_LOWAT: u32 = 32 << 10;
 /// The most ciphertext a client's TLS session keeps that the socket has not taken (rustls's
 /// default is 64 KiB).
 pub const TLS_BUFFER_LIMIT: usize = 32 << 10;
