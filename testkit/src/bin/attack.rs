@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! attack --image <router image> [--memory-mb 128] [--kernel-mb 0] [--seconds 30] [--scenario a,b,…]
-//!        [--https-port 0] [--veth CLIENT_NS,APP_NS,LISTEN_IP,APP_IP]
+//!        [--https-port 0] [--veth CLIENT_NS,APP_NS,LISTEN_IP,APP_IP] [--worker-threads N]
 //! ```
 //!
 //! `--veth`: the speed scenarios with the client and the app each in its own network namespace
@@ -74,6 +74,8 @@ struct Args {
     scenarios: Vec<String>,
     https_port: u16,
     veth: Option<Veth>,
+    /// `--worker-threads`: the router's runtime threads (its default: one per CPU it may use).
+    worker_threads: Option<String>,
 }
 
 /// `--veth CLIENT_NS,APP_NS,LISTEN_IP,APP_IP`.
@@ -134,6 +136,7 @@ fn args() -> Args {
         .to_vec(),
         https_port: 0,
         veth: None,
+        worker_threads: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -146,6 +149,7 @@ fn args() -> Args {
             "--scenario" => out.scenarios = value.split(',').map(str::to_owned).collect(),
             "--https-port" => out.https_port = value.parse().expect("--https-port"),
             "--veth" => out.veth = Some(Veth::parse(&value)),
+            "--worker-threads" => out.worker_threads = Some(value),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -332,7 +336,7 @@ impl Router {
         let name = format!("oxarium-httprouter-test-attack-{}", std::process::id());
         let _ = std::process::Command::new("docker").args(["rm", "-f", &name]).output();
         let uid_gid = std::env::var("UID_GID").unwrap_or_else(|_| "65532:65532".into());
-        let env = [
+        let mut env = vec![
             ("OXARIUM_NODE_ID", "node-attack".to_owned()),
             ("OXARIUM_INSTANCE_ID", "http-router-attack".to_owned()),
             ("OXARIUM_CONTROL_PLANE_URL", cp.url()),
@@ -344,6 +348,9 @@ impl Router {
             ("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", (args.memory_mb << 20).to_string()),
             ("OXARIUM_HTTP_ROUTER_LOG", "warn".to_owned()),
         ];
+        if let Some(n) = &args.worker_threads {
+            env.push(("OXARIUM_HTTP_ROUTER_WORKER_THREADS", n.clone()));
+        }
         let container_mb = args.memory_mb + args.kernel_mb;
         let mut c = std::process::Command::new("docker");
         c.args(["run", "-d", "--name", &name, "--network", "host"])
