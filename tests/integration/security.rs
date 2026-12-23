@@ -104,6 +104,40 @@ async fn ambiguous_request_framing_cannot_smuggle_a_request() {
     assert_eq!(a.requests(), before);
 }
 
+/// An app's response head may be 64 KiB (compute.md): a session in chunked cookies is more
+/// than 20 KiB of `Set-Cookie`. Reads from apps take 16 KiB at a time; a head collects over
+/// several, and the body after it arrives whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_response_heads_up_to_64_kib_pass() {
+    use oxarium_http_router_testkit::upstream::{full, handler};
+    let stack = Stack::start(&[]).await;
+    let body: bytes::Bytes = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect::<Vec<u8>>().into();
+    let a = {
+        let body = body.clone();
+        Upstream::start(handler(move |req| {
+            let body = body.clone();
+            async move {
+                let cookies = if req.uri().path() == "/huge" { 18 } else { 10 };
+                let mut r = http::Response::builder().status(200);
+                for i in 0..cookies {
+                    r = r.header("set-cookie", format!("session.{i}={}; Path=/", "c".repeat(4000)));
+                }
+                r.body(full(body)).unwrap()
+            }
+        }))
+        .await
+    };
+    let host = stack.app("alpha", a.addr).await;
+    let mut conn = stack.h1(&host).await;
+    let r = conn.get(&host, "/").await.unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.headers.get_all("set-cookie").iter().count(), 10, "40 KiB of cookies");
+    assert_eq!(r.body, body, "the body after a head of several reads");
+    // Over 64 KiB: the app's answer is refused.
+    let mut conn = stack.h1(&host).await;
+    assert_eq!(conn.get(&host, "/huge").await.unwrap().status, 502);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn request_heads_are_limited_in_size() {
     let stack = Stack::start(&[]).await;
