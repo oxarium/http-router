@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -90,6 +91,17 @@ pub struct Conn {
     pub addr: SocketAddr,
     /// Taken from the pool: the upstream may have closed it meanwhile.
     pub reused: bool,
+    /// Counted as in use for its address until dropped (also when put back).
+    _out: Out,
+}
+
+/// One connection in use for an address; the count goes down when it is dropped.
+struct Out(Arc<AtomicUsize>);
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct Idle {
@@ -97,9 +109,33 @@ struct Idle {
     since: Instant,
 }
 
+/// How long the most connections in use at once counts in full; after that it falls by an
+/// eighth per reap (every 5 s), to what is in use or the floor.
+const PEAK_HOLD: Duration = Duration::from_secs(30);
+
+/// An address's idle connections and how many it used at once lately.
+struct Addr {
+    /// Oldest first.
+    idle: Vec<Idle>,
+    out: Arc<AtomicUsize>,
+    /// The most in use at once lately: so many may wait idle for the next burst, so that a
+    /// burst that comes back together is not closed and opened again (each closing leaves a
+    /// port in TIME_WAIT for 60 s and an entry in the kernel's connection table).
+    peak: usize,
+    peak_at: Instant,
+}
+
+impl Addr {
+    fn new() -> Self {
+        Self { idle: Vec::new(), out: Arc::new(AtomicUsize::new(0)), peak: 0, peak_at: Instant::now() }
+    }
+}
+
 pub struct Pool {
-    idle: Mutex<HashMap<SocketAddr, Vec<Idle>>>,
+    idle: Mutex<HashMap<SocketAddr, Addr>>,
     idle_timeout: Duration,
+    /// The fewest an address may keep idle: it keeps as many as it used at once lately, at
+    /// least this.
     max_idle_per_addr: usize,
     /// Idle connections to all upstreams together (many apps one after the other leave
     /// `max_idle_per_addr` each): over it, the oldest goes.
@@ -112,30 +148,39 @@ impl Pool {
         Self { idle: Mutex::new(HashMap::new()), idle_timeout, max_idle_per_addr, max_idle, connect_timeout }
     }
 
+    /// The newest idle connection to `addr` that is ready; if none is, the newest (its task has
+    /// not yet seen the end of its last answer). Closed and expired ones are dropped on the way.
     fn take(&self, addr: SocketAddr) -> Option<Idle> {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        let list = idle.get_mut(&addr)?;
-        let entry = list.pop();
-        if list.is_empty() {
-            idle.remove(&addr);
+        let a = idle.get_mut(&addr)?;
+        a.idle.retain(|e| !e.sender.is_closed() && e.since.elapsed() < self.idle_timeout);
+        match a.idle.iter().rposition(|e| e.sender.is_ready()) {
+            Some(i) => Some(a.idle.remove(i)),
+            None => a.idle.pop(),
         }
-        entry
     }
 
-    /// An idle connection to `addr` that is still open, most recently used
-    /// first.
+    /// Counts a connection to `addr` as in use, and the most in use at once.
+    fn out(&self, addr: SocketAddr) -> Out {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        let a = idle.entry(addr).or_insert_with(Addr::new);
+        let now = a.out.fetch_add(1, Ordering::Relaxed) + 1;
+        if now >= a.peak {
+            (a.peak, a.peak_at) = (now, Instant::now());
+        }
+        Out(a.out.clone())
+    }
+
+    /// An idle connection to `addr` that is still open: the newest that is ready.
     pub async fn checkout(&self, addr: SocketAddr) -> Option<Conn> {
         while let Some(mut entry) = self.take(addr) {
-            if entry.sender.is_closed() || entry.since.elapsed() >= self.idle_timeout {
-                continue;
-            }
             if entry.sender.is_ready() {
-                return Some(Conn { sender: entry.sender, addr, reused: true });
+                return Some(Conn { sender: entry.sender, addr, reused: true, _out: self.out(addr) });
             }
-            // The connection task has not yet noticed the end of the last
+            // None was ready: the connection task has not yet noticed the end of the last
             // response; that takes one scheduling round.
             if let Ok(Ok(())) = tokio::time::timeout(Duration::from_millis(100), entry.sender.ready()).await {
-                return Some(Conn { sender: entry.sender, addr, reused: true });
+                return Some(Conn { sender: entry.sender, addr, reused: true, _out: self.out(addr) });
             }
         }
         None
@@ -158,7 +203,7 @@ impl Pool {
             // close) or an upgraded stream is taken over.
             let _ = conn.with_upgrades().await;
         });
-        Ok(Conn { sender, addr, reused: false })
+        Ok(Conn { sender, addr, reused: false, _out: self.out(addr) })
     }
 
     /// Returns a connection whose response was read completely.
@@ -166,23 +211,25 @@ impl Pool {
         if conn.sender.is_closed() {
             return;
         }
+        let Conn { sender, addr, _out, .. } = conn;
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        if idle.get(&conn.addr).is_some_and(|l| l.len() >= self.max_idle_per_addr) {
+        let a = idle.entry(addr).or_insert_with(Addr::new);
+        if a.idle.len() >= a.peak.max(self.max_idle_per_addr) {
             return;
         }
-        if idle.values().map(Vec::len).sum::<usize>() >= self.max_idle {
+        if idle.values().map(|a| a.idle.len()).sum::<usize>() >= self.max_idle {
             // The oldest of all goes (lists are oldest first).
-            let oldest = idle.iter().filter_map(|(a, l)| Some((*a, l.first()?.since))).min_by_key(|(_, since)| *since);
+            let oldest = idle
+                .iter()
+                .filter_map(|(addr, a)| Some((*addr, a.idle.first()?.since)))
+                .min_by_key(|(_, since)| *since);
             if let Some((addr, _)) = oldest
-                && let Some(list) = idle.get_mut(&addr)
+                && let Some(a) = idle.get_mut(&addr)
             {
-                list.remove(0);
-                if list.is_empty() {
-                    idle.remove(&addr);
-                }
+                a.idle.remove(0);
             }
         }
-        idle.entry(conn.addr).or_default().push(Idle { sender: conn.sender, since: Instant::now() });
+        idle.entry(addr).or_insert_with(Addr::new).idle.push(Idle { sender, since: Instant::now() });
     }
 
     /// Closes connections idle for longer than the idle timeout (and those
@@ -190,17 +237,27 @@ impl Pool {
     pub fn reap(&self) -> usize {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         let mut closed = 0;
-        idle.retain(|_, list| {
-            let before = list.len();
-            list.retain(|e| !e.sender.is_closed() && e.since.elapsed() < self.idle_timeout);
-            closed += before - list.len();
-            !list.is_empty()
+        let floor = self.max_idle_per_addr;
+        idle.retain(|_, a| {
+            let before = a.idle.len();
+            a.idle.retain(|e| !e.sender.is_closed() && e.since.elapsed() < self.idle_timeout);
+            let out = a.out.load(Ordering::Relaxed);
+            if a.peak_at.elapsed() >= PEAK_HOLD {
+                a.peak = out.max(a.peak - a.peak.div_ceil(8));
+            }
+            // More idle than the address may keep now: the oldest go.
+            let keep = a.peak.max(floor);
+            if a.idle.len() > keep {
+                a.idle.drain(..a.idle.len() - keep);
+            }
+            closed += before - a.idle.len();
+            !a.idle.is_empty() || out > 0 || a.peak > floor
         });
         closed
     }
 
     pub fn idle_count(&self) -> usize {
-        self.idle.lock().unwrap_or_else(PoisonError::into_inner).values().map(Vec::len).sum()
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner).values().map(|a| a.idle.len()).sum()
     }
 
     pub fn close_all(&self) {
