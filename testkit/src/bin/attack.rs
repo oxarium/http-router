@@ -19,6 +19,8 @@
 //! - `stalled-budget`: as many requests as the budget allows, from four addresses, half over
 //!   HTTP/1.1 and half over HTTP/2, each reads 1 MiB of a large answer and stops: what a
 //!   request really holds (`REQUEST_HEAD_COST`);
+//! - `websockets`: as many WebSockets as the router lets in, from four addresses: first quiet
+//!   ones (what one costs), then as many to which the app sends without a pause, never read;
 //! - `upload-speed`: how long one 50 MB upload over HTTP/2 takes (no attack; run it under
 //!   `tc netem` for the round-trip times);
 //! - `download-speed`: how long one 100 MB download over HTTP/1.1 takes, and the router's CPU
@@ -53,6 +55,8 @@ const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_EVERY: Duration = Duration::from_millis(250);
 const MIB: f64 = 1_048_576.0;
+/// The router's `config::CONNECTION_COST`.
+const CONNECTION_COST: u64 = 40 << 10;
 /// The router's `config::REQUEST_HEAD_COST` (the testkit does not depend on the router).
 const REQUEST_HEAD_COST: u64 = 80 << 10;
 
@@ -71,9 +75,20 @@ fn args() -> Args {
         memory_mb: 128,
         kernel_mb: 0,
         seconds: 30,
-        scenarios: ["cost", "idle", "h2", "upload", "slow-upload", "sse", "oha", "stalled", "stalled-budget"]
-            .map(str::to_owned)
-            .to_vec(),
+        scenarios: [
+            "cost",
+            "idle",
+            "h2",
+            "upload",
+            "slow-upload",
+            "sse",
+            "oha",
+            "stalled",
+            "stalled-budget",
+            "websockets",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
         https_port: 0,
     };
     let mut it = std::env::args().skip(1);
@@ -100,8 +115,11 @@ fn free_port() -> u16 {
 /// The app behind the router: `/` a small answer, `/big` 1 GiB, `/events` an event stream,
 /// `/slow` reads its body at 1 KiB/s, `/sink` reads it as fast as it can.
 fn app() -> upstream::Handler {
-    handler(|req: Request<Incoming>| async move {
+    handler(|mut req: Request<Incoming>| async move {
         let path = req.uri().path().to_owned();
+        if path == "/ws" || path == "/ws-quiet" {
+            return websocket(&mut req, path == "/ws");
+        }
         match path.as_str() {
             "/big" => Response::new(RepeatBody::new(1 << 30).boxed()),
             p if p.starts_with("/bytes/") => {
@@ -131,6 +149,118 @@ fn app() -> upstream::Handler {
             _ => upstream::text(200, "ok"),
         }
     })
+}
+
+/// Accepts a WebSocket; `flood`: sends 16 KiB frames without a pause, else nothing until the
+/// peer closes.
+fn websocket(req: &mut Request<Incoming>, flood: bool) -> Response<upstream::RespBody> {
+    let key = req.headers().get("sec-websocket-key").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    let on_upgrade = hyper::upgrade::on(req);
+    tokio::spawn(async move {
+        let Ok(upgraded) = on_upgrade.await else { return };
+        let mut stream = hyper_util::rt::TokioIo::new(upgraded);
+        if flood {
+            let frame = upstream::ws_frame(&[b'w'; 16 << 10], None);
+            while stream.write_all(&frame).await.is_ok() {}
+        } else {
+            let mut buf = [0u8; 256];
+            while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+        }
+    });
+    Response::builder()
+        .status(101)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-accept", upstream::ws_accept(&key))
+        .body(upstream::empty())
+        .unwrap()
+}
+
+/// A WebSocket to `path` from `from`, through the router; the stream after the handshake.
+async fn ws_open(
+    from: IpAddr,
+    https: SocketAddr,
+    tls: &TlsOptions,
+    path: &str,
+) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
+    let mut s = client::tls_connect_from(Some(from), https, HOST, tls).await.map_err(|e| format!("connect: {e}"))?;
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nhost: {HOST}\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\
+         sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\norigin: https://{HOST}\r\n\r\n"
+    );
+    s.write_all(request.as_bytes()).await.map_err(|e| format!("write: {}", e.kind()))?;
+    let head = tokio::time::timeout(Duration::from_secs(10), client::read_head(&mut s))
+        .await
+        .map_err(|_| "no answer".to_owned())?
+        .map_err(|e| format!("read: {}", e.kind()))?;
+    if !head.starts_with("HTTP/1.1 101 ") {
+        return Err(format!("status {}", head.split(' ').nth(1).unwrap_or("?")));
+    }
+    Ok(s)
+}
+
+/// Opens up to `n` WebSockets to `path` from four addresses, 64 at a time.
+async fn ws_many(
+    n: usize,
+    https: SocketAddr,
+    tls: &TlsOptions,
+    path: &'static str,
+    tally: &Tally,
+) -> Vec<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut tasks = Vec::new();
+    for i in 0..n {
+        let (tls, tally, sem) = (tls.clone(), tally.clone(), sem.clone());
+        let from = IpAddr::V4(Ipv4Addr::new(127, 0, 0, [1, 3, 4, 5][i % 4]));
+        tasks.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.ok()?;
+            match ws_open(from, https, &tls, path).await {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tally.add(e);
+                    None
+                }
+            }
+        }));
+    }
+    let mut open = Vec::new();
+    for t in tasks {
+        open.extend(t.await.ok().flatten());
+    }
+    open
+}
+
+/// As many quiet WebSockets as the router lets in (what one costs), then as many to which the
+/// app sends without a pause, never read.
+async fn websockets(router: &Router, tls: TlsOptions, end: Instant, memory_mb: u64) -> String {
+    let n = ((memory_mb << 20) / 2 / CONNECTION_COST) as usize;
+    let memory = || router.cgroup().and_then(|d| Memory::of(&d)).unwrap_or_default();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = memory();
+    let quiet_tally = Tally::default();
+    let quiet = ws_many(n, router.https, &tls, "/ws-quiet", &quiet_tally).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let with_quiet = memory();
+    let per = |a: u64, b: u64, k: usize| b.saturating_sub(a) as f64 / 1024.0 / k.max(1) as f64;
+    let quiet_line = format!(
+        "{} quiet open ({}), {:.1} KiB each ({:.1} anon, {:.1} sock)",
+        quiet.len(),
+        quiet_tally.line(),
+        per(before.current, with_quiet.current, quiet.len()),
+        per(before.anon, with_quiet.anon, quiet.len()),
+        per(before.sock, with_quiet.sock, quiet.len()),
+    );
+    drop(quiet);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let flood_tally = Tally::default();
+    let flooding = ws_many(n, router.https, &tls, "/ws", &flood_tally).await;
+    let opened = flooding.len();
+    tokio::time::sleep(end.saturating_duration_since(Instant::now())).await;
+    drop(flooding);
+    format!(
+        "{n} WebSockets from four addresses: {quiet_line}; {opened} sent to without a pause, never read ({})",
+        flood_tally.line()
+    )
 }
 
 struct Router {
@@ -809,6 +939,7 @@ async fn main() {
             "sse" => sse(https, t, end).await,
             "oha" => oha(https, t, end).await,
             "stalled" => (stalled(https, t, end).await, true),
+            "websockets" => (websockets(&router, t, end, args.memory_mb).await, true),
             "stalled-budget" => (stalled_budget(&router, t, end, args.memory_mb).await, true),
             "upload-speed" => (upload_speed(https, t.h2()).await, true),
             "download-speed" => (download_speed(&router, t).await, true),
