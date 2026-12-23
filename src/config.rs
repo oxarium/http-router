@@ -40,12 +40,10 @@ pub struct Config {
     pub memory_bytes: usize,
     /// Client connections on all listeners together: half of the limit at [`CONNECTION_COST`].
     pub max_client_connections: usize,
-    /// Connections of one client address (IPv6: its /64; trusted proxies are not counted):
-    /// a quarter of all.
-    pub max_connections_per_source: usize,
     /// What requests in flight may make the router hold together, in bytes: a quarter of the
     /// limit ([`REQUEST_HEAD_COST`] each, and [`REQUEST_BODY_COST`] more with a body). One
-    /// client address gets half while less than half is in use, a quarter after that. Over it:
+    /// client address gets half while less than half is in use, a quarter of what is free
+    /// after that (crate::limits::source_may_take; also for connections). Over it:
     /// `503 overloaded`.
     pub request_budget_bytes: usize,
     /// Idle upstream connections to all apps together: a sixteenth of the limit at
@@ -354,7 +352,6 @@ impl Config {
             trusted_proxies,
             memory_bytes,
             max_client_connections,
-            max_connections_per_source: (max_client_connections / 4).max(1),
             request_budget_bytes,
             max_upstream_idle: (memory_bytes / 16 / UPSTREAM_IDLE_COST).max(1),
             warnings,
@@ -491,7 +488,6 @@ mod tests {
         // 256 MiB: half for connections, a quarter for what requests hold.
         assert_eq!(c.memory_bytes, 256 << 20);
         assert_eq!(c.max_client_connections, ((128 << 20) / CONNECTION_COST).min(MAX_CONNECTIONS));
-        assert_eq!(c.max_connections_per_source, c.max_client_connections / 4);
         assert_eq!(c.request_budget_bytes, 64 << 20);
         assert!(c.warnings.is_empty());
         assert_eq!(c.upstream_idle_timeout, Duration::from_secs(30));

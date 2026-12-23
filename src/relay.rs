@@ -220,7 +220,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_moving_tunnel_holds_a_share_and_a_quiet_one_none() {
-        let limit = Limit::new(TUNNEL_COST, TUNNEL_COST);
+        let limit = Limit::new(TUNNEL_COST);
         let (mut client, mut client_far) = tokio::io::duplex(64);
         let (mut upstream, mut upstream_far) = tokio::io::duplex(1 << 20);
         let budget = Budget { limit: limit.clone(), source: None, idle: Duration::from_secs(60) };
@@ -240,7 +240,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_tunnel_without_a_share_ends_after_the_idle_timeout() {
-        let limit = Limit::new(TUNNEL_COST, TUNNEL_COST);
+        let limit = Limit::new(TUNNEL_COST);
         let taken = limit.take(None, TUNNEL_COST).unwrap();
         let (_client, mut client_far) = tokio::io::duplex(64);
         let (_upstream, mut upstream_far) = tokio::io::duplex(64);

@@ -20,12 +20,21 @@ impl Source {
     }
 }
 
+/// Whether one client address that holds `mine` of a cap may take `cost` more while `used` of
+/// it is in use (fleet-protocol.md "The routers bound themselves"): up to half of the cap while
+/// less than half of it is in use, and above that at most a quarter of what is still free. The
+/// first comer gets half, the next ones 10, 8, 6.4 %: four addresses that take all they can
+/// get leave a quarter of the cap to everybody else. The cap itself is checked apart.
+pub fn source_may_take(cap: usize, used: usize, mine: usize, cost: usize) -> bool {
+    let half = cap.div_ceil(2);
+    let allowed = if used < half { half } else { (cap - used.min(cap)) / 4 };
+    mine + cost <= allowed
+}
+
 /// An amount (connections, or bytes requests may hold) counted all together (`total`) and per
-/// [`Source`]: one gets up to half while less than half is in use, `per_source` (a quarter)
-/// after that, so that a lone office or proxy is not cut short.
+/// [`Source`] ([`source_may_take`]).
 pub struct Limit {
     total: usize,
-    per_source: usize,
     used: Mutex<Used>,
 }
 
@@ -36,8 +45,8 @@ struct Used {
 }
 
 impl Limit {
-    pub fn new(total: usize, per_source: usize) -> Arc<Self> {
-        Arc::new(Self { total, per_source, used: Mutex::new(Used::default()) })
+    pub fn new(total: usize) -> Arc<Self> {
+        Arc::new(Self { total, used: Mutex::new(Used::default()) })
     }
 
     /// `amount` more, or `None` over a cap. `source: None` (a trusted proxy, whose clients are
@@ -49,15 +58,11 @@ impl Limit {
             return None;
         }
         if let Some(source) = source {
-            let allowed = if all <= self.total / 2 { self.total / 2 } else { self.per_source };
-            let n = used.by_source.entry(source).or_insert(0);
-            if *n + amount > allowed {
-                if *n == 0 {
-                    used.by_source.remove(&source);
-                }
+            let mine = used.by_source.get(&source).copied().unwrap_or(0);
+            if !source_may_take(self.total, used.all, mine, amount) {
                 return None;
             }
-            *n += amount;
+            *used.by_source.entry(source).or_insert(0) += amount;
         }
         used.all = all;
         Some(Slot { limit: self.clone(), source, amount })
@@ -106,26 +111,47 @@ mod tests {
     }
 
     #[test]
-    fn an_address_gets_half_alone_a_quarter_after_and_the_total_holds() {
-        let limit = Limit::new(8, 2);
-        let a = Some(Source::of(ip("203.0.113.1")));
-        let b = Some(Source::of(ip("203.0.113.2")));
-        // Alone: half.
-        let held: Vec<Slot> = (0..4).map(|_| limit.take(a, 1).unwrap()).collect();
-        // With half in use, a quarter, which it has already.
-        assert!(limit.take(a, 1).is_none(), "a fifth of one address");
-        let _b = (limit.take(b, 1).unwrap(), limit.take(b, 1).unwrap());
-        assert!(limit.take(b, 1).is_none(), "a third of the second address");
-        let _proxy = (limit.take(None, 1).unwrap(), limit.take(None, 1).unwrap());
-        assert!(limit.take(None, 1).is_none(), "the total");
-        assert_eq!(limit.used(), 8);
-        drop(held);
-        assert_eq!(limit.used(), 4);
-        let _again = limit.take(a, 2).unwrap();
-        assert_eq!(limit.used(), 6);
+    fn an_address_gets_half_alone_then_a_quarter_of_what_is_free() {
+        let limit = Limit::new(100);
+        let addr = |i: u8| Some(Source::of(IpAddr::from([203, 0, 113, i])));
+        // A lone one gets half, not more.
+        let first: Vec<Slot> = (0..50).map(|_| limit.take(addr(1), 1).unwrap()).collect();
+        assert!(limit.take(addr(1), 1).is_none(), "more than half");
+        // Then 10, 8, 6 (6.4) of 100: each a quarter of what is still free.
+        let mut held = Vec::new();
+        for (i, expect) in [(2, 10), (3, 8), (4, 6)] {
+            let mut n = 0;
+            while let Some(s) = limit.take(addr(i), 1) {
+                held.push(s);
+                n += 1;
+            }
+            assert_eq!(n, expect, "address {i}");
+        }
+        // Four greedy addresses leave room: the fifth gets in.
+        assert_eq!(limit.used(), 74);
+        let fifth = limit.take(addr(5), 1);
+        assert!(fifth.is_some(), "a fifth address");
+        // A trusted proxy counts only towards the total.
+        let proxied: Vec<Slot> = std::iter::from_fn(|| limit.take(None, 1)).collect();
+        assert_eq!(limit.used(), 100);
+        assert_eq!(proxied.len(), 25);
+        drop((first, held, proxied));
+        drop(fifth);
+        assert_eq!(limit.used(), 0);
         // Alone, more than a quarter at once fits in half.
-        let big = Limit::new(100, 25);
-        assert!(big.take(a, 40).is_some());
+        assert!(Limit::new(100).take(addr(1), 40).is_some());
+    }
+
+    #[test]
+    fn the_rule_in_numbers() {
+        assert!(source_may_take(100, 0, 0, 50));
+        assert!(!source_may_take(100, 0, 0, 51));
+        assert!(source_may_take(100, 49, 49, 1));
+        assert!(!source_may_take(100, 50, 50, 1));
+        // Above half: a quarter of what is free.
+        assert!(source_may_take(100, 60, 0, 10));
+        assert!(!source_may_take(100, 60, 0, 11));
+        assert!(!source_may_take(100, 100, 0, 1));
     }
 
     #[test]

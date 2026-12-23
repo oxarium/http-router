@@ -397,32 +397,36 @@ fn local(last: u8) -> std::net::IpAddr {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_connections_are_capped_per_address_and_in_all() {
-    // 8 in all: an address gets half alone, a quarter (2) once half is in use
+    // 20 in all: an address gets half alone, then each a quarter of what is still free: 2, 1, 1
     // (fleet-protocol.md "The routers bound themselves").
-    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MAX_CLIENT_CONNECTIONS", "8")]).await;
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MAX_CLIENT_CONNECTIONS", "20")]).await;
     let a = Upstream::start(echo("a")).await;
     let host = stack.app("alpha", a.addr).await;
     let mut open = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..10 {
         let mut conn = H1::tls_from(local(1), stack.https, &host, &stack.tls()).await.unwrap();
         assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
         open.push(conn);
     }
-    // A fifth of the same address: closed at once, on any listener.
+    // An eleventh of the same address: closed at once, on any listener.
     assert!(H1::tls_from(local(1), stack.https, &host, &stack.tls()).await.is_err());
     let mut plain = H1::plain(stack.http, Some(local(1))).await.unwrap();
     assert!(plain.get(&host, "/").await.is_err());
     drop(plain);
-    // Other addresses fill the rest, then nobody gets in.
+    // Greedy addresses after it get less and less, and leave room for the next one.
     let mut others = Vec::new();
-    for last in [2, 2, 3, 3] {
-        let mut conn = H1::tls_from(local(last), stack.https, &host, &stack.tls()).await.unwrap();
-        assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
-        others.push(conn);
+    for (last, fits) in [(2, 2), (3, 1), (4, 1)] {
+        for _ in 0..fits {
+            let mut conn = H1::tls_from(local(last), stack.https, &host, &stack.tls()).await.unwrap();
+            assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
+            others.push(conn);
+        }
+        assert!(H1::tls_from(local(last), stack.https, &host, &stack.tls()).await.is_err(), "address {last}");
     }
-    assert!(H1::tls_from(local(5), stack.https, &host, &stack.tls()).await.is_err());
+    let mut fifth = H1::tls_from(local(5), stack.https, &host, &stack.tls()).await.unwrap();
+    assert_eq!(fifth.get(&host, "/").await.unwrap().status, 200);
     // A closed connection makes room for its address.
-    drop(others);
+    drop((others, fifth));
     open.pop();
     eventually("a connection slot to free up", Duration::from_secs(20), || async {
         match H1::tls_from(local(1), stack.https, &host, &stack.tls()).await {
@@ -435,7 +439,8 @@ async fn client_connections_are_capped_per_address_and_in_all() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn requests_in_flight_are_capped_per_address() {
-    // Room for 8 requests without a body: an address gets 4 alone, 2 once half is in use.
+    // Room for 8 requests without a body: an address gets 4 alone, another then a quarter of
+    // what is still free (1).
     let budget = (8 * oxarium_http_router::config::REQUEST_HEAD_COST).to_string();
     let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_REQUEST_BUDGET_BYTES", &budget)]).await;
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
