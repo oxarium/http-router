@@ -198,14 +198,17 @@ impl<S> H2Gate<S> {
                 self.taken -= amount;
                 self.slots.pop();
             }
-            if needed <= self.taken {
-                return true;
+            // One piece at a time, so that what is no longer needed goes back piece by piece.
+            while needed > self.taken {
+                match self.limit.take_or_wait(self.source, CHUNK as usize, &self.shared.wait, cx.waker()) {
+                    Some(slot) => {
+                        self.taken += CHUNK;
+                        self.slots.push(slot);
+                    }
+                    None => break,
+                }
             }
-            let ask = (needed - self.taken).next_multiple_of(CHUNK);
-            let ask = usize::try_from(ask).unwrap_or(usize::MAX);
-            if let Some(slot) = self.limit.take_or_wait(self.source, ask, &self.shared.wait, cx.waker()) {
-                self.taken += ask as u64;
-                self.slots.push(slot);
+            if needed <= self.taken {
                 return true;
             }
             // Delivered meanwhile? The waker is in place now: look once more.

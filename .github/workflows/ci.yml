@@ -165,11 +165,17 @@ jobs:
             half="$((rtt * 500))us"
             sudo tc qdisc replace dev v-nsc root netem delay "$half" limit 100000
             sudo ip netns exec nsc tc qdisc replace dev v-nsc-in root netem delay "$half" limit 100000
+            # head-4m: the head with HTTP/2 windows of 4 MiB, where the round trip is long.
+            sides="base head"
+            [ "$rtt" -ge 30 ] && sides="base head head-4m"
             for round in 1 2 3; do
-              for side in base head; do
+              for side in $sides; do
+                image=${side%-4m}
+                extra=()
+                [ "$side" = head-4m ] && extra=(--router-env OXARIUM_HTTP_ROUTER_H2_WINDOW_BYTES=4194304)
                 for scenario in download-speed upload-speed; do
-                  timeout 600 target/release/attack --image "oxarium-http-router:$side" --scenario "$scenario" \
-                    --memory-mb 128 --kernel-mb 91 --veth nsc,nsa,10.201.1.1,10.201.2.2 \
+                  timeout 600 target/release/attack --image "oxarium-http-router:$image" --scenario "$scenario" \
+                    --memory-mb 128 --kernel-mb 91 --veth nsc,nsa,10.201.1.1,10.201.2.2 "${extra[@]}" \
                     | grep '^attack' | sed "s/^/$side, $rtt ms, round $round: /" | tee -a veth.txt
                   # The app of that run (sudo cannot pass its kill on): every process in its namespace.
                   sudo ip netns pids nsa | xargs -r sudo kill
@@ -181,15 +187,15 @@ jobs:
           import collections, re, statistics
           runs = collections.defaultdict(list)
           for line in open("veth.txt"):
-              m = re.match(r"(base|head), (\d+) ms, round \d+: ", line)
+              m = re.match(r"(base|head|head-4m), (\d+) ms, round \d+: ", line)
               if not m:
                   continue
               for mode, mbs, cpu in re.findall(r"(h[12]-(?:down|up)) [\d.]+ MB, [\d.]+ s, ([\d.]+) MB/s, router CPU (\d+) ms", line):
                   runs[(int(m[2]), mode, m[1])].append((float(mbs), float(cpu)))
-          print(f"{'rtt':>4} {'transfer':<8} {'main MB/s':>10} {'head MB/s':>10} {'head/main':>9} {'main CPU':>9} {'head CPU':>9}")
+          print(f"{'rtt':>4} {'transfer':<8} {'main MB/s':>10} {'head MB/s':>10} {'head/main':>9} {'main CPU':>9} {'head CPU':>9} {'4 MiB MB/s':>10}")
           for rtt, mode in sorted({(k[0], k[1]) for k in runs}):
-              b, h = runs.get((rtt, mode, "base"), []), runs.get((rtt, mode, "head"), [])
+              b, h, w = (runs.get((rtt, mode, s), []) for s in ("base", "head", "head-4m"))
               med = lambda r, i: statistics.median(x[i] for x in r) if r else float("nan")
-              print(f"{rtt:>4} {mode:<8} {med(b, 0):>10.1f} {med(h, 0):>10.1f} {med(h, 0) / med(b, 0) * 100:>8.0f}% {med(b, 1):>7.0f}ms {med(h, 1):>7.0f}ms")
+              print(f"{rtt:>4} {mode:<8} {med(b, 0):>10.1f} {med(h, 0):>10.1f} {med(h, 0) / med(b, 0) * 100:>8.0f}% {med(b, 1):>7.0f}ms {med(h, 1):>7.0f}ms {med(w, 0):>10.1f}")
           PY
           { echo '```'; cat veth-medians.txt; echo; cat veth.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

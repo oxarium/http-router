@@ -83,6 +83,8 @@ struct Args {
     worker_threads: Option<String>,
     /// `--cpus`: the CPUs the router's container may use.
     cpus: Option<String>,
+    /// `--router-env NAME=VALUE`, repeatable: more of the router's settings.
+    router_env: Vec<(String, String)>,
 }
 
 /// `--veth CLIENT_NS,APP_NS,LISTEN_IP,APP_IP`.
@@ -138,6 +140,8 @@ fn args() -> Args {
             "stalled",
             "stalled-budget",
             "websockets",
+            "windows",
+            "beside",
         ]
         .map(str::to_owned)
         .to_vec(),
@@ -145,6 +149,7 @@ fn args() -> Args {
         veth: None,
         worker_threads: None,
         cpus: None,
+        router_env: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -159,6 +164,10 @@ fn args() -> Args {
             "--veth" => out.veth = Some(Veth::parse(&value)),
             "--worker-threads" => out.worker_threads = Some(value),
             "--cpus" => out.cpus = Some(value),
+            "--router-env" => {
+                let (k, v) = value.split_once('=').expect("--router-env NAME=VALUE");
+                out.router_env.push((k.to_owned(), v.to_owned()));
+            }
             other => panic!("unknown flag {other}"),
         }
     }
@@ -198,6 +207,11 @@ fn app() -> upstream::Handler {
                     }
                 });
                 Response::builder().header("content-type", "text/event-stream").body(body.boxed()).unwrap()
+            }
+            "/hold" => {
+                // Never reads the body.
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                upstream::text(200, "held")
             }
             "/slow" => {
                 let mut body = req.into_body();
@@ -365,6 +379,9 @@ impl Router {
         ];
         if let Some(n) = &args.worker_threads {
             env.push(("OXARIUM_HTTP_ROUTER_WORKER_THREADS", n.clone()));
+        }
+        for (k, v) in &args.router_env {
+            env.push((k.as_str(), v.clone()));
         }
         let container_mb = args.memory_mb + args.kernel_mb;
         let mut c = std::process::Command::new("docker");
@@ -699,6 +716,133 @@ async fn upload(https: SocketAddr, tls: TlsOptions, end: Instant) -> String {
         let _ = t.await;
     }
     format!("100 HTTP/2 connections × 10 uploads to an app reading 1 KiB/s: {}", tally.line())
+}
+
+/// One HTTP/2 upload on `conn` to `/hold` (an app that never reads): `size` bytes, then the body
+/// stays open until the end.
+async fn hold_upload(conn: H2, size: usize, end: Instant, tally: Tally) {
+    let (tx, body) = ChannelBody::new(4);
+    let req = H2::request(Method::POST, HOST, "/hold").body(body.boxed()).unwrap();
+    let mut sender = conn.handle();
+    let feed = tokio::spawn(async move {
+        let chunk = Bytes::from(vec![7u8; 16 << 10]);
+        for _ in 0..size.div_ceil(chunk.len()) {
+            if tx.send(chunk.clone()).await.is_err() {
+                return None;
+            }
+        }
+        Some(tx)
+    });
+    match tokio::time::timeout(left(end), sender.send_request(req)).await {
+        Ok(Ok(r)) => tally.add(format!("status {}", r.status().as_u16())),
+        Ok(Err(_)) => tally.add("stream ended"),
+        Err(_) => tally.add("held to the end"),
+    }
+    drop(feed);
+    drop(conn);
+}
+
+/// HTTP/2 connections from `addresses` until the router lets no more in, each opened while the
+/// router is calm.
+async fn open_all(addresses: &[IpAddr], https: SocketAddr, tls: &TlsOptions, most: usize) -> Vec<H2> {
+    let mut conns = Vec::new();
+    for &local in addresses {
+        let mut refused = 0;
+        while refused < 3 && conns.len() < most {
+            match H2::tls_from(local, https, HOST, tls).await {
+                Ok(c) => {
+                    refused = 0;
+                    conns.push(c);
+                }
+                Err(_) => refused += 1,
+            }
+        }
+    }
+    conns
+}
+
+/// As many HTTP/2 connections as four addresses are let in, opened while the router is calm
+/// (its windows are 1 MiB); then each sends 1 MiB of a body to an app that does not read it.
+async fn windows(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64) -> String {
+    let addresses: Vec<IpAddr> = (1..=4).map(|i| IpAddr::V4(Ipv4Addr::new(127, 0, 3, i))).collect();
+    let most = usize::try_from((memory_mb << 20) / 2 / CONNECTION_COST).unwrap_or(usize::MAX);
+    let conns = open_all(&addresses, https, &tls, most).await;
+    let opened = conns.len();
+    let tally = Tally::default();
+    let tasks: Vec<_> = conns.into_iter().map(|c| tokio::spawn(hold_upload(c, 1 << 20, end, tally.clone()))).collect();
+    for t in tasks {
+        let _ = t.await;
+    }
+    format!(
+        "{opened} HTTP/2 connections opened while calm, then 1 MiB each to an app that does not read: {}",
+        tally.line()
+    )
+}
+
+/// Six addresses hold all they can get with uploads nobody reads; a seventh uploads 5 MB on one
+/// connection to an app that reads, and loads pages on that connection beside it.
+async fn beside(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64) -> (String, bool) {
+    let addresses: Vec<IpAddr> = (1..=6).map(|i| IpAddr::V4(Ipv4Addr::new(127, 0, 4, i))).collect();
+    let most = usize::try_from((memory_mb << 20) / 2 / CONNECTION_COST).unwrap_or(usize::MAX);
+    let conns = open_all(&addresses, https, &tls, most).await;
+    let opened = conns.len();
+    let tally = Tally::default();
+    let holders: Vec<_> =
+        conns.into_iter().map(|c| tokio::spawn(hold_upload(c, 4 << 20, end, tally.clone()))).collect();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let seventh = IpAddr::V4(Ipv4Addr::new(127, 0, 4, 7));
+    let Ok(conn) = H2::tls_from(seventh, https, HOST, &tls).await else {
+        return ("the seventh address was not let in".to_owned(), false);
+    };
+    const SIZE: usize = 5_000_000;
+    let started = Instant::now();
+    let mut sender = conn.handle();
+    let upload = tokio::spawn(async move {
+        let req = H2::request(Method::POST, HOST, "/sink").body(RepeatBody::new(SIZE as u64).boxed()).unwrap();
+        let r = sender.send_request(req).await.map_err(|e| format!("upload: {e}"))?;
+        let status = r.status().as_u16();
+        let text = r.into_body().collect().await.map_err(|e| format!("upload answer: {e}"))?.to_bytes();
+        Ok::<_, String>((status, String::from_utf8_lossy(&text).into_owned(), started.elapsed()))
+    });
+    let mut pages = Vec::new();
+    let mut failed = 0;
+    while !upload.is_finished() && Instant::now() < end {
+        let t = Instant::now();
+        let mut s = conn.handle();
+        let req = H2::request(Method::GET, HOST, "/").body(client::no_body()).unwrap();
+        match tokio::time::timeout(PROBE_TIMEOUT, s.send_request(req)).await {
+            Ok(Ok(r)) if r.status() == 200 => pages.push(t.elapsed().as_secs_f64() * 1000.0),
+            _ => failed += 1,
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let up = match tokio::time::timeout(left(end), upload).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("the upload did not end".to_owned()),
+    };
+    for h in holders {
+        h.abort();
+    }
+    pages.sort_by(f64::total_cmp);
+    let page_line = format!(
+        "{} pages beside it, {failed} failed, p50 {:.0} ms, p99 {:.0} ms",
+        pages.len(),
+        percentile(&pages, 0.5),
+        percentile(&pages, 0.99)
+    );
+    match up {
+        Ok((200, n, took)) if n == SIZE.to_string() => (
+            format!(
+                "{opened} connections of six addresses hold uploads nobody reads ({}); a seventh uploaded 5 MB in {:.1} s, {page_line}",
+                tally.line(),
+                took.as_secs_f64()
+            ),
+            failed == 0 && !pages.is_empty(),
+        ),
+        Ok((status, n, _)) => (format!("the seventh's upload: status {status}, {n} bytes; {page_line}"), false),
+        Err(e) => (format!("the seventh's upload: {e}; {page_line}"), false),
+    }
 }
 
 /// 1 000 HTTP/1.1 uploads of a declared 10 MiB that send a byte a second.
@@ -1313,6 +1457,8 @@ async fn main() {
             "stalled" => (stalled(https, t, end).await, true),
             "websockets" => (websockets(&router, t, end, args.memory_mb).await, true),
             "stalled-budget" => (stalled_budget(&router, t, end, args.memory_mb).await, true),
+            "windows" => (windows(https, t.h2(), end, args.memory_mb).await, true),
+            "beside" => beside(https, t.h2(), end, args.memory_mb).await,
             "upload-speed" | "download-speed" if args.veth.is_some() => {
                 let v = args.veth.as_ref().unwrap();
                 let modes = if name == "upload-speed" { ["h1-up", "h2-up"] } else { ["h1-down", "h2-down"] };

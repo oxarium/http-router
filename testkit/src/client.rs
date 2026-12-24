@@ -219,7 +219,26 @@ impl Drop for H2 {
 
 impl H2 {
     pub async fn tls(addr: SocketAddr, server_name: &str, options: &TlsOptions) -> io::Result<Self> {
-        let stream = tls_connect(addr, server_name, &options.clone().h2()).await?;
+        Self::tls_with(None, addr, server_name, options).await
+    }
+
+    /// [`Self::tls`] from a chosen local address.
+    pub async fn tls_from(
+        local: IpAddr,
+        addr: SocketAddr,
+        server_name: &str,
+        options: &TlsOptions,
+    ) -> io::Result<Self> {
+        Self::tls_with(Some(local), addr, server_name, options).await
+    }
+
+    async fn tls_with(
+        local: Option<IpAddr>,
+        addr: SocketAddr,
+        server_name: &str,
+        options: &TlsOptions,
+    ) -> io::Result<Self> {
+        let stream = tls_connect_from(local, addr, server_name, &options.clone().h2()).await?;
         if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
             return Err(io::Error::other("the server did not select h2"));
         }
