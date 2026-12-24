@@ -260,3 +260,48 @@ async fn cookies_for_the_apps_domain_are_dropped() {
     // Nothing of the cookies in the router's log.
     assert!(!crate::harness::logs().contains("wide=1"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_registry_is_served_under_the_consoles_host_only() {
+    let stack = Stack::start(&[]).await;
+    let (console, registry, web) = (
+        Upstream::start(echo("console")).await,
+        Upstream::start(echo("registry")).await,
+        Upstream::start(echo("web")).await,
+    );
+    let host = "console.registry-test.example.test";
+    let cert = stack.sites.site(&[host]);
+    let app = app_host("pusher");
+    stack
+        .update(|r| {
+            r.certificate(CertSpec::new("console", &[host], &cert));
+            r.service(
+                ServiceSpec::platform("console", "console").upstream(UpstreamSpec::running("cp-1", console.addr)),
+            );
+            r.service(
+                ServiceSpec::platform("registry", "registry").upstream(UpstreamSpec::running("reg-1", registry.addr)),
+            );
+            r.service(ServiceSpec::new("web", "env-a", "web").upstream(UpstreamSpec::running("web-1", web.addr)));
+            r.host(host, "console", Some("console"));
+            r.path(host, "/v2", "registry");
+            r.host(&app, "web", Some("wild"));
+            r.path(&app, "/v2", "registry");
+        })
+        .await;
+
+    let mut conn = stack.h1(host).await;
+    for (path, name) in [("/v2/", "registry"), ("/v2/acme/web/manifests/latest", "registry"), ("/v1/me", "console")] {
+        let v = conn.get(host, path).await.unwrap().json();
+        assert_eq!(v["name"], name, "{path}");
+        assert_eq!(v["path"], path);
+    }
+    let v = conn.get(host, "/v2/").await.unwrap().json();
+    assert_eq!(v["headers"]["x-forwarded-prefix"][0], "/v2");
+    // An app's host cannot put the registry under its name: its own service answers.
+    let mut conn = stack.h1(&app).await;
+    assert_eq!(conn.get(&app, "/v2/").await.unwrap().json()["name"], "web");
+    assert!(
+        crate::harness::logs().contains(&format!("host {app}: path route to a platform service on a tenant host")),
+        "the skipped entry is logged"
+    );
+}

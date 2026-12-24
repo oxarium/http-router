@@ -75,6 +75,12 @@ pub enum Platform {
     Auth,
     /// The dashboard and API on a single server (`self-host.md`).
     Console,
+    /// The image registry of a single server, under the console's host at `/v2/`
+    /// (`self-host.md` "The registry on the server").
+    Registry,
+    /// The data API of the projects' databases, under their API hosts at `/rest/v1`
+    /// (`fleet-protocol.md`).
+    Data,
 }
 
 pub struct Service {
@@ -505,6 +511,8 @@ fn parse_service(
         None => None,
         Some("auth") => Some(Platform::Auth),
         Some("console") => Some(Platform::Console),
+        Some("registry") => Some(Platform::Registry),
+        Some("data") => Some(Platform::Data),
         // A platform service this version does not know must not route.
         Some(_) => return Err(err("unknown platform")),
     };
@@ -668,6 +676,7 @@ pub fn parse_snapshot(
         let service = h.service_id.as_deref().and_then(|id| snapshot.services.get(id)).cloned();
         let certificate =
             h.certificate_id.as_deref().and_then(|id| snapshot.certificates.get(id)).map(|c| c.key.clone());
+        let host_is_platform = service.as_ref().is_some_and(|s| s.platform.is_some());
         let mut paths: Vec<PathRoute> = Vec::with_capacity(h.paths.len());
         for p in h.paths {
             let header = match HeaderValue::from_str(&p.prefix) {
@@ -682,9 +691,10 @@ pub fn parse_snapshot(
                 continue;
             }
             let service = snapshot.services.get(p.service_id.as_str()).cloned();
-            // Only tenant services are mounted under a path.
-            if service.as_ref().is_some_and(|s| s.platform.is_some()) {
-                skipped.push(format!("host {hostname}: path route to a platform service"));
+            // A platform service is mounted only on a host whose own service is one too (the
+            // console's host, a project's API host): no app can put one under its hostname.
+            if service.as_ref().is_some_and(|s| s.platform.is_some()) && !host_is_platform {
+                skipped.push(format!("host {hostname}: path route to a platform service on a tenant host"));
                 continue;
             }
             paths.push(PathRoute { prefix: p.prefix.into(), header, service });
@@ -997,6 +1007,60 @@ mod tests {
         assert!(!s.services["web"].state.is_platform());
         assert_eq!(s.hosts["acme.auth.example.com"].route("/x").0.map(|s| &*s.id), Some("auth"));
         assert_eq!(s.hosts["web.apps.example.com"].route("/auth").0.map(|s| &*s.id), Some("web"));
+    }
+
+    #[test]
+    fn a_platform_service_is_mounted_only_on_a_platform_host() {
+        let up = serde_json::json!([ { "address": "10.90.0.1", "port": 5050, "state": "running", "wake_url": null } ]);
+        let (s, skipped) = parse(serde_json::json!({
+            "generation": 1,
+            "services": [
+                { "id": "console", "platform": "console", "status": "active", "upstreams": up },
+                { "id": "registry", "platform": "registry", "status": "active", "upstreams": up,
+                  "limits": { "max_body_bytes": 1_099_511_627_776_u64 } },
+                { "id": "data", "platform": "data", "status": "active", "upstreams": up },
+                { "id": "auth", "platform": "auth", "status": "active", "upstreams": up },
+                { "id": "web", "environment_id": "e", "status": "active", "port": 80 }
+            ],
+            "hosts": [
+                { "hostname": "console.example.com", "service_id": "console",
+                  "paths": [ { "prefix": "/v2", "service_id": "registry" },
+                             { "prefix": "/docs", "service_id": "web" } ] },
+                { "hostname": "p4k9x2m7qa.apps.example.com", "service_id": "auth",
+                  "paths": [ { "prefix": "/rest/v1", "service_id": "data" } ] },
+                { "hostname": "web.apps.example.com", "service_id": "web",
+                  "paths": [ { "prefix": "/v2", "service_id": "registry" },
+                             { "prefix": "/rest/v1", "service_id": "data" },
+                             { "prefix": "/api", "service_id": "web" } ] },
+                { "hostname": "gone.apps.example.com", "service_id": "missing",
+                  "paths": [ { "prefix": "/v2", "service_id": "registry" } ] }
+            ]
+        }));
+        let on = |host: &str, path: &str| s.hosts[host].route(path).0.map(|s| s.id.to_string());
+        // The console's host: /v2 to the registry, the rest to the console.
+        assert_eq!(s.services["registry"].platform, Some(Platform::Registry));
+        assert_eq!(s.services["registry"].limits.max_body_bytes, Some(1 << 40));
+        assert_eq!(on("console.example.com", "/v2/"), Some("registry".into()));
+        assert_eq!(on("console.example.com", "/v2/acme/web/blobs/uploads/x"), Some("registry".into()));
+        assert_eq!(on("console.example.com", "/v1/me"), Some("console".into()));
+        // A project's API host: /rest/v1 to data, the rest to auth.
+        assert_eq!(s.services["data"].platform, Some(Platform::Data));
+        assert_eq!(on("p4k9x2m7qa.apps.example.com", "/rest/v1/todos"), Some("data".into()));
+        assert_eq!(on("p4k9x2m7qa.apps.example.com", "/auth/v1/token"), Some("auth".into()));
+        // An app's host: platform mounts skipped, each with the message; its own mounts stay.
+        let tenant: Vec<&String> =
+            skipped.0.iter().filter(|m| m.ends_with("path route to a platform service on a tenant host")).collect();
+        assert_eq!(tenant.len(), 3, "{skipped:?}");
+        assert!(tenant.iter().filter(|m| m.starts_with("host web.apps.example.com:")).count() == 2);
+        assert_eq!(on("web.apps.example.com", "/v2/x"), Some("web".into()));
+        assert_eq!(on("web.apps.example.com", "/rest/v1/todos"), Some("web".into()));
+        assert_eq!(s.hosts["web.apps.example.com"].route("/api").1.map(|r| &*r.prefix), Some("/api"));
+        // A host whose own service is not in the snapshot is no platform host.
+        assert!(s.hosts["gone.apps.example.com"].paths.is_empty());
+        // A platform host with a tenant mount: served by the tenant, as before the rule (the
+        // control plane never sends one; the rule is about who may name a platform service).
+        assert_eq!(on("console.example.com", "/docs/x"), Some("web".into()));
+        assert_eq!(skipped.0.len(), 3, "{skipped:?}");
     }
 
     #[test]

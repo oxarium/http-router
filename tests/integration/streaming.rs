@@ -9,7 +9,7 @@ use bytes::Bytes;
 use http::{Method, Response};
 use http_body_util::BodyExt;
 use oxarium_http_router_testkit::client::{self, H1, H2};
-use oxarium_http_router_testkit::routes::{ServiceSpec, UpstreamSpec};
+use oxarium_http_router_testkit::routes::{CertSpec, ServiceSpec, UpstreamSpec};
 use oxarium_http_router_testkit::upstream::{
     self, ChannelBody, RepeatBody, Upstream, echo, handler, ws_accept, ws_echo, ws_frame, ws_read_frame,
 };
@@ -421,4 +421,116 @@ async fn uploads_answered_early_hold_no_budget_on_connections_kept_open() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(stack.router.requests.used(), 0, "shares held by {} connections kept open", conns.len());
+}
+
+/// The console's host with the registry mounted at `/v2` (self-host.md), its limits as the
+/// control plane sends them, and `head_timeout_s`.
+async fn console_with_registry(stack: &Stack, registry: &Upstream, head_timeout_s: u64) -> String {
+    let host = format!("console.{}.example.test", registry.addr.port());
+    let cert = stack.sites.site(&[&host]);
+    stack
+        .update(|r| {
+            r.certificate(CertSpec::new("console", &[&host], &cert));
+            r.service(
+                ServiceSpec::platform("console", "console").upstream(UpstreamSpec::running("cp-1", registry.addr)),
+            );
+            let mut service =
+                ServiceSpec::platform("registry", "registry").upstream(UpstreamSpec::running("reg-1", registry.addr));
+            service.max_body_bytes = Some(1 << 40);
+            service.response_head_timeout_s = Some(head_timeout_s);
+            r.service(service);
+            r.host(&host, "console", Some("console"));
+            r.path(&host, "/v2", "registry");
+        })
+        .await;
+    host
+}
+
+/// A layer pushed to the registry of a self-hosted server: 300 MiB in one chunked `PATCH`,
+/// under a body limit of 1 TiB, passes whole and is never kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registry_push_passes_whole_and_is_never_kept() {
+    const SIZE: u64 = 300 << 20;
+    let stack = Stack::start(&[]).await;
+    let registry = Upstream::start(handler(|req| async move {
+        let mut body = req.into_body();
+        let mut total = 0u64;
+        while let Some(Ok(frame)) = body.frame().await {
+            total += frame.data_ref().map_or(0, |d| d.len() as u64);
+        }
+        upstream::text(202, &total.to_string())
+    }))
+    .await;
+    let host = console_with_registry(&stack, &registry, 60).await;
+
+    let before = rss_without_logs();
+    let (peak, sampler) = watch_rss();
+    let mut conn = stack.h1(&host).await;
+    let (tx, body) = ChannelBody::new(2);
+    let feeder = tokio::spawn(async move {
+        let chunk = Bytes::from(vec![7u8; 64 * 1024]);
+        for _ in 0..(SIZE / (64 * 1024)) {
+            tx.send(chunk.clone()).await.unwrap();
+        }
+    });
+    let req = client::request(Method::PATCH, &host, "/v2/acme/web/blobs/uploads/0193").body(body.boxed()).unwrap();
+    let r = conn.send(req).await.unwrap();
+    feeder.await.unwrap();
+    sampler.abort();
+    assert_eq!(r.status, 202);
+    assert_eq!(r.text(), SIZE.to_string());
+    let grown = peak.load(Ordering::Relaxed).saturating_sub(before);
+    // 900 MiB went through this process (client, router and registry together).
+    assert!(grown < 96 << 20, "memory grew by {} MiB during the push", grown >> 20);
+}
+
+/// The clock for the response head starts when the upload has been passed on, not when it
+/// started: a push that takes longer than the timeout is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_response_head_timeout_counts_from_the_end_of_the_upload() {
+    let stack = Stack::start(&[]).await;
+    let registry = Upstream::start(handler(|req| async move {
+        let slow = req.uri().path().ends_with("/slow");
+        let mut body = req.into_body();
+        let mut total = 0u64;
+        while let Some(Ok(frame)) = body.frame().await {
+            total += frame.data_ref().map_or(0, |d| d.len() as u64);
+        }
+        if slow {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        upstream::text(201, &total.to_string())
+    }))
+    .await;
+    let host = console_with_registry(&stack, &registry, 1).await;
+    let mut conn = stack.h1(&host).await;
+    // Three seconds of upload, three times the head timeout.
+    let upload = |path: &'static str| {
+        let (tx, body) = ChannelBody::new(1);
+        let feeder = tokio::spawn(async move {
+            let chunk = Bytes::from(vec![7u8; 64 * 1024]);
+            for _ in 0..30 {
+                tx.send(chunk.clone()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Instant::now()
+        });
+        (client::request(Method::PATCH, &host, path).body(body.boxed()).unwrap(), feeder)
+    };
+    let started = Instant::now();
+    let (req, feeder) = upload("/v2/acme/web/blobs/uploads/a");
+    let r = conn.send(req).await.unwrap();
+    feeder.await.unwrap();
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert_eq!(r.text(), (30 * 64 * 1024).to_string());
+    assert!(started.elapsed() >= Duration::from_millis(2900));
+    // An answer that does not come after the upload still times out, a second after its end.
+    let (req, feeder) = upload("/v2/acme/web/blobs/uploads/slow");
+    let r = conn.send(req).await.unwrap();
+    let answered = Instant::now();
+    let ended = feeder.await.unwrap();
+    assert_eq!(r.status, 504);
+    assert_eq!(r.header("x-oxarium-error"), Some("upstream_timeout"));
+    let after = answered.duration_since(ended);
+    assert!(after >= Duration::from_millis(900) && after < Duration::from_secs(10), "{after:?}");
 }
