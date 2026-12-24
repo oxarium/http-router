@@ -145,6 +145,13 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
     let cost = REQUEST_HEAD_COST + body_cost;
     let request = match router.requests.take(source, cost) {
         Some(slot) => slot,
+        // An HTTP/2 request with a body does not wait: h2 would go on taking its body up to the
+        // stream's window, and what the gate cannot count would stay in the kernel.
+        None if conn.h2.is_some() && !body.is_end_stream() => {
+            service.state.counters.shed.fetch_add(1, Ordering::Relaxed);
+            router.overloaded.fetch_add(1, Ordering::Relaxed);
+            return refuse(Reason::Overloaded);
+        }
         None => match wait_in_line(router, source, cost, &parts).await {
             Some(slot) => slot,
             None => {
@@ -395,7 +402,8 @@ enum SendError {
 /// refused: in the order they came, the first whose address may take its share again, at most
 /// [`LINE_WAIT`]. Only one with a head of at most [`LINE_PLACE`] waits, and the line holds a
 /// thirty-second of the limit at that much each, shared by address as the budget is. Its body
-/// is not read meanwhile. `None`: refused.
+/// is not read meanwhile (HTTP/1.1; an HTTP/2 request waits only without a body). `None`:
+/// refused.
 async fn wait_in_line(
     router: &Router,
     source: Option<Source>,
