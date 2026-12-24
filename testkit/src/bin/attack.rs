@@ -200,6 +200,8 @@ fn app() -> upstream::Handler {
                 upstream::text(200, "ok")
             }
             "/big" => Response::new(RepeatBody::new(1 << 30).boxed()),
+            // An app that closes after every answer (HTTP/1.0 servers, `Connection: close`).
+            "/close" => Response::builder().header("connection", "close").body(upstream::full("ok")).unwrap(),
             p if p.starts_with("/bytes/") => {
                 let n = p["/bytes/".len()..].parse().unwrap_or(0);
                 Response::builder().header("content-length", n).body(RepeatBody::new(n).boxed()).unwrap()
@@ -1030,11 +1032,13 @@ async fn request_speed(
     let cpu = || router.cgroup().map_or(0, |d| cpu_usec(&d));
     let mut clean = true;
     // The warm-up: connections to the app, the router's allocator, its CPU caches.
-    let loads: [(&str, &str, &[u32]); 6] = [
+    let loads: [(&str, &str, &[u32]); 7] = [
         ("small", "/", &[10, 60, 600]),
         ("wait", "/wait", &[10, 60, 600]),
         ("64-kib", "/bytes/65536", &[60]),
         ("new-connections", "/", &[10, 60, 300]),
+        // Each answer ends the app's connection: the router opens one for every request.
+        ("app-closes", "/close", &[10, 60, 600]),
         ("http2", "/", &[10, 60, 600]),
         // Small messages on open tunnels, each answered by the app (a chat, a game).
         ("websocket", "/ws-echo", &[60, 600]),
