@@ -219,9 +219,11 @@ impl Body for UpBody {
                     // Trailers are not forwarded (the `Trailer` header is
                     // hop-by-hop and HTTP/1.1 upstreams rarely read them).
                     let Ok(data) = frame.into_data() else { continue };
-                    if let Some(h2) = &this.h2 {
-                        h2.delivered(data.len());
-                    }
+                    // Counted as delivered once the app's connection has written it.
+                    let data = match &this.h2 {
+                        Some(h2) => crate::h2gate::until_written(data, h2.clone()),
+                        None => data,
+                    };
                     let len = data.len() as u64;
                     if len > this.remaining {
                         this.inner = None;

@@ -152,7 +152,7 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
         router.register_gate(&shared);
         let info = Arc::new(ConnInfo { peer, listener, h2: Some(shared.clone()) });
         let source = source_of(&router, peer);
-        let gate = H2Gate::new(tls, shared.clone(), router.requests.clone(), source, config.h2_window);
+        let gate = H2Gate::new(tls, shared.clone(), router.requests.clone(), source);
         let io = TokioIo::new(IdleStream::new(gate, config.idle_stream_timeout));
         tokio::select! {
             () = serve_h2(router.clone(), io, info) => {}

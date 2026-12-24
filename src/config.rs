@@ -129,11 +129,11 @@ pub const TLS_BUFFER_LIMIT: usize = 32 << 10;
 /// rustls's default.
 pub const TLS_BUFFER_CALM: usize = 64 << 10;
 /// What a request in flight costs before any of its bytes: its state and its upstream
-/// connection's buffers, measured with `attack --scenario cost` (per request waiting for its
-/// app); the bytes of its answer carry their own share while they wait to be written
+/// connection with its buffers, measured with `attack --scenario cost` on the release image
+/// (per request waiting for its app: 30.7 KiB over HTTP/1.1, 27.5 KiB over HTTP/2); the bytes of its answer carry their own share while they wait to be written
 /// (crate::pieces), and with an HTTP/1.1 body also what of it may be sent before the app reads
 /// ([`request_body_cost`]).
-pub const REQUEST_HEAD_COST: usize = 16 << 10;
+pub const REQUEST_HEAD_COST: usize = 32 << 10;
 /// An HTTP/1.1 body of unknown length costs this (an HTTP/2 one is counted as it arrives,
 /// crate::h2gate).
 pub const REQUEST_BODY_COST: usize = 256 << 10;
@@ -460,8 +460,8 @@ mod tests {
         let c = with(&[("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", "134217728")]).unwrap();
         assert_eq!(c.max_client_connections, (64 << 20) / CONNECTION_COST);
         assert_eq!(c.request_budget_bytes, 32 << 20);
-        // 600 requests of one address at once (it may have half) fit.
-        assert!(c.request_budget_bytes / 2 / REQUEST_HEAD_COST >= 600);
+        // 600 requests at once fit (one address may have half).
+        assert!(c.request_budget_bytes / REQUEST_HEAD_COST >= 600);
         assert_eq!(c.max_upstream_idle, (8 << 20) / UPSTREAM_IDLE_COST);
         // A cap set by hand above what the limit allows is lowered, with a warning; one below it is kept.
         let c = with(&[

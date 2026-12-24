@@ -11,17 +11,14 @@
 //!   connection: with no share left, the next `poll_read` answers `Pending` and is woken when a
 //!   share is free or when the router has taken bytes out of the connection. What the router
 //!   does not read stays with the client.
-//! * It is given back when the router's service has polled it out of `Incoming` (*delivered*,
-//!   [`H2Shared::delivered`]), or, for data h2 throws away (a stream the client or the app
-//!   ended early), when h2 gives the connection's credit back: the WINDOW_UPDATE frames of
-//!   stream 0 that the router writes, less the one that raises the window from 65 535 to its
-//!   size at the start. Whichever of the two says more counts; both say at most what was really
-//!   given back, so what is counted as held is never less than what h2 holds.
-//! * h2 gives a connection's credit back only once half of its window is free again, so the
-//!   streams that are open are followed on the wire too (opened by the client's HEADERS with a
+//! * It is given back when the app's connection has written it and dropped it (*delivered*,
+//!   [`until_written`]; hyper keeps up to 16 pieces queued for an upstream, which stay counted).
+//! * What h2 throws away (a stream the client or the app ended early) is given back when the
+//!   connection has no stream open, followed on the wire (opened by the client's HEADERS with a
 //!   new id, closed when both sides have ended them or either has reset one): with none open, h2
 //!   holds nothing of the client's and everything is given back at once. A stream is on the wire
-//!   before its first DATA byte, so no data can be held while none is open.
+//!   before its first DATA byte, so no data can be held while none is open; a connection with a
+//!   second upload open stays counted too high until that one ends.
 //!
 //! A gated connection does not get its own WINDOW_UPDATE frames read either, so its downloads
 //! may pause too: only while the budget is full, and only for a connection that is itself
@@ -35,6 +32,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
+use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::limits::{Limit, Slot, Source, Waiting};
@@ -46,8 +44,6 @@ pub const FREE: u64 = 16 << 10;
 pub const CHUNK: u64 = 64 << 10;
 /// What a client sends before its first frame.
 const PREFACE: usize = 24;
-/// The connection window every HTTP/2 connection starts with (RFC 9113 6.9.2).
-const INITIAL_WINDOW: u64 = 65_535;
 
 /// What a connection's service and the pressure watcher share with its gate.
 #[derive(Default)]
@@ -238,6 +234,33 @@ impl Streams {
     }
 }
 
+/// A piece of an upload that counts as delivered when it is dropped: once the app's connection
+/// has written it (hyper keeps up to 16 pieces queued for it), not when it left `Incoming`.
+struct Held {
+    data: Bytes,
+    shared: Arc<H2Shared>,
+}
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.shared.delivered(self.data.len());
+    }
+}
+
+/// `data`, counted as delivered when it is dropped.
+pub fn until_written(data: Bytes, shared: Arc<H2Shared>) -> Bytes {
+    if data.is_empty() {
+        return data;
+    }
+    Bytes::from_owner(Held { data, shared })
+}
+
 /// A client's HTTP/2 stream with what it sends counted and bounded.
 pub struct H2Gate<S> {
     inner: S,
@@ -247,9 +270,6 @@ pub struct H2Gate<S> {
     /// What was received when no stream was open: given back, h2 holds none of it.
     idle_mark: u64,
     received: u64,
-    window_given: u64,
-    /// The first connection WINDOW_UPDATE raises the window to its size; it gives nothing back.
-    window_raise: u64,
     shared: Arc<H2Shared>,
     limit: Arc<Limit>,
     source: Option<Source>,
@@ -258,14 +278,7 @@ pub struct H2Gate<S> {
 }
 
 impl<S> H2Gate<S> {
-    /// `connection_window`: the window the router announces for the connection.
-    pub fn new(
-        inner: S,
-        shared: Arc<H2Shared>,
-        limit: Arc<Limit>,
-        source: Option<Source>,
-        connection_window: u32,
-    ) -> Self {
+    pub fn new(inner: S, shared: Arc<H2Shared>, limit: Arc<Limit>, source: Option<Source>) -> Self {
         Self {
             inner,
             reads: Frames::new(PREFACE),
@@ -273,8 +286,6 @@ impl<S> H2Gate<S> {
             streams: Streams::default(),
             idle_mark: 0,
             received: 0,
-            window_given: 0,
-            window_raise: u64::from(connection_window).saturating_sub(INITIAL_WINDOW),
             shared,
             limit,
             source,
@@ -289,7 +300,7 @@ impl<S> H2Gate<S> {
             self.idle_mark = self.received;
         }
         let delivered = self.shared.delivered.load(Ordering::Acquire);
-        let given_back = delivered.max(self.window_given.saturating_sub(self.window_raise)).max(self.idle_mark);
+        let given_back = delivered.max(self.idle_mark);
         self.received.saturating_sub(given_back).saturating_sub(FREE)
     }
 
@@ -366,7 +377,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2Gate<S> {
         let this = &mut *self;
         let n = ready!(Pin::new(&mut this.inner).poll_write(cx, buf))?;
         let streams = &mut this.streams;
-        this.window_given += this.writes.feed(&buf[..n], &mut |k, f, id| streams.router_sent(k, f, id)).window;
+        this.writes.feed(&buf[..n], &mut |k, f, id| streams.router_sent(k, f, id));
         if n > 0 {
             this.wrote();
         }
@@ -387,13 +398,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2Gate<S> {
             }
             let k = left.min(b.len());
             let streams = &mut this.streams;
-            this.window_given += this.writes.feed(&b[..k], &mut |k, f, id| streams.router_sent(k, f, id)).window;
+            this.writes.feed(&b[..k], &mut |k, f, id| streams.router_sent(k, f, id));
             left -= k;
         }
         if n > 0 {
             this.wrote();
         }
         Poll::Ready(Ok(n))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -447,7 +462,7 @@ mod tests {
     fn what_is_held_is_taken_from_the_budget_beyond_the_free_part() {
         let limit = Limit::new(1 << 20);
         let shared = Arc::new(H2Shared::default());
-        let mut gate = H2Gate::new((), shared.clone(), limit.clone(), None, 1 << 20);
+        let mut gate = H2Gate::new((), shared.clone(), limit.clone(), None);
         let waker = std::task::Waker::noop();
         let cx = Context::from_waker(waker);
         gate.streams.client_sent(HEADERS, 0, 1);
@@ -460,11 +475,15 @@ mod tests {
         shared.delivered(10);
         assert!(gate.settle(&cx));
         assert_eq!(limit.used(), 0);
-        // The credit h2 gives back counts, less the raise to the window's size.
+        // Delivered is what the app's connection has written: what hyper keeps queued for it
+        // stays counted.
         gate.received = FREE + 3 * CHUNK;
         assert!(gate.settle(&cx));
         assert_eq!(limit.used(), 3 * CHUNK as usize);
-        gate.window_given = (1 << 20) - INITIAL_WINDOW + 2 * CHUNK;
+        let piece = until_written(Bytes::from(vec![0u8; 2 * CHUNK as usize]), shared.clone());
+        assert!(gate.settle(&cx));
+        assert_eq!(limit.used(), 3 * CHUNK as usize, "queued, not yet written");
+        drop(piece);
         assert!(gate.settle(&cx));
         assert_eq!(limit.used(), CHUNK as usize);
     }
@@ -494,7 +513,7 @@ mod tests {
     fn a_connection_without_open_streams_holds_nothing() {
         let limit = Limit::new(1 << 20);
         let shared = Arc::new(H2Shared::default());
-        let mut gate = H2Gate::new((), shared, limit.clone(), None, 1 << 20);
+        let mut gate = H2Gate::new((), shared, limit.clone(), None);
         let cx = Context::from_waker(std::task::Waker::noop());
         gate.streams.client_sent(HEADERS, 0, 1);
         gate.received = FREE + (512 << 10);
@@ -516,7 +535,7 @@ mod tests {
         let limit = Limit::new(CHUNK as usize);
         let other = limit.take(None, CHUNK as usize).unwrap();
         let shared = Arc::new(H2Shared::default());
-        let mut gate = H2Gate::new((), shared.clone(), limit.clone(), None, 1 << 20);
+        let mut gate = H2Gate::new((), shared.clone(), limit.clone(), None);
         let waker = std::task::Waker::noop();
         let cx = Context::from_waker(waker);
         gate.streams.client_sent(HEADERS, 0, 1);
