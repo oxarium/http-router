@@ -117,7 +117,8 @@ async fn app_response_heads_up_to_64_kib_pass() {
         Upstream::start(handler(move |req| {
             let body = body.clone();
             async move {
-                let cookies = if req.uri().path() == "/huge" { 18 } else { 10 };
+                // compute.md "Limits": up to 64 KiB always passes, over 128 KiB never.
+                let cookies = if req.uri().path() == "/huge" { 34 } else { 10 };
                 let mut r = http::Response::builder().status(200);
                 for i in 0..cookies {
                     r = r.header("set-cookie", format!("session.{i}={}; Path=/", "c".repeat(4000)));
@@ -133,7 +134,7 @@ async fn app_response_heads_up_to_64_kib_pass() {
     assert_eq!(r.status, 200);
     assert_eq!(r.headers.get_all("set-cookie").iter().count(), 10, "40 KiB of cookies");
     assert_eq!(r.body, body, "the body after a head of several reads");
-    // Over 64 KiB: the app's answer is refused.
+    // Over 128 KiB (34 cookies of 4 KiB): the app's answer is refused.
     let mut conn = stack.h1(&host).await;
     assert_eq!(conn.get(&host, "/huge").await.unwrap().status, 502);
 }
