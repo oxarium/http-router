@@ -132,10 +132,11 @@ pub const TLS_BUFFER_LIMIT: usize = 32 << 10;
 pub const TLS_BUFFER_CALM: usize = 64 << 10;
 /// What a request in flight costs before any of its bytes: its state and its upstream
 /// connection with its buffers, measured with `attack --scenario cost` on the release image
-/// (per request waiting for its app: 30.7 KiB over HTTP/1.1, 27.5 KiB over HTTP/2); the bytes of its answer carry their own share while they wait to be written
+/// (per request waiting for its app, its body boxed: 21.2 KiB over HTTP/1.1, 22.9 KiB over
+/// HTTP/2); the bytes of its answer carry their own share while they wait to be written
 /// (crate::pieces), and with an HTTP/1.1 body also what of it may be sent before the app reads
 /// ([`request_body_cost`]).
-pub const REQUEST_HEAD_COST: usize = 32 << 10;
+pub const REQUEST_HEAD_COST: usize = 26 << 10;
 /// A request over its address's share waits in line for it, at most this long, then `503`
 /// (crate::proxy); only one whose head is at most [`LINE_PLACE`] waits, counted at that much.
 pub const LINE_WAIT: Duration = Duration::from_secs(2);
@@ -467,8 +468,8 @@ mod tests {
         let c = with(&[("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", "134217728")]).unwrap();
         assert_eq!(c.max_client_connections, (64 << 20) / CONNECTION_COST);
         assert_eq!(c.request_budget_bytes, 32 << 20);
-        // 600 requests at once fit (one address may have half).
-        assert!(c.request_budget_bytes / REQUEST_HEAD_COST >= 600);
+        // 600 requests at once of one address fit (it may have half), without the line.
+        assert!(c.request_budget_bytes / REQUEST_HEAD_COST / 2 >= 600);
         assert_eq!(c.max_upstream_idle, (8 << 20) / UPSTREAM_IDLE_COST);
         // A cap set by hand above what the limit allows is lowered, with a warning; one below it is kept.
         let c = with(&[
