@@ -280,10 +280,12 @@ impl Track {
     }
 
     /// An upgraded connection (a WebSocket) is a connection now, no longer a request in flight:
-    /// its share goes back (the tunnel takes its own while it moves data, crate::relay). The
-    /// source it was counted for.
-    pub fn release_request(&mut self) -> Option<Source> {
-        self.request.take().and_then(|slot| slot.source())
+    /// its share goes over to the tunnel, shrunk to what a tunnel can hold (crate::relay), for
+    /// as long as the tunnel lives.
+    pub fn release_request(&mut self) -> Option<Slot> {
+        let mut slot = self.request.take()?;
+        slot.shrink(crate::relay::TUNNEL_COST);
+        Some(slot)
     }
 
     pub fn state(&self) -> &Arc<ServiceState> {

@@ -223,6 +223,31 @@ impl Slot {
     pub fn amount(&self) -> usize {
         self.amount
     }
+
+    /// Counts `to` from now on, no more than now; what it gave back wakes who then fits.
+    pub fn shrink(&mut self, to: usize) {
+        if to >= self.amount {
+            return;
+        }
+        let less = self.amount - to;
+        self.amount = to;
+        let wake = {
+            let mut used = self.limit.used.lock().unwrap_or_else(PoisonError::into_inner);
+            used.all -= less;
+            if let Some(source) = self.source
+                && let Some(n) = used.by_source.get_mut(&source)
+            {
+                *n -= less;
+                if *n == 0 {
+                    used.by_source.remove(&source);
+                }
+            }
+            next_in_line(&self.limit, &mut used)
+        };
+        for w in wake {
+            w.wake();
+        }
+    }
 }
 
 impl Drop for Slot {
@@ -314,6 +339,19 @@ mod tests {
         drop(first.take());
         let amount = tokio::time::timeout(std::time::Duration::from_secs(1), second).await.unwrap().unwrap();
         assert_eq!(amount, 100);
+    }
+
+    #[test]
+    fn a_shrunk_slot_gives_back_the_rest_at_once_and_its_own_at_its_end() {
+        let limit = Limit::new(100);
+        let mut slot = limit.take(Some(Source::of(ip("192.0.2.1"))), 50).unwrap();
+        slot.shrink(20);
+        assert_eq!(limit.used(), 20);
+        slot.shrink(30);
+        assert_eq!(limit.used(), 20, "never larger");
+        drop(slot);
+        assert_eq!(limit.used(), 0);
+        assert!(limit.used.lock().unwrap().by_source.is_empty());
     }
 
     #[tokio::test]
