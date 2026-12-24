@@ -65,11 +65,15 @@ pub async fn run(router: Arc<Router>, listener: TcpListener, kind: Kind) {
             tracing::debug!(%peer, "connection refused: too many client connections (of this address or all)");
             continue;
         };
+        // The watcher looks while there are connections (crate::pressure).
+        router.pressure.wake();
+        let tight = router.pressure.tight();
         let _ = stream.set_nodelay(true);
-        // What the kernel keeps unsent for a client: without it the send buffer of a client that
-        // read fast and then stopped grows to tcp_wmem's 4 MiB, charged to the router's container
-        // where no budget sees it. What is under way is not bounded by it.
-        if let Err(error) = socket2::SockRef::from(&stream).set_tcp_notsent_lowat(CLIENT_NOTSENT_LOWAT) {
+        // While memory is tight, what the kernel keeps unsent for a client: without it the send
+        // buffer of a client that read fast and then stopped grows to tcp_wmem's 4 MiB, charged
+        // to the router's container where no budget sees it. What is under way is not bounded by
+        // it. In calm the kernel sizes it as it likes.
+        if tight && let Err(error) = socket2::SockRef::from(&stream).set_tcp_notsent_lowat(CLIENT_NOTSENT_LOWAT) {
             tracing::warn!(%error, "cannot bound what the kernel keeps unsent for a client");
         }
         // How long sent data may stay unacknowledged (the kernel's default is about 15 minutes):
@@ -127,8 +131,9 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
             return;
         }
     };
-    // rustls keeps up to 64 KiB of ciphertext the socket did not take; at most this much here
-    // (part of REQUEST_HEAD_COST).
+    // rustls keeps up to 64 KiB of ciphertext the socket did not take; at most this much here,
+    // also in calm: it is part of REQUEST_HEAD_COST, which a connection keeps for its life, and
+    // it fills only when the kernel's send buffer is full.
     tls.get_mut().1.set_buffer_limit(Some(TLS_BUFFER_LIMIT));
     let (_, session) = tls.get_ref();
     let Some(sni) = session.server_name() else {
@@ -258,6 +263,7 @@ pub async fn run_health(router: Arc<Router>, listener: TcpListener) {
                     "connections": router.connections.used(),
                     "request_bytes_in_flight": router.requests.used(),
                     "overloaded": router.overloaded.load(std::sync::atomic::Ordering::Relaxed),
+                    "memory_pressure": router.pressure.level().as_str(),
                     "upstream_idle_connections": router.pool.idle_count(),
                 })
                 .to_string();

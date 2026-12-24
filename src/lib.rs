@@ -21,6 +21,7 @@ pub mod limits;
 pub mod listener;
 pub mod pages;
 pub mod pool;
+pub mod pressure;
 pub mod proxy;
 pub mod rand;
 pub mod relay;
@@ -135,6 +136,7 @@ pub fn start(config: Config, listeners: Listeners) -> Result<Arc<Router>, rustls
     background(&router, cpclient::run_routes(router.clone()));
     background(&router, cpclient::run_reports(router.clone()));
     background(&router, router.clone().run_reaper());
+    background(&router, router.clone().run_pressure());
     for listener in listeners.https {
         tokio::spawn(listener::run(router.clone(), listener, Kind::Https));
     }

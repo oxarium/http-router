@@ -22,6 +22,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::body::UpBody;
+use crate::pressure::Pressure;
 
 /// Largest response head (and read buffer) per upstream connection (compute.md: an app's
 /// response head 64 KiB; a session in chunked cookies is more than 20 KiB of `Set-Cookie`).
@@ -33,19 +34,21 @@ const MAX_RESPONSE_BUFFER: usize = 64 * 1024;
 /// with the 9 bytes of an HTTP/2 frame head fill one TLS record exactly.
 pub const APP_READ: u64 = 16_375;
 
-/// An app's socket whose reads take at most [`APP_READ`] (without a copy: `Take` hands the
-/// read buffer on, shortened); writes go to the socket itself.
-struct AppStream(tokio::io::Take<TcpStream>);
+/// An app's socket whose reads take at most [`APP_READ`] while memory is tight (without a copy:
+/// `Take` hands the read buffer on, shortened), and what hyper asks for in calm; writes go to the
+/// socket itself.
+struct AppStream(tokio::io::Take<TcpStream>, Arc<Pressure>);
 
 impl AppStream {
-    fn new(stream: TcpStream) -> Self {
-        Self(stream.take(APP_READ))
+    fn new(stream: TcpStream, pressure: Arc<Pressure>) -> Self {
+        Self(stream.take(u64::MAX), pressure)
     }
 }
 
 impl AsyncRead for AppStream {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        self.0.set_limit(APP_READ);
+        let limit = if self.1.tight() { APP_READ } else { u64::MAX };
+        self.0.set_limit(limit);
         Pin::new(&mut self.0).poll_read(cx, buf)
     }
 }
@@ -82,11 +85,13 @@ impl AsyncWrite for AppStream {
 /// client sockets: a small window slows uploads from far away.
 pub const APP_RECEIVE_BUFFER: u32 = 64 << 10;
 
-/// Connects to an app with [`APP_RECEIVE_BUFFER`], set before `connect` so that the window
-/// scale fits it.
-async fn connect_app(addr: SocketAddr) -> io::Result<TcpStream> {
+/// Connects to an app; while memory is tight with [`APP_RECEIVE_BUFFER`], set before `connect`
+/// so that the window scale fits it. In calm the kernel sizes it as it likes.
+async fn connect_app(addr: SocketAddr, tight: bool) -> io::Result<TcpStream> {
     let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
-    socket.set_recv_buffer_size(APP_RECEIVE_BUFFER)?;
+    if tight {
+        socket.set_recv_buffer_size(APP_RECEIVE_BUFFER)?;
+    }
     socket.connect(addr).await
 }
 
@@ -171,10 +176,11 @@ pub struct Pool {
     /// leave an idle one each). Over this and the peak, the one idle longest goes.
     max_idle: usize,
     connect_timeout: Duration,
+    pressure: Arc<Pressure>,
 }
 
 impl Pool {
-    pub fn new(idle_timeout: Duration, max_idle: usize, connect_timeout: Duration) -> Self {
+    pub fn new(idle_timeout: Duration, max_idle: usize, connect_timeout: Duration, pressure: Arc<Pressure>) -> Self {
         Self {
             addrs: RwLock::default(),
             counts: Arc::default(),
@@ -183,6 +189,7 @@ impl Pool {
             idle_timeout,
             max_idle,
             connect_timeout,
+            pressure,
         }
     }
 
@@ -259,14 +266,14 @@ impl Pool {
 
     /// Opens a new connection to `addr`.
     pub async fn connect(&self, addr: SocketAddr) -> io::Result<Conn> {
-        let stream = match tokio::time::timeout(self.connect_timeout, connect_app(addr)).await {
+        let stream = match tokio::time::timeout(self.connect_timeout, connect_app(addr, self.pressure.tight())).await {
             Ok(r) => r?,
             Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out")),
         };
         let _ = stream.set_nodelay(true);
         let (sender, conn) = http1::Builder::new()
             .max_buf_size(MAX_RESPONSE_BUFFER)
-            .handshake::<_, UpBody>(TokioIo::new(AppStream::new(stream)))
+            .handshake::<_, UpBody>(TokioIo::new(AppStream::new(stream, self.pressure.clone())))
             .await
             .map_err(io::Error::other)?;
         tokio::spawn(async move {
@@ -376,7 +383,7 @@ mod tests {
     }
 
     fn pool(max_idle: usize, idle_timeout: Duration, peak_window: Duration) -> Pool {
-        Pool { peak_window, ..Pool::new(idle_timeout, max_idle, Duration::from_secs(5)) }
+        Pool { peak_window, ..Pool::new(idle_timeout, max_idle, Duration::from_secs(5), Arc::default()) }
     }
 
     const LONG: Duration = Duration::from_secs(60);

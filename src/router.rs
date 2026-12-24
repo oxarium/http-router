@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::identity::IdentityStore;
 use crate::limits::Limit;
 use crate::pool::Pool;
+use crate::pressure::Pressure;
 use crate::routes::{CertificateResolver, RouteStore, Skipped, Snapshot};
 use crate::stats::ServiceRegistry;
 use crate::wake::Waker;
@@ -31,6 +32,8 @@ pub struct Router {
     pub connections: Arc<Limit>,
     /// What requests in flight may hold, in bytes, from routing to the last body byte.
     pub requests: Arc<Limit>,
+    /// What memory is really used (crate::pressure).
+    pub pressure: Arc<Pressure>,
     /// Requests refused with `503 overloaded` since the start (`GET /healthz`).
     pub overloaded: std::sync::atomic::AtomicU64,
     shutdown: watch::Sender<bool>,
@@ -42,7 +45,13 @@ impl Router {
         let identity = Arc::new(IdentityStore::new(config.identity_dir.clone()));
         let routes = Arc::new(RouteStore::new());
         let tls = crate::tls::public_listener(Arc::new(CertificateResolver(routes.clone())))?;
-        let pool = Pool::new(config.upstream_idle_timeout, config.max_upstream_idle, config.upstream_connect_timeout);
+        let pressure = Arc::new(Pressure::default());
+        let pool = Pool::new(
+            config.upstream_idle_timeout,
+            config.max_upstream_idle,
+            config.upstream_connect_timeout,
+            pressure.clone(),
+        );
         let (shutdown, _) = watch::channel(false);
         let (stopped, _) = watch::channel(false);
         Ok(Arc::new(Self {
@@ -55,6 +64,7 @@ impl Router {
             tls: Arc::new(tls),
             connections: Limit::new(config.max_client_connections),
             requests: Limit::new(config.request_budget_bytes),
+            pressure,
             overloaded: std::sync::atomic::AtomicU64::new(0),
             shutdown,
             stopped,
@@ -93,6 +103,26 @@ impl Router {
 
     pub fn subscribe_stopped(&self) -> watch::Receiver<bool> {
         self.stopped.subscribe()
+    }
+
+    /// Watches what memory is really used and sets the pressure level (crate::pressure): every
+    /// tick while there are client connections, nothing while there are none.
+    pub async fn run_pressure(self: Arc<Self>) {
+        use crate::pressure::{Hysteresis, Level, Sources, TICK, wanted};
+        let sources = Sources::discover();
+        let mut hysteresis = Hysteresis::default();
+        loop {
+            if self.connections.used() == 0 && hysteresis.level() == Level::Calm {
+                self.pressure.woken().await;
+            }
+            tokio::time::sleep(TICK).await;
+            let reading = sources.read();
+            let level = hysteresis.step(wanted(reading.ratio()), std::time::Instant::now());
+            if level != self.pressure.level() {
+                tracing::info!(level = level.as_str(), share = reading.ratio(), "memory pressure");
+                self.pressure.set(level);
+            }
+        }
     }
 
     /// Closes idle upstream connections every few seconds.
