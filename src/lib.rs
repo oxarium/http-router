@@ -12,6 +12,7 @@ pub mod analytics;
 pub mod body;
 pub mod config;
 pub mod cpclient;
+pub mod h2gate;
 pub mod headers;
 pub mod https;
 pub mod identity;

@@ -16,7 +16,8 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::config::{CLIENT_NOTSENT_LOWAT, TLS_BUFFER_LIMIT};
 
-use crate::config::{H2_CONNECTION_WINDOW, H2_SEND_BUFFER, H2_STREAM_WINDOW};
+use crate::config::H2_SEND_BUFFER;
+use crate::h2gate::{H2Gate, H2Shared};
 use crate::io::IdleStream;
 use crate::limits::{Slot, Source};
 use crate::proxy::{self, ConnInfo, Listener};
@@ -30,13 +31,18 @@ pub enum Kind {
     Internal,
 }
 
-/// Counts a client connection for its lifetime, by its address unless it comes from a
-/// trusted proxy (which carries many clients).
-fn take_slot(router: &Router, peer: SocketAddr) -> Option<Slot> {
+/// The address a client connection is counted by: none for a trusted proxy (which carries many
+/// clients).
+fn source_of(router: &Router, peer: SocketAddr) -> Option<Source> {
     let ip = peer.ip().to_canonical();
     let trusted = router.config.trusted_proxies.iter().any(|net| net.contains(ip))
         || router.routes.snapshot().trusted_proxies.iter().any(|net| net.contains(ip));
-    router.connections.take((!trusted).then(|| Source::of(ip)), 1)
+    (!trusted).then(|| Source::of(ip))
+}
+
+/// Counts a client connection for its lifetime, by [`source_of`].
+fn take_slot(router: &Router, peer: SocketAddr) -> Option<Slot> {
+    router.connections.take(source_of(router, peer), 1)
 }
 
 /// Resolves when shutdown begins.
@@ -140,13 +146,23 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
         return;
     };
     let h2 = session.alpn_protocol() == Some(b"h2");
-    let info = Arc::new(ConnInfo { peer, listener: Listener::Https { sni: sni.to_ascii_lowercase().into() } });
-    let io = TokioIo::new(IdleStream::new(tls, config.idle_stream_timeout));
-    if h2 { serve_h2(router, io, info).await } else { serve_h1(router, io, info, Kind::Https).await }
+    let listener = Listener::Https { sni: sni.to_ascii_lowercase().into() };
+    if h2 {
+        // What the client uploads is counted and bounded where it is read (crate::h2gate).
+        let shared = Arc::new(H2Shared::default());
+        let info = Arc::new(ConnInfo { peer, listener, h2: Some(shared.clone()) });
+        let source = source_of(&router, peer);
+        let gate = H2Gate::new(tls, shared, router.requests.clone(), source, config.h2_window);
+        serve_h2(router.clone(), TokioIo::new(IdleStream::new(gate, config.idle_stream_timeout)), info).await;
+    } else {
+        let info = Arc::new(ConnInfo { peer, listener, h2: None });
+        serve_h1(router.clone(), TokioIo::new(IdleStream::new(tls, config.idle_stream_timeout)), info, Kind::Https)
+            .await;
+    }
 }
 
 async fn plain_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAddr, kind: Kind) {
-    let info = Arc::new(ConnInfo { peer, listener: Listener::Internal });
+    let info = Arc::new(ConnInfo { peer, listener: Listener::Internal, h2: None });
     let io = TokioIo::new(IdleStream::new(stream, router.config.idle_stream_timeout));
     serve_h1(router, io, info, kind).await;
 }
@@ -203,12 +219,12 @@ where
         .timer(TokioTimer::new())
         .max_concurrent_streams(config.h2_max_streams)
         // What a client that does not read can make the router hold per
-        // stream (hyper's default is 400 KiB), and what one that sends faster
-        // than the app reads (hyper's default is 1 MiB per stream and per
-        // connection): crate::config::REQUEST_HEAD_COST and REQUEST_BODY_COST.
+        // stream (hyper's default is 400 KiB): crate::config::REQUEST_HEAD_COST.
         .max_send_buf_size(H2_SEND_BUFFER)
-        .initial_stream_window_size(H2_STREAM_WINDOW)
-        .initial_connection_window_size(H2_CONNECTION_WINDOW)
+        // What a client may send ahead; what of it the router holds is bounded where it reads
+        // (crate::h2gate).
+        .initial_stream_window_size(config.h2_window)
+        .initial_connection_window_size(config.h2_window)
         .max_header_list_size(u32::try_from(config.max_head_bytes).unwrap_or(u32::MAX));
     let conn = builder.serve_connection(io, service);
     tokio::pin!(conn);

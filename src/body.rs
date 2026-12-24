@@ -133,6 +133,8 @@ pub struct UpBody {
     state: Option<Arc<ServiceState>>,
     counted: u64,
     idle: IdleTimer,
+    /// The HTTP/2 connection's gate, told what was taken out of it (crate::h2gate).
+    h2: Option<Arc<crate::h2gate::H2Shared>>,
 }
 
 impl UpBody {
@@ -147,11 +149,18 @@ impl UpBody {
             state: None,
             counted: 0,
             idle: IdleTimer::new(Duration::ZERO),
+            h2: None,
         };
         (body, progress)
     }
 
-    pub fn new(inner: Incoming, limit: u64, state: Arc<ServiceState>, idle: Duration) -> (Self, Arc<ReqProgress>) {
+    pub fn new(
+        inner: Incoming,
+        limit: u64,
+        state: Arc<ServiceState>,
+        idle: Duration,
+        h2: Option<Arc<crate::h2gate::H2Shared>>,
+    ) -> (Self, Arc<ReqProgress>) {
         let progress = Arc::new(ReqProgress::default());
         let body = Self {
             inner: Some(inner),
@@ -160,6 +169,7 @@ impl UpBody {
             state: Some(state),
             counted: 0,
             idle: IdleTimer::new(idle),
+            h2,
         };
         (body, progress)
     }
@@ -208,6 +218,9 @@ impl Body for UpBody {
                     // Trailers are not forwarded (the `Trailer` header is
                     // hop-by-hop and HTTP/1.1 upstreams rarely read them).
                     let Ok(data) = frame.into_data() else { continue };
+                    if let Some(h2) = &this.h2 {
+                        h2.delivered(data.len());
+                    }
                     let len = data.len() as u64;
                     if len > this.remaining {
                         this.inner = None;

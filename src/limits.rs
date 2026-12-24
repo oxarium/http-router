@@ -2,9 +2,11 @@
 //! routers bound themselves"): connections and requests in flight, all together and per client
 //! address.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Waker;
 
 /// A client address as the caps count it: an IPv4 address, or the /64 of an IPv6 one (what one
 /// subscriber usually has).
@@ -42,6 +44,32 @@ pub struct Limit {
 struct Used {
     all: usize,
     by_source: HashMap<Source, usize>,
+    /// Who waits for a share ([`Limit::take_or_wait`]), in order: what is given back wakes the
+    /// first that fit, and only those.
+    waiting: VecDeque<Arc<Waiting>>,
+}
+
+/// One that waits for a share: a task's waker and what it asks for.
+#[derive(Default)]
+pub struct Waiting {
+    waker: Mutex<Option<Waker>>,
+    ask: Mutex<(Option<Source>, usize)>,
+    queued: AtomicBool,
+}
+
+impl Waiting {
+    /// Wakes the task, if it waits.
+    pub fn wake(&self) {
+        let waker = self.waker.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+fn fits(total: usize, used: &Used, all: usize, source: Option<Source>, amount: usize) -> bool {
+    all + amount <= total
+        && source.is_none_or(|s| source_may_take(total, all, used.by_source.get(&s).copied().unwrap_or(0), amount))
 }
 
 impl Limit {
@@ -68,6 +96,38 @@ impl Limit {
         Some(Slot { limit: self.clone(), source, amount })
     }
 
+    /// [`Self::take`], or `None` with `waiting` queued: `waker` is woken once the share may
+    /// fit.
+    pub fn take_or_wait(
+        self: &Arc<Self>,
+        source: Option<Source>,
+        amount: usize,
+        waiting: &Arc<Waiting>,
+        waker: &Waker,
+    ) -> Option<Slot> {
+        if let Some(slot) = self.take(source, amount) {
+            return Some(slot);
+        }
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut w = waiting.waker.lock().unwrap_or_else(PoisonError::into_inner);
+            if !w.as_ref().is_some_and(|w| w.will_wake(waker)) {
+                *w = Some(waker.clone());
+            }
+        }
+        *waiting.ask.lock().unwrap_or_else(PoisonError::into_inner) = (source, amount);
+        if !waiting.queued.swap(true, Ordering::AcqRel) {
+            used.waiting.push_back(waiting.clone());
+        }
+        // Given back between the try and the queue: look again.
+        let fits_now = fits(self.total, &used, used.all, source, amount);
+        drop(used);
+        if fits_now {
+            waiting.wake();
+        }
+        None
+    }
+
     pub fn used(&self) -> usize {
         self.used.lock().unwrap_or_else(PoisonError::into_inner).all
     }
@@ -85,19 +145,49 @@ impl Slot {
     pub fn source(&self) -> Option<Source> {
         self.source
     }
+
+    pub fn amount(&self) -> usize {
+        self.amount
+    }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut used = self.limit.used.lock().unwrap_or_else(PoisonError::into_inner);
-        used.all -= self.amount;
-        if let Some(source) = self.source
-            && let Some(n) = used.by_source.get_mut(&source)
+        let mut wake = Vec::new();
         {
-            *n -= self.amount;
-            if *n == 0 {
-                used.by_source.remove(&source);
+            let mut used = self.limit.used.lock().unwrap_or_else(PoisonError::into_inner);
+            used.all -= self.amount;
+            if let Some(source) = self.source
+                && let Some(n) = used.by_source.get_mut(&source)
+            {
+                *n -= self.amount;
+                if *n == 0 {
+                    used.by_source.remove(&source);
+                }
             }
+            // The first that fit now, as if each took its share in turn; those that left go.
+            let mut all = used.all;
+            let mut i = 0;
+            while i < used.waiting.len() && all < self.limit.total {
+                let w = used.waiting[i].clone();
+                if Arc::strong_count(&w) <= 2 {
+                    used.waiting.remove(i);
+                    w.queued.store(false, Ordering::Release);
+                    continue;
+                }
+                let (source, amount) = *w.ask.lock().unwrap_or_else(PoisonError::into_inner);
+                if fits(self.limit.total, &used, all, source, amount) {
+                    used.waiting.remove(i);
+                    w.queued.store(false, Ordering::Release);
+                    all += amount;
+                    wake.push(w);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for w in wake {
+            w.wake();
         }
     }
 }
@@ -140,6 +230,36 @@ mod tests {
         assert_eq!(limit.used(), 0);
         // Alone, more than a quarter at once fits in half.
         assert!(Limit::new(100).take(addr(1), 40).is_some());
+    }
+
+    struct Count(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn what_is_given_back_wakes_the_first_that_fit_and_only_them() {
+        let limit = Limit::new(100);
+        let held = limit.take(None, 100).unwrap();
+        let wait = |amount| {
+            let count = Arc::new(Count(std::sync::atomic::AtomicUsize::new(0)));
+            let waiting = Arc::new(Waiting::default());
+            assert!(limit.take_or_wait(None, amount, &waiting, &Waker::from(count.clone())).is_none());
+            (count, waiting)
+        };
+        // One that left is passed over.
+        drop(wait(10));
+        let (a, _wa) = wait(70);
+        let (b, _wb) = wait(40);
+        let (c, _wc) = wait(30);
+        drop(held);
+        // 70 fit, then 40 do not, then 30 do.
+        let woken = |c: &Arc<Count>| c.0.load(Ordering::Acquire);
+        assert_eq!((woken(&a), woken(&b), woken(&c)), (1, 0, 1));
+        assert_eq!(limit.used.lock().unwrap().waiting.len(), 1, "the 40 still wait, the one that left is gone");
     }
 
     #[test]

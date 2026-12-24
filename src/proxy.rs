@@ -42,6 +42,8 @@ pub enum Listener {
 pub struct ConnInfo {
     pub peer: SocketAddr,
     pub listener: Listener,
+    /// An HTTP/2 connection's gate: told what of the request bodies was taken out of it.
+    pub h2: Option<Arc<crate::h2gate::H2Shared>>,
 }
 
 /// How long an upgraded connection stays open after one side closed it.
@@ -137,7 +139,10 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
     };
     // A request costs its send buffer and upstream buffers; with a body, also what of it may
     // be sent before the app reads.
-    let cost = REQUEST_HEAD_COST + request_body_cost(body.is_end_stream(), body.size_hint().upper());
+    // An HTTP/2 body is counted as it arrives, where the connection is read (crate::h2gate).
+    let body_cost =
+        if conn.h2.is_some() { 0 } else { request_body_cost(body.is_end_stream(), body.size_hint().upper()) };
+    let cost = REQUEST_HEAD_COST + body_cost;
     let Some(request) = router.requests.take(source, cost) else {
         service.state.counters.shed.fetch_add(1, Ordering::Relaxed);
         router.overloaded.fetch_add(1, Ordering::Relaxed);
@@ -146,8 +151,18 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
     let forwarding =
         Forwarding { peer, trusted, proto, host: &host.raw, request_id: &request_id, prefix: prefix.as_ref() };
     let method = parts.method.clone();
-    let response =
-        forward(router, service.clone(), parts, body, &forwarding, cookie_domain.as_deref(), started, request).await;
+    let response = forward(
+        router,
+        service.clone(),
+        parts,
+        body,
+        &forwarding,
+        cookie_domain.as_deref(),
+        started,
+        request,
+        conn.h2.clone(),
+    )
+    .await;
     tracing::debug!(
         service = %service.id,
         host = %host_for_log(&host),
@@ -435,6 +450,7 @@ async fn forward(
     cookie_domain: Option<&str>,
     started: Instant,
     request: Slot,
+    h2: Option<Arc<crate::h2gate::H2Shared>>,
 ) -> Response<RespBody> {
     let config = &router.config;
     let state = service.state.clone();
@@ -643,7 +659,7 @@ async fn forward(
         let (up_body, progress) = match (unsent.take(), body.take()) {
             (Some(back), _) => back,
             (None, Some(incoming)) if has_body => {
-                UpBody::new(incoming, max_body, state.clone(), config.idle_stream_timeout)
+                UpBody::new(incoming, max_body, state.clone(), config.idle_stream_timeout, h2.clone())
             }
             (None, Some(_) | None) if !has_body => UpBody::empty(),
             // The body went with an earlier attempt (never retried).

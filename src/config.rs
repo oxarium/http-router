@@ -68,6 +68,9 @@ pub struct Config {
     pub tls_handshake_timeout: Duration,
     /// Concurrent streams per HTTP/2 connection.
     pub h2_max_streams: u32,
+    /// The HTTP/2 flow-control window per stream and per connection: [`H2_WINDOW`]. It bounds
+    /// no memory (crate::h2gate does), only how fast one upload can be far away.
+    pub h2_window: u32,
 
     pub upstream_connect_timeout: Duration,
     /// Pooled upstream connections idle for this long are closed, so they
@@ -111,11 +114,10 @@ pub const MAX_CONNECTIONS: usize = 20_000;
 pub const CONNECTION_COST: usize = 40 << 10;
 /// Response bytes buffered per HTTP/2 stream for a client that does not read.
 pub const H2_SEND_BUFFER: usize = 16 << 10;
-/// What an HTTP/2 client may send before the app has read it, on all streams of its connection
-/// together (the flow-control window the router announces); one stream may use all of it, so
-/// one upload is as fast as the connection allows (256 KiB is 2.5 MiB/s at 100 ms).
-pub const H2_CONNECTION_WINDOW: u32 = 256 << 10;
-pub const H2_STREAM_WINDOW: u32 = H2_CONNECTION_WINDOW;
+/// What an HTTP/2 client may send before the router has read it, per stream and per connection
+/// (hyper's default, as before): one upload is as fast as 1 MiB per round trip allows (10 MiB/s
+/// at 100 ms). What the router holds of it is bounded where it reads (crate::h2gate).
+pub const H2_WINDOW: u32 = 1 << 20;
 /// What the kernel keeps unsent for a client (`TCP_NOTSENT_LOWAT`).
 pub const CLIENT_NOTSENT_LOWAT: u32 = 32 << 10;
 /// The most ciphertext a client's TLS session keeps that the socket has not taken (rustls's
@@ -125,11 +127,12 @@ pub const TLS_BUFFER_LIMIT: usize = 32 << 10;
 /// upstream connection and the client's TLS buffer; with a body, also what of it may be sent
 /// before the app reads ([`request_body_cost`]).
 pub const REQUEST_HEAD_COST: usize = H2_SEND_BUFFER + (32 << 10) + TLS_BUFFER_LIMIT;
-/// A body of unknown length costs the window.
-pub const REQUEST_BODY_COST: usize = H2_STREAM_WINDOW as usize;
+/// An HTTP/1.1 body of unknown length costs this (an HTTP/2 one is counted as it arrives,
+/// crate::h2gate).
+pub const REQUEST_BODY_COST: usize = 256 << 10;
 
-/// What a request's body costs: its length when it is known and smaller than the window (a
-/// `POST` of a form or of GraphQL is a few KiB), the window otherwise.
+/// What an HTTP/1.1 request's body costs: its length when it is known and smaller than
+/// [`REQUEST_BODY_COST`] (a `POST` of a form or of GraphQL is a few KiB), that otherwise.
 pub fn request_body_cost(end_stream: bool, upper: Option<u64>) -> usize {
     if end_stream {
         return 0;
@@ -361,6 +364,7 @@ impl Config {
             header_timeout: millis(env, &name("HEADER_TIMEOUT_MS"), 30_000)?,
             tls_handshake_timeout: millis(env, &name("TLS_HANDSHAKE_TIMEOUT_MS"), 10_000)?,
             h2_max_streams: parse(env, &name("H2_MAX_STREAMS"))?.unwrap_or(100),
+            h2_window: parse(env, &name("H2_WINDOW_BYTES"))?.unwrap_or(H2_WINDOW),
             upstream_connect_timeout: millis(env, &name("UPSTREAM_CONNECT_TIMEOUT_MS"), 2_000)?,
             upstream_idle_timeout: millis(env, &name("UPSTREAM_IDLE_TIMEOUT_MS"), 30_000)?,
             wake_hold: millis(env, &name("WAKE_HOLD_MS"), 30_000)?,
@@ -386,6 +390,7 @@ impl Config {
             ("MAX_CLIENT_CONNECTIONS", self.max_client_connections),
             ("REQUEST_BUDGET_BYTES", self.request_budget_bytes),
             ("H2_MAX_STREAMS", self.h2_max_streams as usize),
+            ("H2_WINDOW_BYTES", self.h2_window as usize),
             ("MAX_HELD", self.max_held),
         ];
         for (name, v) in positive {
