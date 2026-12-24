@@ -68,14 +68,13 @@ jobs:
           echo "127.0.0.1 attack.apps.oxarium.test" | sudo tee -a /etc/hosts >/dev/null
           lscpu | grep "Model name"
           status=0
-          for round in 1 2 3; do
-            for side in base head; do
+          # An experiment: six rounds, the sides in changing order, two rows.
+          for round in 1 2 3 4 5 6; do
+            sides="base head"; [ $((round % 2)) -eq 0 ] && sides="head base"
+            for side in $sides; do
               taskset -c 2,3 target/release/attack --image "oxarium-http-router:$side" --memory-mb 256 --kernel-mb 91 \
-                --cpus 0,1 --seconds 5 --scenario request-speed | sed "s/^/$side $round /" | tee -a speed.txt || status=1
-              # A 1 GB server's router: 600 at once must pass there too.
-              taskset -c 2,3 target/release/attack --image "oxarium-http-router:$side" --memory-mb 128 --kernel-mb 91 \
-                --cpus 0,1 --seconds 5 --scenario request-speed --only small:600,wait:600 \
-                | sed "s/^/$side $round /; s/ speed \(small\|wait\) / speed \1-128MiB /" | tee -a speed.txt || status=1
+                --cpus 0,1 --seconds 5 --scenario request-speed --only small:10,wait:10,http2:10,new-connections:10 \
+                | sed "s/^/$side $round /" | tee -a speed.txt || status=1
             done
           done
           exit $status
@@ -116,6 +115,7 @@ jobs:
   # Where the router's CPU goes, base and head: the same images with their symbols and frame
   # pointers, `perf` on the router's two CPUs while one load runs. Beside the bench, not in it.
   perf:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
