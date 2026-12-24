@@ -78,7 +78,7 @@ async fn unknown_hosts_and_mismatched_names() {
     assert!(H1::tls(stack.https, "www.elsewhere.test", &stack.tls()).await.is_err());
     // Two labels below the wildcard are not covered either.
     assert!(H1::tls(stack.https, &format!("a.b.{APPS_DOMAIN}"), &stack.tls()).await.is_err());
-    // SNI is required.
+    // SNI is required (no host here is an address: tls.rs).
     assert!(client::tls_connect(stack.https, &host, &stack.tls().without_sni()).await.is_err());
 
     // `Host` must match the server name of the connection.

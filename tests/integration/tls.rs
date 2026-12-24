@@ -1,6 +1,7 @@
 //! Certificates from the routes snapshot: selection by SNI and replacement.
 
 use oxarium_http_router_testkit::client::{self, H1, peer_certificate};
+use oxarium_http_router_testkit::pki::Eku;
 use oxarium_http_router_testkit::routes::CertSpec;
 use oxarium_http_router_testkit::upstream::{Upstream, echo};
 
@@ -47,6 +48,38 @@ async fn wildcard_and_exact_certificates_by_sni() {
 
     let mut conn = stack.h1(custom).await;
     assert_eq!(conn.get(custom, "/").await.unwrap().json()["name"], "a");
+}
+
+/// The console of a server without a domain: asked for by address, which no client names in its
+/// handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_is_an_address_answers_handshakes_without_a_name() {
+    let stack = Stack::start(&[]).await;
+    let a = Upstream::start(echo("a")).await;
+    let app = stack.app("shop", a.addr).await;
+    let address = "203.0.113.5";
+    assert!(client::tls_connect(stack.https, address, &stack.tls()).await.is_err());
+
+    let site = stack.sites.leaf(address, &[], &[], &[address.parse().unwrap()], &[Eku::Server]);
+    stack
+        .update(|r| {
+            r.certificate(CertSpec::new("address", &[address], &site));
+            r.host(address, "shop", Some("address"));
+        })
+        .await;
+    let tls = client::tls_connect(stack.https, address, &stack.tls()).await.unwrap();
+    assert_eq!(peer_certificate(&tls), site.cert_der.as_ref());
+    let mut h1 = H1::over(tls).await;
+    assert_eq!(h1.get(address, "/").await.unwrap().json()["name"], "a");
+    let mut h2 = stack.h2(address).await;
+    assert_eq!(h2.get(address, "/").await.unwrap().json()["name"], "a");
+    // The connection is the address's: no other host over it.
+    assert_eq!(h1.get(&app, "/").await.unwrap().status, 421);
+    assert_eq!(h2.get(&app, "/").await.unwrap().status, 421);
+    // Names keep their own certificates, and one without any is still refused.
+    let tls = client::tls_connect(stack.https, &app, &stack.tls()).await.unwrap();
+    assert_eq!(peer_certificate(&tls), stack.wildcard.cert_der.as_ref());
+    assert!(client::tls_connect(stack.https, "www.elsewhere.test", &stack.tls()).await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

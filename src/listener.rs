@@ -128,7 +128,7 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
     let tls = match tokio::time::timeout(config.tls_handshake_timeout, acceptor.accept(stream)).await {
         Ok(Ok(tls)) => tls,
         Ok(Err(error)) => {
-            // Includes clients without SNI and names without a certificate.
+            // Includes names without a certificate, and clients without SNI when no host is an address.
             tracing::debug!(%peer, %error, "TLS handshake failed");
             return;
         }
@@ -141,11 +141,16 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
     // tight; it fills only when the kernel's send buffer is full.
     let tls = TightTls::new(tls, router.pressure.clone());
     let session = tls.session();
-    let Some(sni) = session.server_name() else {
-        return;
+    let sni = match session.server_name() {
+        Some(sni) => sni.to_ascii_lowercase().into(),
+        // Asked for by address: the certificate was the address host's.
+        None => match router.routes.snapshot().address_host() {
+            Some(address) => address.into(),
+            None => return,
+        },
     };
     let h2 = session.alpn_protocol() == Some(b"h2");
-    let listener = Listener::Https { sni: sni.to_ascii_lowercase().into() };
+    let listener = Listener::Https { sni };
     if h2 {
         // What the client uploads is counted and bounded where it is read (crate::h2gate).
         let shared = Arc::new(H2Shared::default());

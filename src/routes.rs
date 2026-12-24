@@ -8,7 +8,7 @@
 //! snapshot still applies.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -205,9 +205,16 @@ pub struct Snapshot {
     /// names (`*.apps.example.com` is stored under `apps.example.com`).
     exact_names: HashMap<Box<str>, Arc<CertifiedKey>>,
     wildcard_names: HashMap<Box<str>, Arc<CertifiedKey>>,
+    /// The host that is an IPv4 address (the console of a server without a domain): what a client
+    /// asks for that names no host in its handshake, as none does for an address (RFC 6066).
+    address_host: Option<Box<str>>,
 }
 
 impl Snapshot {
+    pub fn address_host(&self) -> Option<&str> {
+        self.address_host.as_deref()
+    }
+
     /// The certificate for an SNI name: the one the host's route names,
     /// otherwise one whose names cover it (exact before wildcard).
     pub fn certificate_for(&self, sni: &str) -> Option<Arc<CertifiedKey>> {
@@ -705,6 +712,9 @@ pub fn parse_snapshot(
             .apps_domain
             .as_deref()
             .is_some_and(|d| hostname.strip_suffix(d).is_some_and(|rest| rest.is_empty() || rest.ends_with('.')));
+        if hostname.parse::<Ipv4Addr>().is_ok() {
+            snapshot.address_host = Some(hostname.as_str().into());
+        }
         snapshot.hosts.insert(
             hostname.into(),
             Host { service, paths: paths.into_boxed_slice(), under_apps_domain, redirect_to, certificate },
@@ -817,14 +827,14 @@ impl std::fmt::Debug for RouteStore {
 }
 
 /// Picks the `https` listener's certificate by SNI from the current
-/// snapshot. No SNI or no matching certificate: the handshake is refused.
+/// snapshot; without SNI the address host's. None of them: the handshake is refused.
 #[derive(Debug)]
 pub struct CertificateResolver(pub Arc<RouteStore>);
 
 impl ResolvesServerCert for CertificateResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let sni = client_hello.server_name()?;
-        self.0.snapshot().certificate_for(sni)
+        let snapshot = self.0.snapshot();
+        snapshot.certificate_for(client_hello.server_name().or(snapshot.address_host())?)
     }
 }
 
