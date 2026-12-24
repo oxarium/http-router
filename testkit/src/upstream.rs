@@ -134,6 +134,8 @@ pub struct Upstream {
     pub addr: SocketAddr,
     requests: Arc<AtomicUsize>,
     connections: Arc<AtomicUsize>,
+    /// Open now, and the most open at once.
+    open: Arc<(AtomicUsize, AtomicUsize)>,
     task: JoinHandle<()>,
 }
 
@@ -159,13 +161,17 @@ impl Upstream {
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
         let connections = Arc::new(AtomicUsize::new(0));
-        let (reqs, conns) = (requests.clone(), connections.clone());
+        let open = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let (reqs, conns, opened) = (requests.clone(), connections.clone(), open.clone());
         let task = tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
             loop {
                 let Ok((stream, _)) = listener.accept().await else { continue };
                 let _ = stream.set_nodelay(true);
                 conns.fetch_add(1, Ordering::SeqCst);
+                let now = opened.0.fetch_add(1, Ordering::SeqCst) + 1;
+                opened.1.fetch_max(now, Ordering::SeqCst);
+                let opened = opened.clone();
                 let handler = handler.clone();
                 let reqs = reqs.clone();
                 // Connections die with the upstream (the set is dropped
@@ -180,10 +186,16 @@ impl Upstream {
                         .serve_connection(TokioIo::new(stream), service)
                         .with_upgrades()
                         .await;
+                    opened.0.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
-        Self { addr, requests, connections, task }
+        Self { addr, requests, connections, open, task }
+    }
+
+    /// The most TCP connections open at once so far.
+    pub fn most_open(&self) -> usize {
+        self.open.1.load(Ordering::SeqCst)
     }
 
     /// Requests received so far.
