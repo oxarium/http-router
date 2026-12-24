@@ -254,9 +254,10 @@ async fn health_endpoint() {
 }
 
 /// 300 clients at once against one app that answers in 2-5 ms: the connections to the app that
-/// come back together stay pooled, so after the first second the router opens (almost) none.
-/// Each one closed and opened again would cost a connect, an accept, a task on both sides and a
-/// port in TIME_WAIT for a minute (about 470 a second to one address and `connect` fails).
+/// come back together stay pooled, so the router never opens more than there are clients, also
+/// past what it keeps for idle ones alone (256 here). Each one closed and opened again would
+/// cost a connect, an accept, a task on both sides and a port in TIME_WAIT for a minute (about
+/// 470 a second to one address and `connect` fails).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_busy_app_keeps_its_connections() {
     use std::sync::Arc;
@@ -265,8 +266,8 @@ async fn a_busy_app_keeps_its_connections() {
     use oxarium_http_router_testkit::upstream::{handler, text};
 
     const CLIENTS: usize = 300;
-    // Room for 300 idle connections to one app (a sixteenth of the limit for idle ones).
-    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", "1073741824")]).await;
+    // Room for 300 requests at once from one address.
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", "268435456")]).await;
     let n = Arc::new(AtomicU64::new(0));
     let app = Upstream::start(handler(move |_req| {
         let n = n.clone();
@@ -303,19 +304,17 @@ async fn a_busy_app_keeps_its_connections() {
             }
         }));
     }
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let (opened, asked) = (app.connections(), app.requests());
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
     stop.store(true, Ordering::Relaxed);
     for t in tasks {
         t.await.unwrap();
     }
-    let (opened, asked) = (app.connections() - opened, app.requests() - asked);
+    let (opened, asked) = (app.connections(), app.requests());
     eprintln!(
-        "{CLIENTS} clients, 3 s after the first: {asked} requests, {opened} connections opened to the app, {:.1} per 1 000 requests",
+        "{CLIENTS} clients, 4 s: {asked} requests, {opened} connections opened to the app, {:.1} per 1 000 requests",
         opened as f64 * 1000.0 / asked.max(1) as f64
     );
     assert_eq!(failed.load(Ordering::Relaxed), 0, "every request answered");
     assert!(asked > 3_000, "the app was busy ({asked} requests)");
-    assert!(opened <= 10, "{opened} connections opened to the app after the first second");
+    assert!(opened <= CLIENTS + 5, "{opened} connections opened to the app for {CLIENTS} clients");
 }

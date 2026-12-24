@@ -1,13 +1,18 @@
 //! Upstream connections: HTTP/1.1 over plain TCP to instance addresses,
 //! reused between requests and closed after 30 s idle so that a pooled
 //! connection never keeps an app awake (`compute.md`, "Sleep and wake").
+//!
+//! Every connection that comes back is kept, as long as no more are open than were in use at
+//! once lately: an idle one then takes the memory its last request had. A burst that comes back
+//! together is so not closed and opened again (each closing leaves a port in TIME_WAIT for a
+//! minute and an entry in the kernel's connection table).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -91,16 +96,37 @@ pub struct Conn {
     pub addr: SocketAddr,
     /// Taken from the pool: the upstream may have closed it meanwhile.
     pub reused: bool,
-    /// Counted as in use for its address until dropped (also when put back).
-    _out: Out,
+    lease: Lease,
 }
 
-/// One connection in use for an address; the count goes down when it is dropped.
-struct Out(Arc<AtomicUsize>);
+/// How long the most connections in use at once counts: from one to two of these.
+const PEAK_WINDOW: Duration = Duration::from_secs(15);
+/// How many of the connections that came back last are asked whether they are ready.
+const ASKED: usize = 4;
+/// How long a request waits at most for a connection that has not yet seen the end of its last
+/// answer.
+const READY_WAIT: Duration = Duration::from_millis(100);
 
-impl Drop for Out {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+/// The connections of the pool to all addresses.
+#[derive(Default)]
+struct Counts {
+    /// In use or idle.
+    open: AtomicUsize,
+    in_use: AtomicUsize,
+    /// The most in use at once, in this window and in the one before.
+    peak: AtomicUsize,
+    peak_before: AtomicUsize,
+}
+
+/// One address's idle connections, oldest first.
+struct Addr {
+    idle: Mutex<VecDeque<Idle>>,
+    counts: Arc<Counts>,
+}
+
+impl Addr {
+    fn idle(&self) -> MutexGuard<'_, VecDeque<Idle>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -109,78 +135,123 @@ struct Idle {
     since: Instant,
 }
 
-/// How long the most connections in use at once counts in full; after that it falls by an
-/// eighth per reap (every 5 s), to what is in use or the floor.
-const PEAK_HOLD: Duration = Duration::from_secs(30);
-
-/// An address's idle connections and how many it used at once lately.
-struct Addr {
-    /// Oldest first.
-    idle: Vec<Idle>,
-    out: Arc<AtomicUsize>,
-    /// The most in use at once lately: so many may wait idle for the next burst, so that a
-    /// burst that comes back together is not closed and opened again (each closing leaves a
-    /// port in TIME_WAIT for 60 s and an entry in the kernel's connection table).
-    peak: usize,
-    peak_at: Instant,
+/// A connection in use: counted until it is dropped (closed) or put back.
+struct Lease {
+    home: Arc<Addr>,
+    put_back: bool,
 }
 
-impl Addr {
-    fn new() -> Self {
-        Self { idle: Vec::new(), out: Arc::new(AtomicUsize::new(0)), peak: 0, peak_at: Instant::now() }
+impl Lease {
+    fn new(home: Arc<Addr>) -> Self {
+        let in_use = home.counts.in_use.fetch_add(1, Relaxed) + 1;
+        if in_use > home.counts.peak.load(Relaxed) {
+            home.counts.peak.fetch_max(in_use, Relaxed);
+        }
+        Self { home, put_back: false }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.home.counts.in_use.fetch_sub(1, Relaxed);
+        if !self.put_back {
+            self.home.counts.open.fetch_sub(1, Relaxed);
+        }
     }
 }
 
 pub struct Pool {
-    idle: Mutex<HashMap<SocketAddr, Addr>>,
+    addrs: RwLock<HashMap<SocketAddr, Arc<Addr>>>,
+    counts: Arc<Counts>,
+    /// When the window of `Counts::peak` began.
+    window: Mutex<Instant>,
+    peak_window: Duration,
     idle_timeout: Duration,
-    /// The fewest an address may keep idle: it keeps as many as it used at once lately, at
-    /// least this.
-    max_idle_per_addr: usize,
-    /// Idle connections to all upstreams together (many apps one after the other leave
-    /// `max_idle_per_addr` each): over it, the oldest goes.
+    /// So many may be open however few were in use at once (many apps one after the other
+    /// leave an idle one each). Over this and the peak, the one idle longest goes.
     max_idle: usize,
     connect_timeout: Duration,
 }
 
 impl Pool {
-    pub fn new(idle_timeout: Duration, max_idle_per_addr: usize, max_idle: usize, connect_timeout: Duration) -> Self {
-        Self { idle: Mutex::new(HashMap::new()), idle_timeout, max_idle_per_addr, max_idle, connect_timeout }
-    }
-
-    /// The newest idle connection to `addr` that is ready; if none is, the newest (its task has
-    /// not yet seen the end of its last answer). Closed and expired ones are dropped on the way.
-    fn take(&self, addr: SocketAddr) -> Option<Idle> {
-        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        let a = idle.get_mut(&addr)?;
-        a.idle.retain(|e| !e.sender.is_closed() && e.since.elapsed() < self.idle_timeout);
-        match a.idle.iter().rposition(|e| e.sender.is_ready()) {
-            Some(i) => Some(a.idle.remove(i)),
-            None => a.idle.pop(),
+    pub fn new(idle_timeout: Duration, max_idle: usize, connect_timeout: Duration) -> Self {
+        Self {
+            addrs: RwLock::default(),
+            counts: Arc::default(),
+            window: Mutex::new(Instant::now()),
+            peak_window: PEAK_WINDOW,
+            idle_timeout,
+            max_idle,
+            connect_timeout,
         }
     }
 
-    /// Counts a connection to `addr` as in use, and the most in use at once.
-    fn out(&self, addr: SocketAddr) -> Out {
-        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        let a = idle.entry(addr).or_insert_with(Addr::new);
-        let now = a.out.fetch_add(1, Ordering::Relaxed) + 1;
-        if now >= a.peak {
-            (a.peak, a.peak_at) = (now, Instant::now());
+    fn home(&self, addr: SocketAddr) -> Arc<Addr> {
+        if let Some(home) = self.addrs.read().unwrap_or_else(PoisonError::into_inner).get(&addr) {
+            return home.clone();
         }
-        Out(a.out.clone())
+        let mut addrs = self.addrs.write().unwrap_or_else(PoisonError::into_inner);
+        let new = || Arc::new(Addr { idle: Mutex::default(), counts: self.counts.clone() });
+        addrs.entry(addr).or_insert_with(new).clone()
     }
 
-    /// An idle connection to `addr` that is still open: the newest that is ready.
-    pub async fn checkout(&self, addr: SocketAddr) -> Option<Conn> {
-        while let Some(mut entry) = self.take(addr) {
-            if entry.sender.is_ready() {
-                return Some(Conn { sender: entry.sender, addr, reused: true, _out: self.out(addr) });
+    /// An idle connection to `addr`: the newest that is ready among the last few, else the
+    /// oldest if it is (its task has long seen the end of its last answer), else the newest.
+    /// Never walks the whole list: a busy app has hundreds, and every request comes here.
+    fn take(&self, addr: SocketAddr) -> Option<(SendRequest<UpBody>, Lease)> {
+        let home = self.addrs.read().unwrap_or_else(PoisonError::into_inner).get(&addr)?.clone();
+        let now = Instant::now();
+        let mut gone = 0;
+        let taken = {
+            let mut idle = home.idle();
+            while idle.front().is_some_and(|e| self.over(e, now)) {
+                idle.pop_front();
+                gone += 1;
             }
-            // None was ready: the connection task has not yet noticed the end of the last
-            // response; that takes one scheduling round.
-            if let Ok(Ok(())) = tokio::time::timeout(Duration::from_millis(100), entry.sender.ready()).await {
-                return Some(Conn { sender: entry.sender, addr, reused: true, _out: self.out(addr) });
+            let (mut i, mut asked) = (idle.len(), 0);
+            loop {
+                if i == 0 || asked == ASKED {
+                    break if idle.front().is_some_and(|e| e.sender.is_ready()) {
+                        idle.pop_front()
+                    } else {
+                        idle.pop_back()
+                    };
+                }
+                i -= 1;
+                if idle[i].sender.is_closed() {
+                    idle.remove(i);
+                    gone += 1;
+                } else if idle[i].sender.is_ready() {
+                    break idle.remove(i);
+                } else {
+                    asked += 1;
+                }
+            }
+        };
+        self.counts.open.fetch_sub(gone, Relaxed);
+        taken.map(|e| (e.sender, Lease::new(home)))
+    }
+
+    /// Whether an idle connection is of no use any more: closed by the app, or idle too long.
+    fn over(&self, idle: &Idle, now: Instant) -> bool {
+        idle.sender.is_closed() || now.duration_since(idle.since) >= self.idle_timeout
+    }
+
+    /// An idle connection to `addr` that is still open.
+    pub async fn checkout(&self, addr: SocketAddr) -> Option<Conn> {
+        while let Some((mut sender, lease)) = self.take(addr) {
+            // Not ready: its task has not yet noticed the end of the last answer; that takes
+            // one scheduling round.
+            let ready = match sender.is_ready() {
+                true => Ok(Ok(())),
+                false => tokio::time::timeout(READY_WAIT, sender.ready()).await,
+            };
+            match ready {
+                Ok(Ok(())) => return Some(Conn { sender, addr, reused: true, lease }),
+                // The app has closed it: the next one.
+                Ok(Err(_)) => {}
+                // A new connection takes less than waiting for the next like it.
+                Err(_) => return None,
             }
         }
         None
@@ -203,64 +274,219 @@ impl Pool {
             // close) or an upgraded stream is taken over.
             let _ = conn.with_upgrades().await;
         });
-        Ok(Conn { sender, addr, reused: false, _out: self.out(addr) })
+        self.counts.open.fetch_add(1, Relaxed);
+        let lease = Lease::new(self.home(addr));
+        self.trim();
+        Ok(Conn { sender, addr, reused: false, lease })
     }
 
     /// Returns a connection whose response was read completely.
     pub fn put(&self, conn: Conn) {
-        if conn.sender.is_closed() {
+        let Conn { sender, mut lease, .. } = conn;
+        if sender.is_closed() {
             return;
         }
-        let Conn { sender, addr, _out, .. } = conn;
-        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        let a = idle.entry(addr).or_insert_with(Addr::new);
-        if a.idle.len() >= a.peak.max(self.max_idle_per_addr) {
-            return;
-        }
-        if idle.values().map(|a| a.idle.len()).sum::<usize>() >= self.max_idle {
-            // The oldest of all goes (lists are oldest first).
-            let oldest = idle
-                .iter()
-                .filter_map(|(addr, a)| Some((*addr, a.idle.first()?.since)))
-                .min_by_key(|(_, since)| *since);
-            if let Some((addr, _)) = oldest
-                && let Some(a) = idle.get_mut(&addr)
-            {
-                a.idle.remove(0);
-            }
-        }
-        idle.entry(addr).or_insert_with(Addr::new).idle.push(Idle { sender, since: Instant::now() });
+        let since = Instant::now();
+        lease.home.idle().push_back(Idle { sender, since });
+        lease.put_back = true;
     }
 
-    /// Closes connections idle for longer than the idle timeout (and those
-    /// the upstream closed). Returns how many.
-    pub fn reap(&self) -> usize {
-        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Closes idle connections, the one idle longest first, while more are open than
+    /// `max_idle` and than were in use at once lately.
+    fn trim(&self) -> usize {
         let mut closed = 0;
-        let floor = self.max_idle_per_addr;
-        idle.retain(|_, a| {
-            let before = a.idle.len();
-            a.idle.retain(|e| !e.sender.is_closed() && e.since.elapsed() < self.idle_timeout);
-            let out = a.out.load(Ordering::Relaxed);
-            if a.peak_at.elapsed() >= PEAK_HOLD {
-                a.peak = out.max(a.peak - a.peak.div_ceil(8));
+        let c = &self.counts;
+        while c.open.load(Relaxed) > self.max_idle.max(c.peak.load(Relaxed)).max(c.peak_before.load(Relaxed)) {
+            let addrs = self.addrs.read().unwrap_or_else(PoisonError::into_inner);
+            let oldest =
+                addrs.values().filter_map(|a| Some((a.idle().front()?.since, a))).min_by_key(|(since, _)| *since);
+            let Some((_, home)) = oldest else { break };
+            // Taken by a request in between: look again.
+            if home.idle().pop_front().is_some() {
+                c.open.fetch_sub(1, Relaxed);
+                closed += 1;
             }
-            // More idle than the address may keep now: the oldest go.
-            let keep = a.peak.max(floor);
-            if a.idle.len() > keep {
-                a.idle.drain(..a.idle.len() - keep);
-            }
-            closed += before - a.idle.len();
-            !a.idle.is_empty() || out > 0 || a.peak > floor
-        });
+        }
         closed
     }
 
+    /// Closes connections idle for longer than the idle timeout (and those the upstream
+    /// closed), and those over the peak once it has passed. Returns how many.
+    pub fn reap(&self) -> usize {
+        let now = Instant::now();
+        let mut closed = 0;
+        self.addrs.write().unwrap_or_else(PoisonError::into_inner).retain(|_, home| {
+            let mut idle = home.idle();
+            let before = idle.len();
+            idle.retain(|e| !self.over(e, now));
+            closed += before - idle.len();
+            !idle.is_empty() || Arc::strong_count(home) > 1
+        });
+        self.counts.open.fetch_sub(closed, Relaxed);
+        {
+            let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+            if now.duration_since(*window) >= self.peak_window {
+                *window = now;
+                let peak = self.counts.peak.swap(self.counts.in_use.load(Relaxed), Relaxed);
+                self.counts.peak_before.store(peak, Relaxed);
+            }
+        }
+        closed + self.trim()
+    }
+
     pub fn idle_count(&self) -> usize {
-        self.idle.lock().unwrap_or_else(PoisonError::into_inner).values().map(|a| a.idle.len()).sum()
+        self.addrs.read().unwrap_or_else(PoisonError::into_inner).values().map(|a| a.idle().len()).sum()
     }
 
     pub fn close_all(&self) {
-        self.idle.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        for home in self.addrs.read().unwrap_or_else(PoisonError::into_inner).values() {
+            let closed = std::mem::take(&mut *home.idle());
+            self.counts.open.fetch_sub(closed.len(), Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper::body::Incoming;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    /// An app that answers every request at once and counts its connections; `/hang` it never answers.
+    async fn app() -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (addr, opened) = (listener.local_addr().unwrap(), Arc::new(AtomicUsize::new(0)));
+        let count = opened.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                count.fetch_add(1, Relaxed);
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    while s.read_buf(&mut seen).await.is_ok_and(|n| n > 0) {
+                        if seen.ends_with(b"\r\n\r\n") && !seen.starts_with(b"GET /hang") {
+                            seen.clear();
+                            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        (addr, opened)
+    }
+
+    fn pool(max_idle: usize, idle_timeout: Duration, peak_window: Duration) -> Pool {
+        Pool { peak_window, ..Pool::new(idle_timeout, max_idle, Duration::from_secs(5)) }
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    async fn get(pool: &Pool, addr: SocketAddr) -> Conn {
+        match pool.checkout(addr).await {
+            Some(conn) => conn,
+            None => pool.connect(addr).await.unwrap(),
+        }
+    }
+
+    /// Sends a request; the answer (dropping it before it is there closes the connection).
+    fn ask(conn: &mut Conn, path: &str) -> impl Future<Output = hyper::Result<http::Response<Incoming>>> + use<> {
+        conn.sender.send_request(http::Request::get(path).header("host", "app").body(UpBody::empty().0).unwrap())
+    }
+
+    fn counts(pool: &Pool) -> (usize, usize, usize) {
+        (pool.counts.open.load(Relaxed), pool.counts.in_use.load(Relaxed), pool.idle_count())
+    }
+
+    #[tokio::test]
+    async fn a_burst_that_comes_back_together_stays_open() {
+        let ((addr, opened), pool) = (app().await, pool(4, LONG, LONG));
+        for _ in 0..3 {
+            let mut burst = Vec::new();
+            for _ in 0..50 {
+                burst.push(get(&pool, addr).await);
+            }
+            for conn in &mut burst {
+                assert_eq!(ask(conn, "/").await.unwrap().status(), 200);
+            }
+            assert_eq!(counts(&pool), (50, 50, 0));
+            burst.into_iter().for_each(|c| pool.put(c));
+            assert_eq!(counts(&pool), (50, 0, 50), "more than 4 idle: so many were in use at once");
+        }
+        assert_eq!(opened.load(Relaxed), 50);
+        pool.close_all();
+        assert_eq!(counts(&pool), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn over_the_peak_the_one_idle_longest_goes() {
+        let ((a, _), (b, _), pool) = (app().await, app().await, pool(2, LONG, LONG));
+        let mut used = Vec::new();
+        for _ in 0..5 {
+            used.push(get(&pool, a).await);
+        }
+        used.drain(..).for_each(|c| pool.put(c));
+        for n in 1..=5 {
+            used.push(get(&pool, b).await);
+            assert_eq!(counts(&pool), (5, n, 5 - n), "never more open than were in use at once");
+        }
+        used.push(get(&pool, b).await);
+        assert_eq!(counts(&pool), (6, 6, 0));
+    }
+
+    #[tokio::test]
+    async fn a_peak_that_has_passed_leaves_max_idle() {
+        let ((addr, _), pool) = (app().await, pool(3, LONG, Duration::from_millis(300)));
+        let mut used = Vec::new();
+        for _ in 0..10 {
+            used.push(get(&pool, addr).await);
+        }
+        used.drain(..).for_each(|c| pool.put(c));
+        assert_eq!((pool.reap(), pool.idle_count()), (0, 10), "it still counts");
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert_eq!((pool.reap(), pool.idle_count()), (0, 10), "as the window before");
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert_eq!((pool.reap(), pool.idle_count()), (7, 3));
+        assert_eq!(counts(&pool), (3, 0, 3));
+    }
+
+    #[tokio::test]
+    async fn one_that_is_not_ready_is_passed_over() {
+        let ((addr, opened), pool) = (app().await, pool(100, LONG, LONG));
+        pool.put(pool.connect(addr).await.unwrap());
+        // More than are asked, all of them busy: the oldest is the one that is ready.
+        let mut answers = Vec::new();
+        for _ in 0..=ASKED {
+            let mut busy = pool.connect(addr).await.unwrap();
+            answers.push(ask(&mut busy, "/hang"));
+            assert!(!busy.sender.is_ready());
+            pool.put(busy);
+        }
+        let started = Instant::now();
+        let conn = pool.checkout(addr).await.unwrap();
+        assert!(conn.sender.is_ready() && started.elapsed() < READY_WAIT, "no wait for one that is busy");
+        // Only busy ones are left: one is waited for, once, and the others stay.
+        assert!(pool.checkout(addr).await.is_none());
+        assert!((READY_WAIT..READY_WAIT * 5).contains(&started.elapsed()));
+        assert_eq!((counts(&pool), opened.load(Relaxed)), ((1 + ASKED, 1, ASKED), 2 + ASKED));
+        drop((conn, answers));
+    }
+
+    #[tokio::test]
+    async fn closed_and_expired_ones_are_not_given() {
+        let ((addr, _), pool) = (app().await, pool(100, Duration::from_millis(80), LONG));
+        let (one, two) = (get(&pool, addr).await, get(&pool, addr).await);
+        pool.put(one);
+        pool.put(two);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(pool.checkout(addr).await.is_none());
+        assert_eq!(counts(&pool), (0, 0, 0));
+        // The address is forgotten with its last connection.
+        assert_eq!(pool.reap(), 0);
+        assert!(pool.addrs.read().unwrap().is_empty());
+        let conn = get(&pool, addr).await;
+        assert_eq!((pool.reap(), counts(&pool)), (0, (1, 1, 0)));
+        assert!(pool.addrs.read().unwrap().contains_key(&addr), "kept while one is in use");
+        drop(conn);
+        assert_eq!(counts(&pool), (0, 0, 0), "dropped: closed");
     }
 }

@@ -42,12 +42,7 @@ impl Router {
         let identity = Arc::new(IdentityStore::new(config.identity_dir.clone()));
         let routes = Arc::new(RouteStore::new());
         let tls = crate::tls::public_listener(Arc::new(CertificateResolver(routes.clone())))?;
-        let pool = Pool::new(
-            config.upstream_idle_timeout,
-            config.upstream_idle_per_addr,
-            config.max_upstream_idle,
-            config.upstream_connect_timeout,
-        );
+        let pool = Pool::new(config.upstream_idle_timeout, config.max_upstream_idle, config.upstream_connect_timeout);
         let (shutdown, _) = watch::channel(false);
         let (stopped, _) = watch::channel(false);
         Ok(Arc::new(Self {

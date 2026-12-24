@@ -46,8 +46,9 @@ pub struct Config {
     /// after that (crate::limits::source_may_take; also for connections). Over it:
     /// `503 overloaded`.
     pub request_budget_bytes: usize,
-    /// Idle upstream connections to all apps together: a sixteenth of the limit at
-    /// [`UPSTREAM_IDLE_COST`].
+    /// Upstream connections that may stay open however few were in use at once lately, to all
+    /// apps together: a sixteenth of the limit at [`UPSTREAM_IDLE_COST`]. Up to what was in use
+    /// at once they stay too: an idle one takes the memory its last request had (crate::pool).
     pub max_upstream_idle: usize,
     /// Caps set by hand above what the limit allows, lowered (logged at start).
     pub warnings: Vec<String>,
@@ -72,8 +73,6 @@ pub struct Config {
     /// Pooled upstream connections idle for this long are closed, so they
     /// never keep an app awake.
     pub upstream_idle_timeout: Duration,
-    /// Idle connections kept per upstream address.
-    pub upstream_idle_per_addr: usize,
 
     /// How long a request is held while its instance wakes. Long enough to
     /// outlast a restart of the node agent or the control plane: the wake is
@@ -364,7 +363,6 @@ impl Config {
             h2_max_streams: parse(env, &name("H2_MAX_STREAMS"))?.unwrap_or(100),
             upstream_connect_timeout: millis(env, &name("UPSTREAM_CONNECT_TIMEOUT_MS"), 2_000)?,
             upstream_idle_timeout: millis(env, &name("UPSTREAM_IDLE_TIMEOUT_MS"), 30_000)?,
-            upstream_idle_per_addr: parse(env, &name("UPSTREAM_IDLE_PER_ADDRESS"))?.unwrap_or(32),
             wake_hold: millis(env, &name("WAKE_HOLD_MS"), 30_000)?,
             release_hold: millis(env, &name("RELEASE_HOLD_MS"), 30_000)?,
             refused_hold: millis(env, &name("REFUSED_HOLD_MS"), 10_000)?,
