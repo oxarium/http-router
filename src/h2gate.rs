@@ -55,8 +55,11 @@ pub struct H2Shared {
     /// Bytes moved either way since the watcher last looked (a flag, not a clock: nothing on
     /// the path of a read or a write reads the time).
     moved: AtomicBool,
-    /// Told when the watcher ends the connection (memory over three quarters).
-    end: tokio::sync::Notify,
+    /// Set when the watcher ends the connection (memory over three quarters); the gate then
+    /// fails its reads and writes.
+    ending: AtomicBool,
+    /// The gate's task while it holds shares and waits to read (only such a gate is ended).
+    end_waker: std::sync::Mutex<Option<std::task::Waker>>,
 }
 
 impl H2Shared {
@@ -83,15 +86,22 @@ impl H2Shared {
         !self.moved.swap(false, Ordering::Relaxed)
     }
 
-    /// Ends the connection.
+    /// Ends the connection: its gate's next read or write fails.
     pub fn end(&self) {
-        self.end.notify_one();
+        self.ending.store(true, Ordering::Release);
+        let waker = self.end_waker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 
-    /// Until [`Self::end`].
-    pub async fn ended(&self) {
-        self.end.notified().await;
+    fn ending(&self) -> bool {
+        self.ending.load(Ordering::Acquire)
     }
+}
+
+fn ended() -> io::Error {
+    io::Error::other("ended: memory over, uploads held without moving")
 }
 
 /// What a stretch of frames carried.
@@ -279,6 +289,8 @@ pub struct H2Gate<S> {
     source: Option<Source>,
     slots: Vec<Slot>,
     taken: u64,
+    /// The waker last left in `H2Shared::end_waker` (it is taken only when the connection ends).
+    end_parked: Option<std::task::Waker>,
     /// More streams open than this ends the connection (see [`H2Gate::new`]).
     most_open: usize,
 }
@@ -300,6 +312,7 @@ impl<S> H2Gate<S> {
             source,
             slots: Vec::new(),
             taken: 0,
+            end_parked: None,
             most_open: 2 * max_streams as usize,
         }
     }
@@ -367,11 +380,28 @@ impl<S> H2Gate<S> {
 impl<S: AsyncRead + Unpin> AsyncRead for H2Gate<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        if this.shared.ending() {
+            return Poll::Ready(Err(ended()));
+        }
         if !this.settle(cx) {
             return Poll::Pending;
         }
         let before = buf.filled().len();
-        ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+        let Poll::Ready(read) = Pin::new(&mut this.inner).poll_read(cx, buf) else {
+            // Only a gate that holds shares can be ended: leave the waker for it, once per task.
+            if this.taken > 0 && !this.end_parked.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                let mut slot = this.shared.end_waker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                *slot = Some(cx.waker().clone());
+                drop(slot);
+                this.end_parked = Some(cx.waker().clone());
+                // Ended before the waker was in place: it was not woken.
+                if this.shared.ending() {
+                    return Poll::Ready(Err(ended()));
+                }
+            }
+            return Poll::Pending;
+        };
+        read?;
         let streams = &mut this.streams;
         let read = &buf.filled()[before..];
         this.received += this.reads.feed(read, &mut |k, f, id| streams.client_sent(k, f, id)).data;
@@ -388,6 +418,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for H2Gate<S> {
 impl<S: AsyncWrite + Unpin> AsyncWrite for H2Gate<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = &mut *self;
+        if this.shared.ending() {
+            return Poll::Ready(Err(ended()));
+        }
         let n = ready!(Pin::new(&mut this.inner).poll_write(cx, buf))?;
         let streams = &mut this.streams;
         this.writes.feed(&buf[..n], &mut |k, f, id| streams.router_sent(k, f, id));
@@ -403,6 +436,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2Gate<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
+        if this.shared.ending() {
+            return Poll::Ready(Err(ended()));
+        }
         let n = ready!(Pin::new(&mut this.inner).poll_write_vectored(cx, bufs))?;
         let mut left = n;
         for b in bufs {
@@ -436,6 +472,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2Gate<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn frame(kind: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
         let len = payload.len();
@@ -465,6 +502,34 @@ mod tests {
             }
             assert_eq!(total, Counted { data: 1300, window: 70_000 }, "in pieces of {cut}");
         }
+    }
+
+    /// A gate that holds shares and waits to read is woken when the watcher ends it, and fails.
+    #[tokio::test]
+    async fn an_ended_gate_is_woken_and_fails() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let limit = Limit::new(1 << 20);
+        let shared = Arc::new(H2Shared::default());
+        let mut gate = H2Gate::new(server, shared.clone(), limit.clone(), None, 100);
+        let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        bytes.extend(frame(HEADERS, 1, &[0; 20]));
+        bytes.extend(frame(0x0, 1, &vec![7; 2 * FREE as usize]));
+        client.write_all(&bytes).await.unwrap();
+        let mut buf = vec![0u8; bytes.len()];
+        gate.read_exact(&mut buf).await.unwrap();
+        let reader = tokio::spawn(async move {
+            let mut more = [0u8; 16];
+            let read = gate.read(&mut more).await;
+            (read, gate.taken)
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(limit.used() > 0, "holds shares");
+        shared.end();
+        let (read, taken) = tokio::time::timeout(Duration::from_secs(1), reader).await.unwrap().unwrap();
+        assert!(read.is_err(), "the read fails");
+        assert!(taken > 0);
+        drop(client);
     }
 
     #[test]

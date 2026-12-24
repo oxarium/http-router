@@ -154,11 +154,9 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
         let source = source_of(&router, peer);
         let gate = H2Gate::new(tls, shared.clone(), router.requests.clone(), source, config.h2_max_streams);
         let io = TokioIo::new(IdleStream::new(gate, config.idle_stream_timeout));
-        tokio::select! {
-            () = serve_h2(router.clone(), io, info) => {}
-            // Ended by the watcher: it held uploads without moving while memory was over.
-            () = shared.ended() => tracing::debug!(%peer, "connection ended: memory over, uploads held without moving"),
-        }
+        // Ended by the watcher (uploads held without moving while memory was over), the gate
+        // fails its reads and writes and hyper ends the connection.
+        serve_h2(router.clone(), io, info).await;
     } else {
         let info = Arc::new(ConnInfo { peer, listener, h2: None });
         serve_h1(router.clone(), TokioIo::new(IdleStream::new(tls, config.idle_stream_timeout)), info, Kind::Https)
