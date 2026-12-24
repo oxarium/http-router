@@ -737,7 +737,8 @@ async fn forward(
             _ => {
                 // A connection that was offered an upgrade is not reused.
                 let pool = (!websocket).then(|| router.pool.clone());
-                RespBody::streamed(incoming, track, conn, pool, progress, config.idle_stream_timeout)
+                let shares = crate::pieces::Shares::new(router.requests.clone(), track.source());
+                RespBody::streamed(incoming, track, conn, pool, progress, config.idle_stream_timeout, shares)
             }
         };
         let mut out = Response::new(body);

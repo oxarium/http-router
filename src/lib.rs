@@ -21,6 +21,7 @@ pub mod io;
 pub mod limits;
 pub mod listener;
 pub mod pages;
+pub mod pieces;
 pub mod pool;
 pub mod pressure;
 pub mod proxy;

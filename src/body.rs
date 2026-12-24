@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
 
 use crate::limits::{Slot, Source};
+use crate::pieces::Shares;
 use crate::pool::{Conn, Pool};
 use crate::stats::ServiceState;
 
@@ -266,6 +267,11 @@ impl Track {
         Self { state, bytes_out: 0, request: None }
     }
 
+    /// The address the request is counted for.
+    pub fn source(&self) -> Option<Source> {
+        self.request.as_ref().and_then(Slot::source)
+    }
+
     /// Keeps the request counted among those in flight until the last body byte.
     pub fn hold(&mut self, request: Slot) {
         self.request = Some(request);
@@ -306,6 +312,10 @@ pub struct Streamed {
     pool: Option<Arc<Pool>>,
     request: Arc<ReqProgress>,
     idle: IdleTimer,
+    /// What its pieces hold until written (crate::pieces).
+    shares: Shares,
+    /// A frame read from the app that waits for its share.
+    waiting: Option<Frame<Bytes>>,
 }
 
 impl Streamed {
@@ -331,6 +341,21 @@ impl Drop for Streamed {
     }
 }
 
+impl Streamed {
+    /// `frame` with its share, or `Pending` with it kept until a share is free.
+    fn send(&mut self, frame: Frame<Bytes>, cx: &Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
+        let len = frame.data_ref().map_or(0, Bytes::len);
+        if len > 0 && !self.shares.ready(len, cx) {
+            self.waiting = Some(frame);
+            return Poll::Pending;
+        }
+        Poll::Ready(Some(Ok(match frame.into_data() {
+            Ok(data) => Frame::data(self.shares.carry(data)),
+            Err(frame) => frame,
+        })))
+    }
+}
+
 /// A response body.
 pub enum RespBody {
     Empty,
@@ -352,8 +377,18 @@ impl RespBody {
         pool: Option<Arc<Pool>>,
         request: Arc<ReqProgress>,
         idle: Duration,
+        shares: Shares,
     ) -> Self {
-        let mut streamed = Streamed { inner, track, conn: Some(conn), pool, request, idle: IdleTimer::new(idle) };
+        let mut streamed = Streamed {
+            inner,
+            track,
+            conn: Some(conn),
+            pool,
+            request,
+            idle: IdleTimer::new(idle),
+            shares,
+            waiting: None,
+        };
         if streamed.inner.is_end_stream() {
             // No body (HEAD, 204, 304, `Content-Length: 0`): hyper will not
             // poll it.
@@ -373,6 +408,9 @@ impl Body for RespBody {
             Self::Empty => Poll::Ready(None),
             Self::Full(bytes) => Poll::Ready(bytes.take().filter(|b| !b.is_empty()).map(|b| Ok(Frame::data(b)))),
             Self::Streamed(s) => {
+                if let Some(frame) = s.waiting.take() {
+                    return s.send(frame, cx);
+                }
                 let frame = match Pin::new(&mut s.inner).poll_frame(cx) {
                     Poll::Ready(f) => f,
                     Poll::Pending => {
@@ -398,7 +436,7 @@ impl Body for RespBody {
                         if s.inner.is_end_stream() {
                             s.finish();
                         }
-                        Poll::Ready(Some(Ok(frame)))
+                        s.send(frame, cx)
                     }
                 }
             }
@@ -411,7 +449,7 @@ impl Body for RespBody {
             Self::Full(bytes) => bytes.as_ref().is_none_or(Bytes::is_empty),
             // Lets HTTP/2 end the stream with the last DATA frame instead
             // of an empty one; `Drop` returns the connection to the pool.
-            Self::Streamed(s) => s.inner.is_end_stream(),
+            Self::Streamed(s) => s.waiting.is_none() && s.inner.is_end_stream(),
         }
     }
 

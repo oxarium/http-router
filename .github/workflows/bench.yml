@@ -72,6 +72,10 @@ jobs:
             for side in base head; do
               taskset -c 2,3 target/release/attack --image "oxarium-http-router:$side" --memory-mb 256 --kernel-mb 91 \
                 --cpus 0,1 --seconds 5 --scenario request-speed | sed "s/^/$side $round /" | tee -a speed.txt || status=1
+              # A 1 GB server's router: 600 at once must pass there too.
+              taskset -c 2,3 target/release/attack --image "oxarium-http-router:$side" --memory-mb 128 --kernel-mb 91 \
+                --cpus 0,1 --seconds 5 --scenario request-speed --only small:600,wait:600 \
+                | sed "s/^/$side $round /; s/ speed \(small\|wait\) / speed \1-128MiB /" | tee -a speed.txt || status=1
             done
           done
           exit $status

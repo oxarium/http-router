@@ -58,6 +58,14 @@ pub struct Waiting {
 }
 
 impl Waiting {
+    /// `waker` is woken at the next [`Self::wake`] (also when it is not queued for a share).
+    pub fn park(&self, waker: &Waker) {
+        let mut w = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+        if !w.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            *w = Some(waker.clone());
+        }
+    }
+
     /// Wakes the task, if it waits.
     pub fn wake(&self) {
         let waker = self.waker.lock().unwrap_or_else(PoisonError::into_inner).take();

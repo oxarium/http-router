@@ -41,7 +41,9 @@ pub struct Config {
     /// Client connections on all listeners together: half of the limit at [`CONNECTION_COST`].
     pub max_client_connections: usize,
     /// What requests in flight may make the router hold together, in bytes: a quarter of the
-    /// limit ([`REQUEST_HEAD_COST`] each, and [`REQUEST_BODY_COST`] more with a body). One
+    /// limit ([`REQUEST_HEAD_COST`] each, the bytes of their answers while they wait to be
+    /// written (crate::pieces), what HTTP/2 clients upload until it is read (crate::h2gate),
+    /// and [`REQUEST_BODY_COST`] more with an HTTP/1.1 body). One
     /// client address gets half while less than half is in use, a quarter of what is free
     /// after that (crate::limits::source_may_take; also for connections). Over it:
     /// `503 overloaded`.
@@ -112,21 +114,26 @@ pub const MAX_CONNECTIONS: usize = 20_000;
 /// included), measured with `attack --scenario cost` on the release image in its container:
 /// 31.5 KiB over HTTP/1.1, 38.8 KiB over HTTP/2 (1 000 of each), so the larger, rounded up.
 pub const CONNECTION_COST: usize = 40 << 10;
-/// Response bytes buffered per HTTP/2 stream for a client that does not read.
-pub const H2_SEND_BUFFER: usize = 16 << 10;
+/// Response bytes buffered per HTTP/2 stream for a client that does not read (as before); what
+/// they hold is counted where they are (crate::pieces).
+pub const H2_SEND_BUFFER: usize = 64 << 10;
 /// What an HTTP/2 client may send before the router has read it, per stream and per connection
 /// (hyper's default, as before): one upload is as fast as 1 MiB per round trip allows (10 MiB/s
 /// at 100 ms). What the router holds of it is bounded where it reads (crate::h2gate).
 pub const H2_WINDOW: u32 = 1 << 20;
 /// What the kernel keeps unsent for a client (`TCP_NOTSENT_LOWAT`).
 pub const CLIENT_NOTSENT_LOWAT: u32 = 32 << 10;
-/// The most ciphertext a client's TLS session keeps that the socket has not taken (rustls's
-/// default is 64 KiB).
+/// The most ciphertext a client's TLS session keeps that the socket has not taken, while memory
+/// is tight (crate::pressure; in calm rustls's default, [`TLS_BUFFER_CALM`]).
 pub const TLS_BUFFER_LIMIT: usize = 32 << 10;
-/// What a request in flight may make the router hold: its send buffer, the buffers of its
-/// upstream connection and the client's TLS buffer; with a body, also what of it may be sent
-/// before the app reads ([`request_body_cost`]).
-pub const REQUEST_HEAD_COST: usize = H2_SEND_BUFFER + (32 << 10) + TLS_BUFFER_LIMIT;
+/// rustls's default.
+pub const TLS_BUFFER_CALM: usize = 64 << 10;
+/// What a request in flight costs before any of its bytes: its state and its upstream
+/// connection's buffers, measured with `attack --scenario cost` (per request waiting for its
+/// app); the bytes of its answer carry their own share while they wait to be written
+/// (crate::pieces), and with an HTTP/1.1 body also what of it may be sent before the app reads
+/// ([`request_body_cost`]).
+pub const REQUEST_HEAD_COST: usize = 16 << 10;
 /// An HTTP/1.1 body of unknown length costs this (an HTTP/2 one is counted as it arrives,
 /// crate::h2gate).
 pub const REQUEST_BODY_COST: usize = 256 << 10;
@@ -453,8 +460,8 @@ mod tests {
         let c = with(&[("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", "134217728")]).unwrap();
         assert_eq!(c.max_client_connections, (64 << 20) / CONNECTION_COST);
         assert_eq!(c.request_budget_bytes, 32 << 20);
-        // Several hundred open event streams (requests without a body) fit.
-        assert!(c.request_budget_bytes / REQUEST_HEAD_COST >= 400);
+        // 600 requests of one address at once (it may have half) fit.
+        assert!(c.request_budget_bytes / 2 / REQUEST_HEAD_COST >= 600);
         assert_eq!(c.max_upstream_idle, (8 << 20) / UPSTREAM_IDLE_COST);
         // A cap set by hand above what the limit allows is lowered, with a warning; one below it is kept.
         let c = with(&[

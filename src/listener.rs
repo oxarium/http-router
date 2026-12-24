@@ -14,11 +14,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
-use crate::config::{CLIENT_NOTSENT_LOWAT, TLS_BUFFER_LIMIT};
+use crate::config::CLIENT_NOTSENT_LOWAT;
 
 use crate::config::H2_SEND_BUFFER;
 use crate::h2gate::{H2Gate, H2Shared};
-use crate::io::IdleStream;
+use crate::io::{IdleStream, TightTls};
 use crate::limits::{Slot, Source};
 use crate::proxy::{self, ConnInfo, Listener};
 use crate::router::Router;
@@ -125,7 +125,7 @@ fn h1_builder(router: &Router) -> http1::Builder {
 async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAddr) {
     let config = &router.config;
     let acceptor = TlsAcceptor::from(router.tls.clone());
-    let mut tls = match tokio::time::timeout(config.tls_handshake_timeout, acceptor.accept(stream)).await {
+    let tls = match tokio::time::timeout(config.tls_handshake_timeout, acceptor.accept(stream)).await {
         Ok(Ok(tls)) => tls,
         Ok(Err(error)) => {
             // Includes clients without SNI and names without a certificate.
@@ -137,11 +137,10 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
             return;
         }
     };
-    // rustls keeps up to 64 KiB of ciphertext the socket did not take; at most this much here,
-    // also in calm: it is part of REQUEST_HEAD_COST, which a connection keeps for its life, and
-    // it fills only when the kernel's send buffer is full.
-    tls.get_mut().1.set_buffer_limit(Some(TLS_BUFFER_LIMIT));
-    let (_, session) = tls.get_ref();
+    // rustls keeps up to 64 KiB of ciphertext the socket did not take, less while memory is
+    // tight; it fills only when the kernel's send buffer is full.
+    let tls = TightTls::new(tls, router.pressure.clone());
+    let session = tls.session();
     let Some(sni) = session.server_name() else {
         return;
     };
@@ -225,7 +224,7 @@ where
         .timer(TokioTimer::new())
         .max_concurrent_streams(config.h2_max_streams)
         // What a client that does not read can make the router hold per
-        // stream (hyper's default is 400 KiB): crate::config::REQUEST_HEAD_COST.
+        // stream (hyper's default is 400 KiB); what it holds is counted (crate::pieces).
         .max_send_buf_size(H2_SEND_BUFFER)
         // What a client may send ahead; what of it the router holds is bounded where it reads
         // (crate::h2gate).

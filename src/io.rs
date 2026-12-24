@@ -1,5 +1,5 @@
-//! I/O wrappers: the idle timeout of client connections and byte counting
-//! for upgraded (WebSocket) streams.
+//! I/O wrappers: the idle timeout of client connections, byte counting
+//! for upgraded (WebSocket) streams and the TLS buffer that follows the memory's pressure.
 
 use std::future::Future;
 use std::io;
@@ -13,6 +13,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
 
+use crate::config::{TLS_BUFFER_CALM, TLS_BUFFER_LIMIT};
+use crate::pressure::Pressure;
 use crate::stats::ServiceState;
 
 /// Fails reads and writes with `TimedOut` once the stream has carried no
@@ -180,6 +182,70 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// A client's TLS stream whose buffer of ciphertext the socket has not taken is rustls's
+/// default in calm and [`TLS_BUFFER_LIMIT`] while memory is tight (crate::pressure), for the
+/// connections already open too: looked at on each write, which costs one atomic load.
+pub struct TightTls {
+    tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    pressure: Arc<Pressure>,
+    tight: bool,
+}
+
+impl TightTls {
+    pub fn new(tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>, pressure: Arc<Pressure>) -> Self {
+        let mut this = Self { tls, pressure, tight: false };
+        this.follow();
+        this
+    }
+
+    fn follow(&mut self) {
+        let tight = self.pressure.tight();
+        if tight != self.tight {
+            self.tight = tight;
+            let limit = if tight { TLS_BUFFER_LIMIT } else { TLS_BUFFER_CALM };
+            self.tls.get_mut().1.set_buffer_limit(Some(limit));
+        }
+    }
+
+    pub fn session(&self) -> &rustls::ServerConnection {
+        self.tls.get_ref().1
+    }
+}
+
+impl AsyncRead for TightTls {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tls).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TightTls {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.follow();
+        Pin::new(&mut self.tls).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.follow();
+        Pin::new(&mut self.tls).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.tls.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tls).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tls).poll_shutdown(cx)
     }
 }
 

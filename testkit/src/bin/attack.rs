@@ -85,6 +85,8 @@ struct Args {
     cpus: Option<String>,
     /// `--router-env NAME=VALUE`, repeatable: more of the router's settings.
     router_env: Vec<(String, String)>,
+    /// `--only LOAD:CLIENTS,…`: the runs of `request-speed` to make (all by default).
+    only: Option<Vec<String>>,
 }
 
 /// `--veth CLIENT_NS,APP_NS,LISTEN_IP,APP_IP`.
@@ -151,6 +153,7 @@ fn args() -> Args {
         worker_threads: None,
         cpus: None,
         router_env: Vec::new(),
+        only: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -165,6 +168,7 @@ fn args() -> Args {
             "--veth" => out.veth = Some(Veth::parse(&value)),
             "--worker-threads" => out.worker_threads = Some(value),
             "--cpus" => out.cpus = Some(value),
+            "--only" => out.only = Some(value.split(',').map(str::to_owned).collect()),
             "--router-env" => {
                 let (k, v) = value.split_once('=').expect("--router-env NAME=VALUE");
                 out.router_env.push((k.to_owned(), v.to_owned()));
@@ -994,7 +998,7 @@ end
 /// Answers a second as a browser or an API client sees them, a line per load:
 /// `speed <load> <clients> <answers/s> <p50 ms> <p95 ms> <p99 ms> <refused> <broken>
 /// <connections opened to the app per 1 000 answers> <router CPU µs per answer>`.
-async fn request_speed(router: &Router, app: &Upstream, seconds: u64) -> (String, bool) {
+async fn request_speed(router: &Router, app: &Upstream, seconds: u64, only: Option<&[String]>) -> (String, bool) {
     let script = router.dir.join("result.lua");
     std::fs::write(&script, WRK_RESULT).unwrap();
     let port = router.https.port();
@@ -1011,6 +1015,9 @@ async fn request_speed(router: &Router, app: &Upstream, seconds: u64) -> (String
     for (load, path, clients) in loads {
         let url = format!("https://{HOST}:{port}{path}");
         for &n in clients {
+            if only.is_some_and(|only| !only.iter().any(|o| *o == format!("{load}:{n}"))) {
+                continue;
+            }
             let run = |seconds: u64| {
                 let (h2, close) = (load == "http2", load == "new-connections");
                 let mut c = tokio::process::Command::new(if h2 { "h2load" } else { "wrk" });
@@ -1100,7 +1107,7 @@ async fn cost(router: &Router, tls: TlsOptions) -> String {
     let current = || router.cgroup().and_then(|d| Memory::of(&d)).map_or(0, |m| m.current);
     settle().await;
     let base = current();
-    let mut h1 = Vec::new();
+    let mut h1: Vec<H1> = Vec::new();
     for i in 0..1000u32 {
         let from = IpAddr::V4(Ipv4Addr::new(127, 0, 1, (i % 200) as u8 + 1));
         if let Ok(mut c) = H1::tls_from(from, router.https, HOST, &tls).await
@@ -1121,13 +1128,52 @@ async fn cost(router: &Router, tls: TlsOptions) -> String {
     }
     settle().await;
     let with_h2 = current();
+    // Requests in flight whose app answers late (`/hold`): what one holds beyond its connection,
+    // its upstream connection included. HTTP/1.1 on the connections of 200 addresses, HTTP/2 one
+    // stream on each of the first connections.
+    let answered = Tally::default();
+    let h1_count = h1.len();
+    // The rest stay open, so that the measure is of the requests only.
+    let rest = h1.split_off(h1_count.min(250));
+    let mut waiting = Vec::new();
+    for mut c in h1 {
+        let answered = answered.clone();
+        waiting.push(tokio::spawn(async move {
+            let req = client::request(Method::GET, HOST, "/hold").body(client::no_body()).unwrap();
+            if let Ok(r) = c.start(req).await {
+                answered.add(format!("status {}", r.status().as_u16()));
+            }
+        }));
+    }
+    settle().await;
+    let with_h1_waiting = current();
+    let mut streams = Vec::new();
+    for c in h2.iter().take(100) {
+        let mut s = c.handle();
+        let answered = answered.clone();
+        streams.push(tokio::spawn(async move {
+            let req = H2::request(Method::GET, HOST, "/hold").body(client::no_body()).unwrap();
+            if let Ok(r) = s.send_request(req).await {
+                answered.add(format!("status {}", r.status().as_u16()));
+            }
+        }));
+    }
+    settle().await;
+    let with_h2_waiting = current();
+    let answered_early = answered.line();
+    for t in waiting.into_iter().chain(streams) {
+        t.abort();
+    }
+    drop(rest);
     let kib = |a: u64, b: u64, n: usize| if n == 0 { 0.0 } else { b.saturating_sub(a) as f64 / 1024.0 / n as f64 };
     format!(
-        "per connection: {:.1} KiB TLS HTTP/1.1 idle ({}), {:.1} KiB TLS HTTP/2 idle ({}); base {:.1} MiB",
-        kib(base, with_h1, h1.len()),
-        h1.len(),
+        "per connection: {:.1} KiB TLS HTTP/1.1 idle ({}), {:.1} KiB TLS HTTP/2 idle ({}); per request waiting for its app: {:.1} KiB HTTP/1.1 (250), {:.1} KiB HTTP/2 (100), answered meanwhile: {answered_early}; base {:.1} MiB",
+        kib(base, with_h1, h1_count),
+        h1_count,
         kib(with_h1, with_h2, h2.len()),
         h2.len(),
+        kib(with_h2, with_h1_waiting, 250),
+        kib(with_h1_waiting, with_h2_waiting, 100),
         base as f64 / MIB
     )
 }
@@ -1510,7 +1556,7 @@ async fn main() {
                 (lines.join("; "), true)
             }
             "request-speed" => match &app {
-                Some(app) => request_speed(&router, app, args.seconds).await,
+                Some(app) => request_speed(&router, app, args.seconds, args.only.as_deref()).await,
                 None => ("not with --veth".to_owned(), false),
             },
             "upload-speed" => (upload_speed(https, t.h2()).await, true),
