@@ -213,6 +213,48 @@ async fn a_single_failing_replica_gives_502_after_one_retry() {
     assert_eq!(r.header("x-oxarium-error"), Some("upstream_failed"));
 }
 
+/// An instance that restarts closes all its connections at once, one of them with a request on its
+/// way. The retry of a GET takes none of the others, which end as well: it opens a new connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_retry_of_a_get_takes_no_other_old_connection() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let stack = Stack::start(&[]).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let restarted = Arc::new(AtomicBool::new(false));
+    let state = restarted.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { continue };
+            let state = state.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let old = !state.load(Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 || old && state.load(Ordering::SeqCst) {
+                        return; // closed without an answer
+                    }
+                    // Long enough for three requests to be under way at the same time.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await;
+                }
+            });
+        }
+    });
+    let host = stack.app("restarts", addr).await;
+    let (mut a, mut b, mut c) = (stack.h1(&host).await, stack.h1(&host).await, stack.h1(&host).await);
+    // Three connections to the instance, idle afterwards.
+    let (x, y, z) = tokio::join!(a.get(&host, "/"), b.get(&host, "/"), c.get(&host, "/"));
+    assert_eq!([x.unwrap().status, y.unwrap().status, z.unwrap().status], [200; 3]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    restarted.store(true, Ordering::SeqCst);
+    let r = a.get(&host, "/").await.unwrap();
+    assert_eq!(r.status, 200, "{:?}", r.header("x-oxarium-error"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_deployment_and_suspended_answer_503() {
     let stack = Stack::start(&[]).await;

@@ -664,7 +664,10 @@ async fn forward(
         };
 
         // ---- connect ---------------------------------------------------------
-        let conn = match router.pool.checkout(addr).await {
+        // The retry takes no pooled connection: an instance that restarts closes all of them at
+        // the same moment, and there is only one retry.
+        let pooled = if attempts.retried { None } else { router.pool.checkout(addr).await };
+        let conn = match pooled {
             Some(conn) => conn,
             None => match router.pool.connect(addr).await {
                 Ok(conn) => conn,
