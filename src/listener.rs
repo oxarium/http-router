@@ -139,8 +139,7 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
     };
     // rustls keeps up to 64 KiB of ciphertext the socket did not take, less while memory is
     // tight; it fills only when the kernel's send buffer is full.
-    let tls = TightTls::new(tls, router.pressure.clone());
-    let session = tls.session();
+    let session = tls.get_ref().1;
     let Some(sni) = session.server_name() else {
         return;
     };
