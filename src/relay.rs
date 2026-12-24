@@ -1,8 +1,9 @@
 //! Copies both ways between the two sides of an upgraded connection (a WebSocket).
 //!
 //! `tokio::io::copy_bidirectional` keeps two buffers for as long as the tunnel lives. Here a
-//! direction has a buffer only while there is something in it, so a quiet WebSocket costs
-//! little more than its connection. While a tunnel moves data it holds a share of the request
+//! direction reads into a buffer of its worker thread and writes from it at once; only what the
+//! writer does not take is kept, in a buffer of the tunnel's own until it is written. A quiet
+//! WebSocket costs little more than its connection, and a moving one allocates nothing. While a tunnel moves data it holds a share of the request
 //! budget (crate::limits) for what it can then hold: its two buffers and the client's unsent
 //! TLS. When there is no share to be had it does not read until there is: a tunnel whose
 //! client does not read cannot make the router hold more than the budget allows.
@@ -36,11 +37,17 @@ pub struct Budget {
     pub idle: Duration,
 }
 
+thread_local! {
+    /// Where a direction reads, one per worker thread: what the writer takes at once never
+    /// leaves it, so a moving tunnel allocates nothing.
+    static SCRATCH: std::cell::RefCell<[u8; RELAY_BUFFER]> = const { std::cell::RefCell::new([0; RELAY_BUFFER]) };
+}
+
 #[derive(Default)]
 struct Direction {
-    buf: Option<Box<[u8]>>,
+    /// Read and not yet written (only what the writer did not take at once).
+    rest: Vec<u8>,
     pos: usize,
-    end: usize,
     /// Written since the last flush.
     unflushed: bool,
     /// The reader has ended.
@@ -56,9 +63,19 @@ enum Step {
     Busy,
 }
 
+/// What one read into the scratch buffer came to.
+enum Read {
+    /// Bytes, all written.
+    Written,
+    /// Bytes, some kept in `rest` (the writer is full).
+    Kept,
+    Eof,
+    Nothing,
+}
+
 impl Direction {
     fn holds(&self) -> bool {
-        self.pos < self.end || self.unflushed
+        self.pos < self.rest.len() || self.unflushed
     }
 
     /// Moves what it can; `may_read`: whether it may read more (it holds a share).
@@ -68,42 +85,61 @@ impl Direction {
         W: AsyncWrite + Unpin,
     {
         loop {
-            if self.pos < self.end {
-                let buf = self.buf.as_deref().unwrap_or_default();
-                match Pin::new(&mut *w).poll_write(cx, &buf[self.pos..self.end]) {
+            while self.pos < self.rest.len() {
+                match Pin::new(&mut *w).poll_write(cx, &self.rest[self.pos..]) {
                     Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                     Poll::Ready(Ok(n)) => {
                         self.pos += n;
                         self.unflushed = true;
-                        continue;
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => return Poll::Ready(Ok(Step::Busy)),
                 }
+            }
+            if !self.rest.is_empty() {
+                // All written: the buffer goes.
+                (self.rest, self.pos) = (Vec::new(), 0);
             }
             if self.eof {
                 ready!(Pin::new(&mut *w).poll_shutdown(cx))?;
                 return Poll::Ready(Ok(Step::Done));
             }
             if !may_read {
-                self.buf = None;
                 return Poll::Ready(Ok(if self.unflushed { Step::Busy } else { Step::Quiet }));
             }
-            let buf = self.buf.get_or_insert_with(|| vec![0; RELAY_BUFFER].into_boxed_slice());
-            let mut rb = ReadBuf::new(buf);
-            match Pin::new(&mut *r).poll_read(cx, &mut rb) {
-                Poll::Ready(Ok(())) => {
-                    let n = rb.filled().len();
-                    (self.pos, self.end) = (0, n);
-                    if n == 0 {
-                        self.eof = true;
-                        self.buf = None;
+            let read = SCRATCH.with_borrow_mut(|scratch| -> io::Result<Read> {
+                let mut rb = ReadBuf::new(scratch);
+                match Pin::new(&mut *r).poll_read(cx, &mut rb) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(e)) => return Err(e),
+                    Poll::Pending => return Ok(Read::Nothing),
+                }
+                let n = rb.filled().len();
+                if n == 0 {
+                    return Ok(Read::Eof);
+                }
+                let mut at = 0;
+                while at < n {
+                    match Pin::new(&mut *w).poll_write(cx, &scratch[at..n]) {
+                        Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                        Poll::Ready(Ok(m)) => {
+                            at += m;
+                            self.unflushed = true;
+                        }
+                        Poll::Ready(Err(e)) => return Err(e),
+                        Poll::Pending => {
+                            self.rest = scratch[at..n].to_vec();
+                            return Ok(Read::Kept);
+                        }
                     }
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => {
-                    // Nothing to copy: the buffer goes until there is.
-                    self.buf = None;
+                Ok(Read::Written)
+            })?;
+            match read {
+                Read::Written => {}
+                Read::Kept => return Poll::Ready(Ok(Step::Busy)),
+                Read::Eof => self.eof = true,
+                Read::Nothing => {
                     if self.unflushed {
                         match Pin::new(&mut *w).poll_flush(cx) {
                             Poll::Ready(Ok(())) => self.unflushed = false,
