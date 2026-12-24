@@ -1612,6 +1612,8 @@ const GONE_APP_NET: &str = "10.77.0.2/24";
 const GONE_APP: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 77, 0, 2)), 8080);
 /// The address of the new TLS connections beside the waiting requests.
 const CHURN: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 6));
+/// Where the new requests for the gone app come from.
+const PROBE: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 8));
 
 /// `attack --silent-app ADDR SECONDS`: accepts, reads what comes and never answers; ends after
 /// SECONDS (it runs under sudo, out of reach of kill_on_drop).
@@ -1765,6 +1767,31 @@ async fn gone_app(
             }
         }));
     }
+    // New requests for the app all along (4 a second, each given up after 3 s by its client):
+    // the ones that come while its route sleeps are what makes the router ask the agent.
+    {
+        let (tls, tally) = (tls.clone(), tally.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(250));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            while Instant::now() < end {
+                tick.tick().await;
+                let (tls, tally) = (tls.clone(), tally.clone());
+                tokio::spawn(async move {
+                    let round = async {
+                        let mut c =
+                            H1::tls_from(PROBE, https, GONE_HOST, &tls).await.map_err(|e| format!("connect: {e}"))?;
+                        c.get(GONE_HOST, "/").await.map(|r| r.status)
+                    };
+                    match tokio::time::timeout(Duration::from_secs(3), round).await {
+                        Ok(Ok(status)) => tally.add(format!("new: status {status}")),
+                        Ok(Err(e)) => tally.add(format!("new: {}", short(&e))),
+                        Err(_) => tally.add("new: given up after 3 s"),
+                    }
+                });
+            }
+        }));
+    }
     let (churn_ok, churn_failed, churn_busy) =
         (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     {
@@ -1800,7 +1827,9 @@ async fn gone_app(
     let anon = || router.cgroup().and_then(|d| Memory::of(&d)).map_or(0, |m| m.anon);
     let mut samples: Vec<(Duration, u64)> = Vec::new();
     let (mut flaps, mut link_failed) = (0u32, false);
-    let mut next = t0 + Duration::from_secs(5);
+    // The first change after the churn beside it has settled (its 600 open at most).
+    let first = Duration::from_secs(10);
+    let mut next = t0 + first;
     let mut down_until: Option<Instant> = None;
     while Instant::now() < end {
         let now = Instant::now();
@@ -1828,9 +1857,8 @@ async fn gone_app(
     let _ = app.start_kill();
     gone_cleanup().await;
 
-    // Before the first change (from 3 s on, the waiting requests in place) and after it.
-    let first = Duration::from_secs(5);
-    let base = samples.iter().filter(|(at, _)| *at >= Duration::from_secs(3) && *at < first).map(|s| s.1).max();
+    // Before the first change (from 6 s on: the waiting requests in place, the churn settled) and after it.
+    let base = samples.iter().filter(|(at, _)| *at >= Duration::from_secs(6) && *at < first).map(|s| s.1).max();
     let after = samples.iter().filter(|(at, _)| *at >= first).map(|s| s.1).max();
     let mib = |b: u64| b as f64 / MIB;
     let every5: Vec<String> = samples
@@ -1838,7 +1866,7 @@ async fn gone_app(
         .map(|c| format!("{:.1}", mib(c.iter().map(|s| s.1).max().unwrap_or(0))))
         .collect();
     let (Some(base), Some(after)) = (base, after) else {
-        return ("too short to compare (needs more than 5 s)".to_owned(), false);
+        return ("too short to compare (needs more than 10 s)".to_owned(), false);
     };
     let grew = after.saturating_sub(base);
     let ok = grew <= 5 << 20 && !link_failed && flaps > 0;
