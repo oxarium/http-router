@@ -932,6 +932,16 @@ mod future_sizes {
             _,
         >(super::forward);
         let send = size5::<&'static Router, Conn, Request<UpBody>, &'static ReqProgress, Duration, _>(super::send);
-        assert_eq!((handle, forward, send), (0, 0, 0), "future sizes in bytes: handle, forward, send");
+        let slot = (
+            std::mem::size_of::<Request<UpBody>>(),
+            std::mem::size_of::<UpBody>(),
+            std::mem::size_of::<http::request::Parts>(),
+            std::mem::size_of::<Incoming>(),
+        );
+        assert_eq!(
+            (handle, forward, send, slot),
+            (0, 0, 0, (0, 0, 0, 0)),
+            "sizes in bytes: futures handle, forward, send; Request<UpBody>, UpBody, Parts, Incoming"
+        );
     }
 }
