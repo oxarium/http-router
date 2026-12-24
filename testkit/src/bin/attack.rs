@@ -1258,6 +1258,5 @@ async fn main() {
         }
         router.stop();
     }
-    drop(app);
     std::process::exit(i32::from(!passed));
 }
