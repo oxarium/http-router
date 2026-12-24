@@ -10,6 +10,7 @@
 
 pub mod analytics;
 pub mod body;
+pub mod closer;
 pub mod config;
 pub mod cpclient;
 pub mod h2gate;
