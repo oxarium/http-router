@@ -140,15 +140,35 @@ impl Limit {
     /// it fits.
     pub async fn take_in_turn(self: &Arc<Self>, source: Option<Source>, amount: usize) -> Slot {
         let waiting = Arc::new(Waiting::default());
-        std::future::poll_fn(|cx| match self.take_or_wait(source, amount, &waiting, cx.waker()) {
+        // Given up (a timeout dropped this future): out of the queue now, not at the next share
+        // given back.
+        let leave = Leave { limit: self, waiting: &waiting };
+        let slot = std::future::poll_fn(|cx| match self.take_or_wait(source, amount, &waiting, cx.waker()) {
             Some(slot) => std::task::Poll::Ready(slot),
             None => std::task::Poll::Pending,
         })
-        .await
+        .await;
+        std::mem::forget(leave);
+        slot
     }
 
     pub fn used(&self) -> usize {
         self.used.lock().unwrap_or_else(PoisonError::into_inner).all
+    }
+}
+
+/// Takes a waiter that gave up out of the queue.
+struct Leave<'a> {
+    limit: &'a Limit,
+    waiting: &'a Arc<Waiting>,
+}
+
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        if self.waiting.queued.load(Ordering::Acquire) {
+            let mut used = self.limit.used.lock().unwrap_or_else(PoisonError::into_inner);
+            used.waiting.retain(|w| !Arc::ptr_eq(w, self.waiting));
+        }
     }
 }
 
@@ -257,6 +277,15 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::AcqRel);
         }
+    }
+
+    #[tokio::test]
+    async fn one_that_gives_up_waiting_leaves_the_queue_at_once() {
+        let limit = Limit::new(100);
+        let _held = limit.take(None, 100).unwrap();
+        let gave_up = tokio::time::timeout(std::time::Duration::from_millis(20), limit.take_in_turn(None, 10)).await;
+        assert!(gave_up.is_err());
+        assert_eq!(limit.used.lock().unwrap().waiting.len(), 0);
     }
 
     #[test]
