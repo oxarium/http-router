@@ -97,7 +97,7 @@ async fn connect_app(addr: SocketAddr, tight: bool) -> io::Result<TcpStream> {
 
 /// One upstream connection, ready for a request.
 pub struct Conn {
-    pub sender: SendRequest<UpBody>,
+    pub sender: SendRequest<Box<UpBody>>,
     pub addr: SocketAddr,
     /// Taken from the pool: the upstream may have closed it meanwhile.
     pub reused: bool,
@@ -136,7 +136,7 @@ impl Addr {
 }
 
 struct Idle {
-    sender: SendRequest<UpBody>,
+    sender: SendRequest<Box<UpBody>>,
     since: Instant,
 }
 
@@ -205,7 +205,7 @@ impl Pool {
     /// An idle connection to `addr`: the newest that is ready among the last few, else the
     /// oldest if it is (its task has long seen the end of its last answer), else the newest.
     /// Never walks the whole list: a busy app has hundreds, and every request comes here.
-    fn take(&self, addr: SocketAddr) -> Option<(SendRequest<UpBody>, Lease)> {
+    fn take(&self, addr: SocketAddr) -> Option<(SendRequest<Box<UpBody>>, Lease)> {
         let home = self.addrs.read().unwrap_or_else(PoisonError::into_inner).get(&addr)?.clone();
         let now = Instant::now();
         let mut gone = 0;
@@ -273,7 +273,7 @@ impl Pool {
         let _ = stream.set_nodelay(true);
         let (sender, conn) = http1::Builder::new()
             .max_buf_size(MAX_RESPONSE_BUFFER)
-            .handshake::<_, UpBody>(TokioIo::new(AppStream::new(stream, self.pressure.clone())))
+            .handshake::<_, Box<UpBody>>(TokioIo::new(AppStream::new(stream, self.pressure.clone())))
             .await
             .map_err(io::Error::other)?;
         tokio::spawn(async move {
@@ -397,7 +397,8 @@ mod tests {
 
     /// Sends a request; the answer (dropping it before it is there closes the connection).
     fn ask(conn: &mut Conn, path: &str) -> impl Future<Output = hyper::Result<http::Response<Incoming>>> + use<> {
-        conn.sender.send_request(http::Request::get(path).header("host", "app").body(UpBody::empty().0).unwrap())
+        conn.sender
+            .send_request(http::Request::get(path).header("host", "app").body(Box::new(UpBody::empty().0)).unwrap())
     }
 
     fn counts(pool: &Pool) -> (usize, usize, usize) {

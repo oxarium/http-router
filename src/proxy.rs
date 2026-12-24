@@ -380,7 +380,7 @@ enum SendError {
     Failed(String),
     /// A pooled connection was closed and a new one was refused: nothing
     /// was sent, and the request comes back for the next try.
-    Refused(String, Box<Request<UpBody>>),
+    Refused(String, Box<Request<Box<UpBody>>>),
     /// No response head within the limit.
     HeadTimeout,
 }
@@ -393,8 +393,10 @@ struct UpstreamHead {
 }
 
 impl UpstreamHead {
-    fn request(&self, body: UpBody) -> Request<UpBody> {
-        let mut request = Request::new(body);
+    /// The body is boxed: hyper's channel to the upstream keeps 32 slots the size of a request
+    /// for the connection's life (crate::config::REQUEST_HEAD_COST).
+    fn request(&self, body: UpBody) -> Request<Box<UpBody>> {
+        let mut request = Request::new(Box::new(body));
         *request.method_mut() = self.method.clone();
         *request.uri_mut() = self.uri.clone();
         *request.headers_mut() = self.headers.clone();
@@ -407,7 +409,7 @@ impl UpstreamHead {
 async fn send(
     router: &Router,
     mut conn: Conn,
-    mut request: Request<UpBody>,
+    mut request: Request<Box<UpBody>>,
     progress: &ReqProgress,
     head_timeout: Duration,
 ) -> Result<(Response<Incoming>, Conn), SendError> {
@@ -931,17 +933,13 @@ mod future_sizes {
             Option<Arc<crate::h2gate::H2Shared>>,
             _,
         >(super::forward);
-        let send = size5::<&'static Router, Conn, Request<UpBody>, &'static ReqProgress, Duration, _>(super::send);
-        let slot = (
-            std::mem::size_of::<Request<UpBody>>(),
-            std::mem::size_of::<UpBody>(),
-            std::mem::size_of::<http::request::Parts>(),
-            std::mem::size_of::<Incoming>(),
-        );
-        assert_eq!(
-            (handle, forward, send, slot),
-            (0, 0, 0, (0, 0, 0, 0)),
-            "sizes in bytes: futures handle, forward, send; Request<UpBody>, UpBody, Parts, Incoming"
-        );
+        let send = size5::<&'static Router, Conn, Request<Box<UpBody>>, &'static ReqProgress, Duration, _>(super::send);
+        // Debug build sizes (measured: 4 176, 3 424, 1 808 bytes); a request holds the first, which
+        // holds the other two.
+        assert!(handle <= 4608 && forward <= 3840 && send <= 2048, "futures: {handle}, {forward}, {send} bytes");
+        // hyper's channel to an upstream keeps 32 slots of a request for the connection's life
+        // (296 bytes with the body inline).
+        let slot = std::mem::size_of::<Request<Box<UpBody>>>();
+        assert!(slot <= 192, "a request in the upstream's channel: {slot} bytes");
     }
 }

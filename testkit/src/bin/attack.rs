@@ -1131,6 +1131,26 @@ async fn cost(router: &Router, tls: TlsOptions) -> String {
     // Requests in flight whose app answers late (`/hold`): what one holds beyond its connection,
     // its upstream connection included. HTTP/1.1 on the connections of 200 addresses, HTTP/2 one
     // stream on each of the first connections.
+    // A warm-up first, so that what the runtime and the allocator grow once is not counted as
+    // the first protocol's: 100 streams on the last HTTP/2 connections, then reset.
+    let warm: Vec<_> = h2
+        .iter()
+        .rev()
+        .take(100)
+        .map(|c| {
+            let mut s = c.handle();
+            tokio::spawn(async move {
+                let req = H2::request(Method::GET, HOST, "/hold").body(client::no_body()).unwrap();
+                let _ = s.send_request(req).await;
+            })
+        })
+        .collect();
+    settle().await;
+    for w in warm {
+        w.abort();
+    }
+    settle().await;
+    let warmed = current();
     let answered = Tally::default();
     let h1_count = h1.len();
     // The rest stay open, so that the measure is of the requests only.
@@ -1172,7 +1192,7 @@ async fn cost(router: &Router, tls: TlsOptions) -> String {
         h1_count,
         kib(with_h1, with_h2, h2.len()),
         h2.len(),
-        kib(with_h2, with_h1_waiting, 250),
+        kib(warmed, with_h1_waiting, 250),
         kib(with_h1_waiting, with_h2_waiting, 100),
         base as f64 / MIB
     )
