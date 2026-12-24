@@ -897,3 +897,41 @@ mod tests {
         assert_eq!(https_location("example.com", 443, &Uri::from_static("*")), "https://example.com/");
     }
 }
+
+#[cfg(test)]
+mod future_sizes {
+    use super::*;
+
+    fn size3<A, B, C, F>(_: fn(A, B, C) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    fn size5<A, B, C, D, E, F>(_: fn(A, B, C, D, E) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn size9<A, B, C, D, E, G, H, I, J, F>(_: fn(A, B, C, D, E, G, H, I, J) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    /// What a request in flight holds in its future (one task per HTTP/2 stream).
+    #[test]
+    fn the_futures_of_a_request() {
+        let handle = size3::<&'static Arc<Router>, &'static ConnInfo, Request<Incoming>, _>(super::handle);
+        let forward = size9::<
+            &'static Arc<Router>,
+            Arc<Service>,
+            http::request::Parts,
+            Incoming,
+            &'static Forwarding<'static>,
+            Option<&'static str>,
+            Instant,
+            Slot,
+            Option<Arc<crate::h2gate::H2Shared>>,
+            _,
+        >(super::forward);
+        let send = size5::<&'static Router, Conn, Request<UpBody>, &'static ReqProgress, Duration, _>(super::send);
+        assert_eq!((handle, forward, send), (0, 0, 0), "future sizes in bytes: handle, forward, send");
+    }
+}
