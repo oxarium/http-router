@@ -252,3 +252,70 @@ async fn health_endpoint() {
     s.read_to_string(&mut out).await.unwrap();
     assert!(out.starts_with("HTTP/1.1 503"), "{out}");
 }
+
+/// 300 clients at once against one app that answers in 2-5 ms: the connections to the app that
+/// come back together stay pooled, so after the first second the router opens (almost) none.
+/// Each one closed and opened again would cost a connect, an accept, a task on both sides and a
+/// port in TIME_WAIT for a minute (about 470 a second to one address and `connect` fails).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_app_keeps_its_connections() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use oxarium_http_router_testkit::upstream::{handler, text};
+
+    const CLIENTS: usize = 300;
+    // Room for 300 idle connections to one app (a sixteenth of the limit for idle ones).
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", "1073741824")]).await;
+    let n = Arc::new(AtomicU64::new(0));
+    let app = Upstream::start(handler(move |_req| {
+        let n = n.clone();
+        async move {
+            let ms = 2 + n.fetch_add(1, Ordering::Relaxed) % 4;
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            text(200, "ok")
+        }
+    }))
+    .await;
+    let host = app_host("busy");
+    stack
+        .update(|r| {
+            let mut s = ServiceSpec::new("busy", "env-a", "busy").upstream(UpstreamSpec::running("busy-1", app.addr));
+            s.max_requests = None;
+            r.service(s);
+            r.host(&host, "busy", Some("wild"));
+        })
+        .await;
+    let mut conns = Vec::with_capacity(CLIENTS);
+    for _ in 0..CLIENTS {
+        conns.push(stack.h1(&host).await);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(AtomicU64::new(0));
+    let mut tasks = Vec::new();
+    for mut c in conns {
+        let (stop, failed, host) = (stop.clone(), failed.clone(), host.clone());
+        tasks.push(tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                if !c.get(&host, "/").await.is_ok_and(|r| r.status == 200) {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (opened, asked) = (app.connections(), app.requests());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    stop.store(true, Ordering::Relaxed);
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let (opened, asked) = (app.connections() - opened, app.requests() - asked);
+    eprintln!(
+        "{CLIENTS} clients, 3 s after the first: {asked} requests, {opened} connections opened to the app, {:.1} per 1 000 requests",
+        opened as f64 * 1000.0 / asked.max(1) as f64
+    );
+    assert_eq!(failed.load(Ordering::Relaxed), 0, "every request answered");
+    assert!(asked > 3_000, "the app was busy ({asked} requests)");
+    assert!(opened <= 10, "{opened} connections opened to the app after the first second");
+}
