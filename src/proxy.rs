@@ -4,7 +4,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use http::header::HeaderValue;
@@ -44,6 +44,21 @@ pub struct ConnInfo {
     pub listener: Listener,
     /// An HTTP/2 connection's gate: told what of the request bodies was taken out of it.
     pub h2: Option<Arc<crate::h2gate::H2Shared>>,
+    /// Whether it brought a request: one that did not was opened for a request that is still to come.
+    pub asked: AtomicBool,
+}
+
+impl ConnInfo {
+    pub fn new(peer: SocketAddr, listener: Listener, h2: Option<Arc<crate::h2gate::H2Shared>>) -> Self {
+        Self { peer, listener, h2, asked: AtomicBool::new(false) }
+    }
+
+    /// A request came. Written once: every request of the connection reads what lies beside it.
+    pub fn note_request(&self) {
+        if !self.asked.load(Ordering::Relaxed) {
+            self.asked.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// How long an upgraded connection stays open after one side closed it.

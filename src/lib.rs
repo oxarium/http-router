@@ -35,7 +35,7 @@ pub mod tls;
 pub mod wake;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use tokio::net::TcpListener;
@@ -86,6 +86,9 @@ impl Listeners {
     }
 }
 
+/// How many connections may wait at a listener.
+pub(crate) const BACKLOG: u32 = 4096;
+
 /// How long a replacement waits for the previous router to free the health port.
 const HEALTH_PORT_WAIT: Duration = Duration::from_secs(60);
 
@@ -126,7 +129,7 @@ fn bind_with(addr: SocketAddr, reuseport: bool) -> std::io::Result<TcpListener> 
     socket.set_reuseaddr(true)?;
     socket.set_reuseport(reuseport)?;
     socket.bind(addr).map_err(|e| std::io::Error::new(e.kind(), format!("cannot bind {addr}: {e}")))?;
-    socket.listen(4096)
+    socket.listen(BACKLOG)
 }
 
 /// Starts every task of a router and returns it. The listeners run until
@@ -140,13 +143,14 @@ pub fn start(config: Config, listeners: Listeners) -> Result<Arc<Router>, rustls
     background(&router, cpclient::run_reports(router.clone()));
     background(&router, router.clone().run_reaper());
     background(&router, router.clone().run_pressure());
-    for listener in listeners.https {
-        tokio::spawn(listener::run(router.clone(), listener, Kind::Https));
-    }
-    for listener in listeners.http {
-        tokio::spawn(listener::run(router.clone(), listener, Kind::Http));
-    }
-    tokio::spawn(listener::run(router.clone(), listeners.internal, Kind::Internal));
+    let https = listeners.https.into_iter().map(|listener| (listener, Kind::Https));
+    let http = listeners.http.into_iter().map(|listener| (listener, Kind::Http));
+    let accepting = https
+        .chain(http)
+        .chain([(listeners.internal, Kind::Internal)])
+        .map(|(listener, kind)| tokio::spawn(listener::run(router.clone(), listener, kind)))
+        .collect();
+    *router.accepting.lock().unwrap_or_else(PoisonError::into_inner) = accepting;
     let health_router = router.clone();
     background(&router, async move {
         let listener = match listeners.health {
@@ -178,6 +182,11 @@ fn background(router: &Arc<Router>, task: impl std::future::Future<Output = ()> 
 pub async fn shutdown(router: &Arc<Router>) {
     router.begin_shutdown();
     let deadline = tokio::time::Instant::now() + router.config.shutdown_grace;
+    // While an accept loop runs, a connection may be accepted that is not counted yet.
+    let accepting = std::mem::take(&mut *router.accepting.lock().unwrap_or_else(PoisonError::into_inner));
+    for accept_loop in accepting {
+        let _ = tokio::time::timeout_at(deadline, accept_loop).await;
+    }
     while router.connections.used() > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }

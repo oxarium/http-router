@@ -41,6 +41,10 @@ pub struct Router {
     pub gates: std::sync::Mutex<Vec<std::sync::Weak<crate::h2gate::H2Shared>>>,
     /// Requests refused with `503 overloaded` since the start (`GET /healthz`).
     pub overloaded: std::sync::atomic::AtomicU64,
+    /// The accept loops: a stop waits for their end before it counts the connections that are left.
+    pub accepting: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The same as `shutdown`, for every answer to ask.
+    leaving: std::sync::atomic::AtomicBool,
     shutdown: watch::Sender<bool>,
     stopped: watch::Sender<bool>,
 }
@@ -73,6 +77,8 @@ impl Router {
             pressure,
             gates: std::sync::Mutex::default(),
             overloaded: std::sync::atomic::AtomicU64::new(0),
+            accepting: std::sync::Mutex::default(),
+            leaving: std::sync::atomic::AtomicBool::new(false),
             shutdown,
             stopped,
             config,
@@ -92,7 +98,7 @@ impl Router {
     }
 
     pub fn shutting_down(&self) -> bool {
-        *self.shutdown.borrow()
+        self.leaving.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -100,6 +106,7 @@ impl Router {
     }
 
     pub fn begin_shutdown(&self) {
+        self.leaving.store(true, std::sync::atomic::Ordering::Relaxed);
         self.shutdown.send_replace(true);
     }
 

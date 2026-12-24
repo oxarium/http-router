@@ -4,8 +4,11 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use http::StatusCode;
+use http::header::{CONNECTION, HeaderValue};
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -50,58 +53,91 @@ async fn stopping(shutdown: &mut watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|stopping| *stopping).await;
 }
 
+/// How long a stopping router goes on with an HTTP/1.1 connection that is idle: the client's next request may be
+/// on its way already. Its answer says `connection: close`.
+const LEAVING: Duration = Duration::from_millis(250);
+
+/// How long it waits for the request a connection was opened for. Closed before it comes, the client gets no
+/// answer at all, and not every client tries again.
+const FIRST_REQUEST: Duration = Duration::from_secs(2);
+
+/// Resolves when the router leaves a connection: `idle` after shutdown began, or [`FIRST_REQUEST`] after it while
+/// the connection has not brought a request.
+async fn leaving(shutdown: &mut watch::Receiver<bool>, info: &ConnInfo, idle: Duration) {
+    stopping(shutdown).await;
+    tokio::time::sleep(idle).await;
+    if !info.asked.load(Ordering::Relaxed) {
+        tokio::time::sleep(FIRST_REQUEST.saturating_sub(idle)).await;
+    }
+}
+
 /// Accepts connections until shutdown begins. Over the connection cap, new
 /// connections are closed at once.
 pub async fn run(router: Arc<Router>, listener: TcpListener, kind: Kind) {
     let mut shutdown = router.subscribe_shutdown();
     loop {
-        let (stream, peer) = tokio::select! {
+        tokio::select! {
             r = listener.accept() => match r {
-                Ok(x) => x,
+                Ok((stream, peer)) => serve(&router, stream, peer, kind),
                 Err(e) => {
                     // EMFILE and the like: pause instead of spinning.
                     tracing::warn!(error = %e, "accept failed");
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
                 }
             },
-            () = stopping(&mut shutdown) => return,
-        };
-        let Some(slot) = take_slot(&router, peer) else {
-            tracing::debug!(%peer, "connection refused: too many client connections (of this address or all)");
-            continue;
-        };
-        // The watcher looks while there are connections (crate::pressure).
-        router.pressure.wake();
-        let tight = router.pressure.tight();
-        let _ = stream.set_nodelay(true);
-        // While memory is tight, what the kernel keeps unsent for a client: without it the send
-        // buffer of a client that read fast and then stopped grows to tcp_wmem's 4 MiB, charged
-        // to the router's container where no budget sees it. What is under way is not bounded by
-        // it. In calm the kernel sizes it as it likes.
-        if tight && let Err(error) = socket2::SockRef::from(&stream).set_tcp_notsent_lowat(CLIENT_NOTSENT_LOWAT) {
-            tracing::warn!(%error, "cannot bound what the kernel keeps unsent for a client");
+            () = stopping(&mut shutdown) => break,
         }
-        // How long sent data may stay unacknowledged (the kernel's default is about 15 minutes):
-        // as long as a stream may be idle, not shorter, as a paused stream closes its window.
-        let user_timeout = Some(router.config.idle_stream_timeout);
-        if let Err(error) = socket2::SockRef::from(&stream).set_tcp_user_timeout(user_timeout) {
-            tracing::warn!(%error, "cannot set the TCP user timeout of a client");
-        }
-        let router = router.clone();
-        tokio::spawn(async move {
-            let _slot = slot;
-            // A router that just started (a replacement next to the old one) has no hosts and no
-            // certificates yet: hold the connection until the first snapshot instead of failing it.
-            if !router.routes.has_snapshot() {
-                router.routes.first_snapshot(FIRST_SNAPSHOT_WAIT).await;
-            }
-            match kind {
-                Kind::Https => https_connection(router, stream, peer).await,
-                Kind::Http | Kind::Internal => plain_connection(router, stream, peer, kind).await,
-            }
-        });
     }
+    // Whoever waits at this listener is served here. When it closes, the kernel moves them to the router that took
+    // over (`tcp_migrate_req`), but not every Linux wakes that router (the first releases of 5.15 and 6.8 do not):
+    // they would wait there until the next connection comes.
+    let Ok(listener) = listener.into_std() else { return };
+    for _ in 0..crate::BACKLOG {
+        let Ok((stream, peer)) = listener.accept() else { return };
+        if stream.set_nonblocking(true).is_ok()
+            && let Ok(stream) = TcpStream::from_std(stream)
+        {
+            serve(&router, stream, peer, kind);
+        }
+    }
+}
+
+/// Serves a connection in a task of its own, if there is room for it.
+fn serve(router: &Arc<Router>, stream: TcpStream, peer: SocketAddr, kind: Kind) {
+    let Some(slot) = take_slot(router, peer) else {
+        tracing::debug!(%peer, "connection refused: too many client connections (of this address or all)");
+        return;
+    };
+    // The watcher looks while there are connections (crate::pressure).
+    router.pressure.wake();
+    let tight = router.pressure.tight();
+    let _ = stream.set_nodelay(true);
+    // While memory is tight, what the kernel keeps unsent for a client: without it the send
+    // buffer of a client that read fast and then stopped grows to tcp_wmem's 4 MiB, charged
+    // to the router's container where no budget sees it. What is under way is not bounded by
+    // it. In calm the kernel sizes it as it likes.
+    if tight && let Err(error) = socket2::SockRef::from(&stream).set_tcp_notsent_lowat(CLIENT_NOTSENT_LOWAT) {
+        tracing::warn!(%error, "cannot bound what the kernel keeps unsent for a client");
+    }
+    // How long sent data may stay unacknowledged (the kernel's default is about 15 minutes):
+    // as long as a stream may be idle, not shorter, as a paused stream closes its window.
+    let user_timeout = Some(router.config.idle_stream_timeout);
+    if let Err(error) = socket2::SockRef::from(&stream).set_tcp_user_timeout(user_timeout) {
+        tracing::warn!(%error, "cannot set the TCP user timeout of a client");
+    }
+    let router = router.clone();
+    tokio::spawn(async move {
+        let _slot = slot;
+        // A router that just started (a replacement next to the old one) has no hosts and no
+        // certificates yet: hold the connection until the first snapshot instead of failing it.
+        if !router.routes.has_snapshot() {
+            router.routes.first_snapshot(FIRST_SNAPSHOT_WAIT).await;
+        }
+        match kind {
+            Kind::Https => https_connection(router, stream, peer).await,
+            Kind::Http | Kind::Internal => plain_connection(router, stream, peer, kind).await,
+        }
+    });
 }
 
 /// Longest a connection waits for the router's first routes snapshot (fleet-protocol.md).
@@ -155,7 +191,7 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
         // What the client uploads is counted and bounded where it is read (crate::h2gate).
         let shared = Arc::new(H2Shared::default());
         router.register_gate(&shared);
-        let info = Arc::new(ConnInfo { peer, listener, h2: Some(shared.clone()) });
+        let info = Arc::new(ConnInfo::new(peer, listener, Some(shared.clone())));
         let source = source_of(&router, peer);
         let gate = H2Gate::new(tls, shared.clone(), router.requests.clone(), source, config.h2_max_streams);
         let io = TokioIo::new(IdleStream::new(gate, config.idle_stream_timeout));
@@ -163,14 +199,14 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
         // fails its reads and writes and hyper ends the connection.
         serve_h2(router.clone(), io, info).await;
     } else {
-        let info = Arc::new(ConnInfo { peer, listener, h2: None });
+        let info = Arc::new(ConnInfo::new(peer, listener, None));
         serve_h1(router.clone(), TokioIo::new(IdleStream::new(tls, config.idle_stream_timeout)), info, Kind::Https)
             .await;
     }
 }
 
 async fn plain_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAddr, kind: Kind) {
-    let info = Arc::new(ConnInfo { peer, listener: Listener::Internal, h2: None });
+    let info = Arc::new(ConnInfo::new(peer, Listener::Internal, None));
     let io = TokioIo::new(IdleStream::new(stream, router.config.idle_stream_timeout));
     serve_h1(router, io, info, kind).await;
 }
@@ -180,15 +216,20 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let service = {
-        let router = router.clone();
+        let (router, info) = (router.clone(), info.clone());
         service_fn(move |request| {
+            info.note_request();
             let router = router.clone();
             let info = info.clone();
             async move {
-                let response = match kind {
+                let mut response = match kind {
                     Kind::Http => proxy::handle_http(&router, request).await,
                     Kind::Https | Kind::Internal => proxy::handle(&router, &info, request).await,
                 };
+                // The client opens its next connection to the router that took over.
+                if router.shutting_down() && response.status() != StatusCode::SWITCHING_PROTOCOLS {
+                    response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+                }
                 Ok::<_, Infallible>(response)
             }
         })
@@ -198,7 +239,7 @@ where
     let mut shutdown = router.subscribe_shutdown();
     let result = tokio::select! {
         r = conn.as_mut() => r,
-        () = stopping(&mut shutdown) => {
+        () = leaving(&mut shutdown, &info, LEAVING) => {
             // Finish the request in flight, then close.
             conn.as_mut().graceful_shutdown();
             conn.await
@@ -215,8 +256,9 @@ where
 {
     let config = &router.config;
     let service = {
-        let router = router.clone();
+        let (router, info) = (router.clone(), info.clone());
         service_fn(move |request| {
+            info.note_request();
             let router = router.clone();
             let info = info.clone();
             async move { Ok::<_, Infallible>(proxy::handle(&router, &info, request).await) }
@@ -239,7 +281,8 @@ where
     let mut shutdown = router.subscribe_shutdown();
     let result = tokio::select! {
         r = conn.as_mut() => r,
-        () = stopping(&mut shutdown) => {
+        () = leaving(&mut shutdown, &info, Duration::ZERO) => {
+            // Tells the client to go (GOAWAY); what it sent until it hears that is still answered.
             conn.as_mut().graceful_shutdown();
             conn.await
         }
