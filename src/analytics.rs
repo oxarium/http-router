@@ -46,8 +46,9 @@ pub const MAX_EVENT_BYTES: usize = 4096;
 pub const MAX_EVENTS: usize = 2000;
 /// Largest weight of one event in a report.
 pub const MAX_WEIGHT: u32 = 10_000;
-/// Events per minute per client address per service.
-pub const PER_ADDRESS_PER_MINUTE: u16 = 60;
+/// Events per minute per client address per service (insights.md: a school or an office
+/// shares one address).
+pub const PER_ADDRESS_PER_MINUTE: u16 = 600;
 /// Entries of the per-address limit table (one per address and service
 /// seen in the current minute).
 pub const LIMIT_TABLE_CAP: usize = 50_000;
