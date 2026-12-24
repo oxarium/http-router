@@ -479,3 +479,44 @@ async fn requests_in_flight_are_capped_per_address() {
     }
     assert_eq!(served.await.unwrap().status, 200);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_over_its_share_waits_in_line_and_is_served_when_one_ends() {
+    // Room for 8 requests without a body: an address gets 4 alone.
+    let budget = (8 * oxarium_http_router::config::REQUEST_HEAD_COST).to_string();
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_REQUEST_BUDGET_BYTES", &budget)]).await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let blocked = {
+        let gate = gate.clone();
+        Upstream::start(handler(move |_| {
+            let gate = gate.clone();
+            async move {
+                let _permit = gate.acquire().await;
+                upstream::text(200, "done")
+            }
+        }))
+        .await
+    };
+    let host = stack.app("busy", blocked.addr).await;
+    let mut waiting = Vec::new();
+    for _ in 0..4 {
+        let mut conn = H1::tls_from(local(1), stack.https, &host, &stack.tls()).await.unwrap();
+        let host = host.clone();
+        waiting.push(tokio::spawn(async move { conn.get(&host, "/").await.unwrap() }));
+    }
+    eventually("four requests to reach the upstream", Duration::from_secs(20), || async { blocked.requests() == 4 })
+        .await;
+    // The fifth waits in line; one of the four ends within its 2 s, and it is served.
+    let mut conn = H1::tls_from(local(1), stack.https, &host, &stack.tls()).await.unwrap();
+    let fifth = {
+        let host = host.clone();
+        tokio::spawn(async move { conn.get(&host, "/").await.unwrap() })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(blocked.requests(), 4, "the fifth waits, it does not reach the app yet");
+    gate.add_permits(10);
+    assert_eq!(fifth.await.unwrap().status, 200);
+    for w in waiting {
+        assert_eq!(w.await.unwrap().status, 200);
+    }
+}

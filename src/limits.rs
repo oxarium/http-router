@@ -136,6 +136,17 @@ impl Limit {
         None
     }
 
+    /// [`Self::take`], waiting in the queue (in the order they came, the first that fit) until
+    /// it fits.
+    pub async fn take_in_turn(self: &Arc<Self>, source: Option<Source>, amount: usize) -> Slot {
+        let waiting = Arc::new(Waiting::default());
+        std::future::poll_fn(|cx| match self.take_or_wait(source, amount, &waiting, cx.waker()) {
+            Some(slot) => std::task::Poll::Ready(slot),
+            None => std::task::Poll::Pending,
+        })
+        .await
+    }
+
     pub fn used(&self) -> usize {
         self.used.lock().unwrap_or_else(PoisonError::into_inner).all
     }

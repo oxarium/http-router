@@ -32,6 +32,9 @@ pub struct Router {
     pub connections: Arc<Limit>,
     /// What requests in flight may hold, in bytes, from routing to the last body byte.
     pub requests: Arc<Limit>,
+    /// Requests that wait for their share of [`Self::requests`], counted at
+    /// [`crate::config::LINE_PLACE`] each: a thirty-second of the limit (crate::proxy).
+    pub line: Arc<Limit>,
     /// What memory is really used (crate::pressure).
     pub pressure: Arc<Pressure>,
     /// The HTTP/2 connections' gates, for the watcher (crate::h2gate).
@@ -66,6 +69,7 @@ impl Router {
             tls: Arc::new(tls),
             connections: Limit::new(config.max_client_connections),
             requests: Limit::new(config.request_budget_bytes),
+            line: Limit::new(config.memory_bytes / 32),
             pressure,
             gates: std::sync::Mutex::default(),
             overloaded: std::sync::atomic::AtomicU64::new(0),

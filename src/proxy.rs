@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use crate::analytics::{self, Reserved};
 use crate::body::{ReqProgress, RespBody, Track, UpBody};
-use crate::config::{REQUEST_HEAD_COST, request_body_cost};
+use crate::config::{LINE_PLACE, LINE_WAIT, REQUEST_HEAD_COST, request_body_cost};
 use crate::headers::{self, Forwarding, RequestHost};
 use crate::io::{Counted, EofSignal, IdleStream};
 use crate::limits::{Slot, Source};
@@ -143,10 +143,16 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
     let body_cost =
         if conn.h2.is_some() { 0 } else { request_body_cost(body.is_end_stream(), body.size_hint().upper()) };
     let cost = REQUEST_HEAD_COST + body_cost;
-    let Some(request) = router.requests.take(source, cost) else {
-        service.state.counters.shed.fetch_add(1, Ordering::Relaxed);
-        router.overloaded.fetch_add(1, Ordering::Relaxed);
-        return refuse(Reason::Overloaded);
+    let request = match router.requests.take(source, cost) {
+        Some(slot) => slot,
+        None => match wait_in_line(router, source, cost, &parts).await {
+            Some(slot) => slot,
+            None => {
+                service.state.counters.shed.fetch_add(1, Ordering::Relaxed);
+                router.overloaded.fetch_add(1, Ordering::Relaxed);
+                return refuse(Reason::Overloaded);
+            }
+        },
     };
     let forwarding =
         Forwarding { peer, trusted, proto, host: &host.raw, request_id: &request_id, prefix: prefix.as_ref() };
@@ -383,6 +389,25 @@ enum SendError {
     Refused(String, Box<Request<Box<UpBody>>>),
     /// No response head within the limit.
     HeadTimeout,
+}
+
+/// A request over its address's share (or over the budget) waits for it instead of being
+/// refused: in the order they came, the first whose address may take its share again, at most
+/// [`LINE_WAIT`]. Only one with a head of at most [`LINE_PLACE`] waits, and the line holds a
+/// thirty-second of the limit at that much each, shared by address as the budget is. Its body
+/// is not read meanwhile. `None`: refused.
+async fn wait_in_line(
+    router: &Router,
+    source: Option<Source>,
+    cost: usize,
+    parts: &http::request::Parts,
+) -> Option<Slot> {
+    let start_line = parts.method.as_str().len() + parts.uri.to_string().len() + 11;
+    if headers::head_len(start_line, &parts.headers) > LINE_PLACE as u64 {
+        return None;
+    }
+    let _place = router.line.take(source, LINE_PLACE)?;
+    tokio::time::timeout(LINE_WAIT, router.requests.take_in_turn(source, cost)).await.ok()
 }
 
 /// The parts of the upstream request that are the same for every attempt.

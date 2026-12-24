@@ -45,8 +45,8 @@ pub struct Config {
     /// written (crate::pieces), what HTTP/2 clients upload until it is read (crate::h2gate),
     /// and [`REQUEST_BODY_COST`] more with an HTTP/1.1 body). One
     /// client address gets half while less than half is in use, a quarter of what is free
-    /// after that (crate::limits::source_may_take; also for connections). Over it:
-    /// `503 overloaded`.
+    /// after that (crate::limits::source_may_take; also for connections). Over it a request
+    /// waits in line for [`LINE_WAIT`] at most (crate::proxy), then `503 overloaded`.
     pub request_budget_bytes: usize,
     /// Upstream connections that may stay open however few were in use at once lately, to all
     /// apps together: a sixteenth of the limit at [`UPSTREAM_IDLE_COST`]. Up to what was in use
@@ -117,10 +117,12 @@ pub const CONNECTION_COST: usize = 40 << 10;
 /// Response bytes buffered per HTTP/2 stream for a client that does not read (as before); what
 /// they hold is counted where they are (crate::pieces).
 pub const H2_SEND_BUFFER: usize = 64 << 10;
-/// What an HTTP/2 client may send before the router has read it, per stream and per connection
-/// (hyper's default, as before): one upload is as fast as 1 MiB per round trip allows (10 MiB/s
-/// at 100 ms). What the router holds of it is bounded where it reads (crate::h2gate).
-pub const H2_WINDOW: u32 = 1 << 20;
+/// What an HTTP/2 client may send before the router has read it, per stream and per connection:
+/// 4 MiB, four times hyper's default, as one upload is as fast as the window per round trip
+/// allows (measured: 29 → 53 MB/s at 30 ms, 9.3 → 21 MB/s at 100 ms; downloads unchanged).
+/// What the router holds of it is bounded where it reads (crate::h2gate), so the attacks on
+/// uploads stay inside the limit with it.
+pub const H2_WINDOW: u32 = 4 << 20;
 /// What the kernel keeps unsent for a client (`TCP_NOTSENT_LOWAT`).
 pub const CLIENT_NOTSENT_LOWAT: u32 = 32 << 10;
 /// The most ciphertext a client's TLS session keeps that the socket has not taken, while memory
@@ -134,6 +136,11 @@ pub const TLS_BUFFER_CALM: usize = 64 << 10;
 /// (crate::pieces), and with an HTTP/1.1 body also what of it may be sent before the app reads
 /// ([`request_body_cost`]).
 pub const REQUEST_HEAD_COST: usize = 32 << 10;
+/// A request over its address's share waits in line for it, at most this long, then `503`
+/// (crate::proxy); only one whose head is at most [`LINE_PLACE`] waits, counted at that much.
+pub const LINE_WAIT: Duration = Duration::from_secs(2);
+/// What a request waiting in line costs, and the largest head that may wait.
+pub const LINE_PLACE: usize = 8 << 10;
 /// An HTTP/1.1 body of unknown length costs this (an HTTP/2 one is counted as it arrives,
 /// crate::h2gate).
 pub const REQUEST_BODY_COST: usize = 256 << 10;
