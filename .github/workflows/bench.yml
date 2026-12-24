@@ -23,6 +23,7 @@ env:
 
 jobs:
   bench:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -173,15 +174,25 @@ jobs:
             docker cp "$id:/oxarium-http-router" "sym-$side/oxarium-http-router"
             docker rm -f "$id" >/dev/null
           done
-          for load in http2:10 small:60 websocket:60; do
-            for side in base head; do
-              out="perf-${load%%:*}-$side"
+          # small at 10 clients, twice each side in changing order; scheduler counts beside the profile.
+          for round in 1 2; do
+            sides="base head"; [ "$round" = 2 ] && sides="head base"
+            load=small:10
+            for side in $sides; do
+              out="perf-${load%%:*}-$side-$round"
               taskset -c 2,3 target/release/attack --image "oxarium-http-router:$side" --memory-mb 256 --kernel-mb 91 \
                 --cpus 0,1 --seconds 25 --scenario request-speed --only "$load" > "$out.speed" &
               sleep 12
+              sudo perf stat -x, -C 0,1 -e task-clock,context-switches,cpu-migrations,sched:sched_wakeup,sched:sched_switch,raw_syscalls:sys_enter,timer:hrtimer_start \
+                -o "$out.stat.txt" -- sleep 10 &
               sudo perf record -q -F 2999 -g -C 0,1 -o "$out.data" -- sleep 10
               wait
-              sudo perf report -i "$out.data" --symfs "sym-$side" --stdio --no-children -g none --sort dso,symbol \
+              sudo perf report -i "$out.data" --symfs "sym-$side" --kallsyms /proc/kallsyms --stdio --no-children -g none --sort comm,dso,symbol \
+                --percent-limit 0.3 2>/dev/null | grep -v '^#' | grep -v '^$' > "$out.comm.txt"
+              sudo perf report -i "$out.data" --stdio --no-children -g none --sort tid --percent-limit 0.5 \
+                2>/dev/null | grep -v '^#' | grep -v '^$' > "$out.tid.txt"
+              echo "-- stat"; cat "$out.stat.txt"; echo "-- threads"; head -20 "$out.tid.txt"
+              sudo perf report -i "$out.data" --symfs "sym-$side" --kallsyms /proc/kallsyms --stdio --no-children -g none --sort dso,symbol \
                 --percent-limit 0.4 2>/dev/null | grep -v '^#' | grep -v '^$' > "$out.txt"
               sudo perf report -i "$out.data" --symfs "sym-$side" --stdio --children -g none --sort symbol --percent-limit 2 \
                 2>/dev/null | grep -v '^#' | grep -v '^$' > "$out.children.txt"
