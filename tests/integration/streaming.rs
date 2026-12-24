@@ -16,7 +16,7 @@ use oxarium_http_router_testkit::upstream::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::harness::{Stack, app_host, eventually};
+use crate::harness::{Stack, app_host, eventually, rss_without_logs};
 
 /// Generous: the tests run on shared, loaded machines.
 const STEP: Duration = Duration::from_secs(20);
@@ -136,13 +136,14 @@ async fn request_bodies_reach_the_upstream_chunk_by_chunk() {
     }
 }
 
-/// Samples this process's resident memory until stopped; returns the peak.
+/// Samples this process's resident memory (without the captured logs) until
+/// stopped; returns the peak.
 fn watch_rss() -> (Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
     let peak = Arc::new(AtomicU64::new(0));
     let p = peak.clone();
     let task = tokio::spawn(async move {
         loop {
-            p.fetch_max(oxarium_http_router_testkit::rss_bytes(), Ordering::Relaxed);
+            p.fetch_max(rss_without_logs(), Ordering::Relaxed);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
@@ -178,7 +179,7 @@ async fn large_bodies_pass_in_bounded_memory() {
         })
         .await;
 
-    let before = oxarium_http_router_testkit::rss_bytes();
+    let before = rss_without_logs();
     let (peak, sampler) = watch_rss();
 
     // Upload, with a declared length and chunked.

@@ -60,6 +60,13 @@ pub fn logs() -> String {
     String::from_utf8_lossy(&LOGS.lock().unwrap()).into_owned()
 }
 
+/// What this process holds that is not the logs captured above: HTTP/2 alone
+/// writes a few lines per frame at TRACE, 100 MiB for a large download.
+pub fn rss_without_logs() -> u64 {
+    let logged = LOGS.lock().unwrap().len() as u64;
+    oxarium_http_router_testkit::rss_bytes().saturating_sub(logged)
+}
+
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Stack {
