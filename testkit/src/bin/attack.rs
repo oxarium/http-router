@@ -190,8 +190,8 @@ fn free_port() -> u16 {
 fn app() -> upstream::Handler {
     handler(|mut req: Request<Incoming>| async move {
         let path = req.uri().path().to_owned();
-        if path == "/ws" || path == "/ws-quiet" {
-            return websocket(&mut req, path == "/ws");
+        if matches!(path.as_str(), "/ws" | "/ws-quiet" | "/ws-echo") {
+            return websocket(&mut req, &path);
         }
         match path.as_str() {
             "/wait" => {
@@ -256,18 +256,31 @@ fn app() -> upstream::Handler {
 
 /// Accepts a WebSocket; `flood`: sends 16 KiB frames without a pause, else nothing until the
 /// peer closes.
-fn websocket(req: &mut Request<Incoming>, flood: bool) -> Response<upstream::RespBody> {
+/// `/ws` sends without a pause, `/ws-quiet` reads and says nothing, `/ws-echo` answers every
+/// message with the same.
+fn websocket(req: &mut Request<Incoming>, path: &str) -> Response<upstream::RespBody> {
     let key = req.headers().get("sec-websocket-key").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
     let on_upgrade = hyper::upgrade::on(req);
+    let path = path.to_owned();
     tokio::spawn(async move {
         let Ok(upgraded) = on_upgrade.await else { return };
         let mut stream = hyper_util::rt::TokioIo::new(upgraded);
-        if flood {
-            let frame = upstream::ws_frame(&[b'w'; 16 << 10], None);
-            while stream.write_all(&frame).await.is_ok() {}
-        } else {
-            let mut buf = [0u8; 256];
-            while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+        match path.as_str() {
+            "/ws" => {
+                let frame = upstream::ws_frame(&[b'w'; 16 << 10], None);
+                while stream.write_all(&frame).await.is_ok() {}
+            }
+            "/ws-echo" => {
+                while let Ok((opcode, payload)) = upstream::ws_read_frame(&mut stream).await {
+                    if opcode == 0x8 || stream.write_all(&upstream::ws_frame(&payload, None)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                let mut buf = [0u8; 256];
+                while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+            }
         }
     });
     Response::builder()
@@ -998,19 +1011,27 @@ end
 /// Answers a second as a browser or an API client sees them, a line per load:
 /// `speed <load> <clients> <answers/s> <p50 ms> <p95 ms> <p99 ms> <refused> <broken>
 /// <connections opened to the app per 1 000 answers> <router CPU µs per answer>`.
-async fn request_speed(router: &Router, app: &Upstream, seconds: u64, only: Option<&[String]>) -> (String, bool) {
+async fn request_speed(
+    router: &Router,
+    app: &Upstream,
+    tls: &TlsOptions,
+    seconds: u64,
+    only: Option<&[String]>,
+) -> (String, bool) {
     let script = router.dir.join("result.lua");
     std::fs::write(&script, WRK_RESULT).unwrap();
     let port = router.https.port();
     let cpu = || router.cgroup().map_or(0, |d| cpu_usec(&d));
     let mut clean = true;
     // The warm-up: connections to the app, the router's allocator, its CPU caches.
-    let loads: [(&str, &str, &[u32]); 5] = [
+    let loads: [(&str, &str, &[u32]); 6] = [
         ("small", "/", &[10, 60, 600]),
         ("wait", "/wait", &[10, 60, 600]),
         ("64-kib", "/bytes/65536", &[60]),
         ("new-connections", "/", &[10, 60, 300]),
         ("http2", "/", &[10, 60, 600]),
+        // Small messages on open tunnels, each answered by the app (a chat, a game).
+        ("websocket", "/ws-echo", &[60, 600]),
     ];
     for (load, path, clients) in loads {
         let url = format!("https://{HOST}:{port}{path}");
@@ -1037,6 +1058,12 @@ async fn request_speed(router: &Router, app: &Upstream, seconds: u64, only: Opti
                 }
                 c.arg(&url).output()
             };
+            if load == "websocket" {
+                let line = websocket_speed(router, tls, n, seconds, &cpu).await;
+                clean &= line.ends_with(" ok");
+                println!("speed websocket {n} {}", line.trim_end_matches(" ok"));
+                continue;
+            }
             let _ = run(1).await.expect("wrk and h2load are installed");
             let (cpu_before, opened, asked) = (cpu(), app.connections(), app.requests());
             let out = run(seconds).await.unwrap();
@@ -1069,6 +1096,87 @@ async fn request_speed(router: &Router, app: &Upstream, seconds: u64, only: Opti
         }
     }
     ("the lines above".to_owned(), clean)
+}
+
+/// `n` WebSockets from 200 addresses, each sending a 32-byte message and waiting for its echo,
+/// one second warm, then `seconds` counted: the rest of a `speed` line (messages a second,
+/// p50/p95/p99 ms, tunnels refused, tunnels broken, 0, router CPU µs per message), and " ok"
+/// when none was refused or broke.
+async fn websocket_speed(router: &Router, tls: &TlsOptions, n: u32, seconds: u64, cpu: &impl Fn() -> u64) -> String {
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let opened: Vec<_> = (0..n)
+        .map(|i| {
+            let (tls, sem, https) = (tls.clone(), sem.clone(), router.https);
+            let from = IpAddr::V4(Ipv4Addr::new(127, 0, 1, (i % 200) as u8 + 1));
+            tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                ws_open(from, https, &tls, "/ws-echo").await.ok()
+            })
+        })
+        .collect();
+    let mut streams = Vec::new();
+    for o in opened {
+        streams.extend(o.await.ok().flatten());
+    }
+    let refused = n as usize - streams.len();
+    let start = Instant::now() + Duration::from_secs(1);
+    let end = start + Duration::from_secs(seconds);
+    let tunnels: Vec<_> = streams
+        .into_iter()
+        .map(|mut s| {
+            tokio::spawn(async move {
+                let frame = upstream::ws_frame(&[b'm'; 32], Some([1, 2, 3, 4]));
+                let mut took = Vec::new();
+                loop {
+                    let t = Instant::now();
+                    if t >= end {
+                        return (took, true);
+                    }
+                    let echoed = async {
+                        s.write_all(&frame).await?;
+                        upstream::ws_read_frame(&mut s).await
+                    };
+                    match tokio::time::timeout(Duration::from_secs(10), echoed).await {
+                        Ok(Ok((0x1 | 0x2, payload))) if payload.len() == 32 => {}
+                        _ => return (took, false),
+                    }
+                    if t >= start {
+                        took.push(t.elapsed().as_micros() as u32);
+                    }
+                }
+            })
+        })
+        .collect();
+    tokio::time::sleep_until(start.into()).await;
+    let cpu_before = cpu();
+    tokio::time::sleep_until(end.into()).await;
+    let cpu_us = cpu() - cpu_before;
+    let (mut took, mut broken) = (Vec::new(), 0);
+    for t in tunnels {
+        match t.await {
+            Ok((mine, true)) => took.extend(mine),
+            Ok((mine, false)) => {
+                took.extend(mine);
+                broken += 1;
+            }
+            Err(_) => broken += 1,
+        }
+    }
+    took.sort_unstable();
+    let at = |q: f64| {
+        took.get(((took.len() as f64 * q) as usize).min(took.len().saturating_sub(1)))
+            .map_or(0.0, |&us| f64::from(us) / 1000.0)
+    };
+    let messages = took.len().max(1) as f64;
+    format!(
+        "{:.0} {:.3} {:.3} {:.3} {refused} {broken} 0.00 {:.1}{}",
+        took.len() as f64 / seconds as f64,
+        at(0.5),
+        at(0.95),
+        at(0.99),
+        cpu_us as f64 / messages,
+        if refused + broken == 0 { " ok" } else { "" }
+    )
 }
 
 /// Answers a second, mean and maximum latency (it knows no percentiles: p50 is the mean, p95 and
@@ -1576,7 +1684,7 @@ async fn main() {
                 (lines.join("; "), true)
             }
             "request-speed" => match &app {
-                Some(app) => request_speed(&router, app, args.seconds, args.only.as_deref()).await,
+                Some(app) => request_speed(&router, app, &t, args.seconds, args.only.as_deref()).await,
                 None => ("not with --veth".to_owned(), false),
             },
             "upload-speed" => (upload_speed(https, t.h2()).await, true),
