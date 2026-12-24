@@ -17,10 +17,14 @@ FROM chef AS builder
 ENV CARGO_TERM_COLOR=never \
     CARGO_INCREMENTAL=0
 COPY --from=planner /build/recipe.json recipe.json
+# Empty for a release. `alloc-trace` builds the diagnostics image (Cargo.toml), with symbols.
+ARG FEATURES=""
 # Dependencies only: this layer is reused until Cargo.toml/Cargo.lock change.
-RUN cargo chef cook --release --locked --recipe-path recipe.json --package oxarium-http-router
+RUN if [ -n "$FEATURES" ]; then export CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=1; set -- --features "$FEATURES"; fi \
+ && cargo chef cook --release --locked --recipe-path recipe.json --package oxarium-http-router "$@"
 COPY . .
-RUN cargo build --release --locked --package oxarium-http-router --bin oxarium-http-router \
+RUN if [ -n "$FEATURES" ]; then export CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=1; set -- --features "$FEATURES"; fi \
+ && cargo build --release --locked --package oxarium-http-router --bin oxarium-http-router "$@" \
  && mkdir -p /out \
  && cp target/release/oxarium-http-router /out/oxarium-http-router
 

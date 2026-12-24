@@ -39,6 +39,12 @@ path = "src/main.rs"
 name = "integration"
 path = "tests/integration/main.rs"
 
+[features]
+# Diagnostics, never in a release: dhat's heap profiler instead of mimalloc. With
+# OXARIUM_HTTP_ROUTER_ALLOC_TRACE set, the live allocations at the peak and their call sites go to
+# that file on SIGTERM (testkit `attack --trace-dir`; the Dockerfile's FEATURES).
+alloc-trace = ["dep:dhat"]
+
 [dependencies]
 # Async runtime and buffers.
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
@@ -75,6 +81,7 @@ socket2 = { version = "0.6.5", features = ["all"] }
 # `no_thp`: without it mimalloc asks for transparent huge pages and the idle
 # heap is resident in 2 MiB steps (8 MiB for a few hundred KiB in use).
 mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }
+dhat = { version = "0.3.3", optional = true }
 
 [dev-dependencies]
 oxarium-http-router-testkit = { path = "testkit" }

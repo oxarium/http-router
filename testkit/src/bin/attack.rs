@@ -5,8 +5,12 @@
 //! ```text
 //! attack --image <router image> [--memory-mb 128] [--kernel-mb 0] [--seconds 30] [--scenario a,b,…]
 //!        [--https-port 0] [--veth CLIENT_NS,APP_NS,LISTEN_IP,APP_IP] [--worker-threads N]
-//!        [--cpus 0,1]
+//!        [--cpus 0,1] [--trace-dir DIR]
 //! ```
+//!
+//! `--trace-dir`: for an image built with the feature `alloc-trace` (`--build-arg
+//! FEATURES=alloc-trace`): DIR is mounted into the router, which writes the live allocations at
+//! its peak, with their call sites, to DIR/dhat-heap.json when it is stopped (SIGTERM).
 //!
 //! `--veth`: the speed scenarios with the client and the app each in its own network namespace
 //! (veth pairs to the host, set up by the caller: MTU 1500, offloads off, `netem` on the
@@ -28,6 +32,13 @@
 //!   request really holds (`REQUEST_HEAD_COST`);
 //! - `websockets`: as many WebSockets as the router lets in, from four addresses: first quiet
 //!   ones (what one costs), then as many to which the app sends without a pause, never read;
+//! - `gone-app`, `gone-app-200`: 2 (200) requests wait for an app that accepts and never
+//!   answers, in a network namespace of its own; every 5 s its address goes away for 2 s (veth
+//!   deleted, routes saying `sleeping`) and comes back (a new veth, the same address, routes
+//!   saying `running`); its agent's wake answers `woke: false` with that address, hangs, or
+//!   answers `503`, in turns; beside it 300 new TLS connections a second to another host name.
+//!   The router's memory stays within 5 MiB of what it was with the waiting requests in place.
+//!   Needs `sudo -n ip` and `UID_GID`;
 //! - `upload-speed`: how long one 50 MB upload over HTTP/2 takes (no attack; run it under
 //!   `tc netem` for the round-trip times);
 //! - `download-speed`: how long one 100 MB download over HTTP/1.1 takes, and the router's CPU
@@ -54,6 +65,7 @@ use http::{Method, Request, Response};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use oxarium_http_router_testkit::client::{self, H1, H2, TlsOptions};
+use oxarium_http_router_testkit::fakeagent::{FakeAgent, WakeFn, WakeReply};
 use oxarium_http_router_testkit::fakecp::FakeCp;
 use oxarium_http_router_testkit::pki::TestPki;
 use oxarium_http_router_testkit::routes::{CertSpec, ServiceSpec, UpstreamSpec};
@@ -87,6 +99,8 @@ struct Args {
     router_env: Vec<(String, String)>,
     /// `--only LOAD:CLIENTS,…`: the runs of `request-speed` to make (all by default).
     only: Option<Vec<String>>,
+    /// `--trace-dir DIR`: where an `alloc-trace` router writes its allocations.
+    trace_dir: Option<String>,
 }
 
 /// `--veth CLIENT_NS,APP_NS,LISTEN_IP,APP_IP`.
@@ -145,6 +159,8 @@ fn args() -> Args {
             "windows",
             "beside",
             "echo",
+            "gone-app",
+            "gone-app-200",
         ]
         .map(str::to_owned)
         .to_vec(),
@@ -154,6 +170,7 @@ fn args() -> Args {
         cpus: None,
         router_env: Vec::new(),
         only: None,
+        trace_dir: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -169,6 +186,7 @@ fn args() -> Args {
             "--worker-threads" => out.worker_threads = Some(value),
             "--cpus" => out.cpus = Some(value),
             "--only" => out.only = Some(value.split(',').map(str::to_owned).collect()),
+            "--trace-dir" => out.trace_dir = Some(value),
             "--router-env" => {
                 let (k, v) = value.split_once('=').expect("--router-env NAME=VALUE");
                 out.router_env.push((k.to_owned(), v.to_owned()));
@@ -386,6 +404,8 @@ struct Router {
     https: SocketAddr,
     health: SocketAddr,
     dir: std::path::PathBuf,
+    /// Started with `--trace-dir`: stopped with SIGTERM first.
+    traced: bool,
 }
 
 impl Router {
@@ -418,12 +438,18 @@ impl Router {
         for (k, v) in &args.router_env {
             env.push((k.as_str(), v.clone()));
         }
+        if let Some(d) = &args.trace_dir {
+            env.push(("OXARIUM_HTTP_ROUTER_ALLOC_TRACE", format!("{d}/dhat-heap.json")));
+        }
         let container_mb = args.memory_mb + args.kernel_mb;
         let mut c = std::process::Command::new("docker");
         c.args(["run", "-d", "--name", &name, "--network", "host"])
             .args(["--memory", &format!("{container_mb}m"), "--memory-swap", &format!("{container_mb}m")])
             .args(["--ulimit", "nofile=65536:65536", "--user", &uid_gid])
             .args(["-v", &format!("{0}:{0}:ro", dir.display())]);
+        if let Some(d) = &args.trace_dir {
+            c.args(["-v", &format!("{d}:{d}")]);
+        }
         if let Some(cpus) = &args.cpus {
             c.args(["--cpuset-cpus", cpus]);
         }
@@ -432,7 +458,7 @@ impl Router {
         }
         let out = c.args([args.image.as_str(), "serve"]).output().expect("docker run");
         assert!(out.status.success(), "docker run: {}", String::from_utf8_lossy(&out.stderr));
-        let router = Self { name, https, health, dir };
+        let router = Self { name, https, health, dir, traced: args.trace_dir.is_some() };
         let deadline = Instant::now() + Duration::from_secs(30);
         while !router.health().await.is_some_and(|h| h["routes_loaded"] == true) {
             if Instant::now() >= deadline {
@@ -477,6 +503,10 @@ impl Router {
     }
 
     fn stop(&self) {
+        // A traced router writes its allocations on SIGTERM.
+        if self.traced {
+            let _ = std::process::Command::new("docker").args(["stop", "-t", "300", &self.name]).output();
+        }
         let _ = std::process::Command::new("docker").args(["rm", "-f", &self.name]).output();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -1573,12 +1603,273 @@ async fn upload_speed(https: SocketAddr, tls: TlsOptions) -> String {
     format!("50 MB upload over HTTP/2: status {}, {:.1} s, {:.1} MB/s", r.status, s, SIZE as f64 / 1e6 / s)
 }
 
+const GONE_HOST: &str = "gone.apps.oxarium.test";
+const GONE_NS: &str = "oxgone";
+const GONE_HOST_IF: &str = "oxgone0";
+const GONE_APP_IF: &str = "oxgone1";
+const GONE_HOST_NET: &str = "10.77.0.1/24";
+const GONE_APP_NET: &str = "10.77.0.2/24";
+const GONE_APP: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 77, 0, 2)), 8080);
+/// The address of the new TLS connections beside the waiting requests.
+const CHURN: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 6));
+
+/// `attack --silent-app ADDR SECONDS`: accepts, reads what comes and never answers; ends after
+/// SECONDS (it runs under sudo, out of reach of kill_on_drop).
+async fn silent_app(addr: SocketAddr, seconds: u64) {
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("the silent app's address");
+    println!("{}", listener.local_addr().expect("the silent app's address"));
+    let serve = async {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+            });
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(seconds), serve).await;
+}
+
+async fn sudo_ip(args: &[&str]) -> bool {
+    tokio::process::Command::new("sudo")
+        .args(["-n", "ip"])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+/// The app's link: a new veth pair, its end in the app's namespace, the same addresses.
+async fn gone_link_up() -> bool {
+    let steps: [&[&str]; 6] = [
+        &["link", "add", GONE_HOST_IF, "type", "veth", "peer", "name", GONE_APP_IF],
+        &["link", "set", GONE_APP_IF, "netns", GONE_NS],
+        &["addr", "add", GONE_HOST_NET, "dev", GONE_HOST_IF],
+        &["link", "set", GONE_HOST_IF, "up"],
+        &["-n", GONE_NS, "addr", "add", GONE_APP_NET, "dev", GONE_APP_IF],
+        &["-n", GONE_NS, "link", "set", GONE_APP_IF, "up"],
+    ];
+    for step in steps {
+        if !sudo_ip(step).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// Deleting one end deletes the pair: the app's address is gone from the host's routes.
+async fn gone_link_down() {
+    sudo_ip(&["link", "del", GONE_HOST_IF]).await;
+}
+
+async fn gone_cleanup() {
+    gone_link_down().await;
+    sudo_ip(&["netns", "del", GONE_NS]).await;
+}
+
+/// The routes of the gone app: `running` with its address, or `sleeping`; woken by `agent`.
+fn gone_service(agent: &FakeAgent, state: &'static str) -> ServiceSpec {
+    let upstream =
+        UpstreamSpec::running("gone-1", GONE_APP).wake(&agent.node_id, agent.wake_url("gone-1")).state(state);
+    let mut service = ServiceSpec::new("gone", "env-gone", "gone").upstream(upstream);
+    service.max_requests = None;
+    service
+}
+
+fn short(e: &str) -> String {
+    e.chars().take(60).collect()
+}
+
+/// `gone-app` (module docs).
+async fn gone_app(
+    router: &Router,
+    cp: &FakeCp,
+    fleet: &TestPki,
+    tls: TlsOptions,
+    end: Instant,
+    waiting: usize,
+    seconds: u64,
+) -> (String, bool) {
+    gone_cleanup().await;
+    if !sudo_ip(&["netns", "add", GONE_NS]).await || !gone_link_up().await {
+        gone_cleanup().await;
+        return ("no network namespace for the app (sudo -n ip)".to_owned(), false);
+    }
+    let app_addr = GONE_APP.to_string();
+    let app = Veth::command(GONE_NS, &["--silent-app", &app_addr, &(seconds + 10).to_string()])
+        .stdout(std::process::Stdio::piped())
+        .spawn();
+    let Ok(mut app) = app else {
+        gone_cleanup().await;
+        return ("the silent app did not start".to_owned(), false);
+    };
+    let mut out = tokio::io::BufReader::new(app.stdout.take().expect("the app's stdout"));
+    let mut line = String::new();
+    let read = tokio::io::AsyncBufReadExt::read_line(&mut out, &mut line);
+    if !matches!(tokio::time::timeout(Duration::from_secs(10), read).await, Ok(Ok(n)) if n > 0) {
+        gone_cleanup().await;
+        return ("the silent app did not listen".to_owned(), false);
+    }
+    // The agent's answers in turns, 5 s each: `woke: false` with the address, a hang, `503`.
+    let t0 = Instant::now();
+    let wake: WakeFn = Arc::new(move |_id: String| {
+        Box::pin(async move {
+            match (t0.elapsed().as_secs() / 5) % 3 {
+                0 => WakeReply::Ready { addr: GONE_APP, woke: false },
+                1 => {
+                    tokio::time::sleep(Duration::from_secs(120)).await;
+                    WakeReply::Ready { addr: GONE_APP, woke: false }
+                }
+                _ => WakeReply::Error(503, "unavailable"),
+            }
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = WakeReply> + Send>>
+    });
+    let agent = FakeAgent::start(fleet, "node-gone", wake).await;
+    let generation = cp.update(|r| {
+        r.service(gone_service(&agent, "running"));
+        r.host(GONE_HOST, "gone", Some("wild"));
+    });
+    let loaded = Instant::now() + Duration::from_secs(10);
+    while !router.health().await.is_some_and(|h| h["routes_generation"].as_u64().is_some_and(|g| g >= generation)) {
+        if Instant::now() >= loaded {
+            gone_cleanup().await;
+            return ("the router did not load the gone app's routes".to_owned(), false);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let https = router.https;
+    let tally = Tally::default();
+    let mut tasks = Vec::new();
+    for i in 0..waiting {
+        let (tls, tally) = (tls.clone(), tally.clone());
+        let from = IpAddr::V4(Ipv4Addr::new(127, 0, 0, [1, 3, 4, 5][i % 4]));
+        tasks.push(tokio::spawn(async move {
+            while Instant::now() < end {
+                let round = async {
+                    let mut c =
+                        H1::tls_from(from, https, GONE_HOST, &tls).await.map_err(|e| format!("connect: {e}"))?;
+                    c.get(GONE_HOST, "/").await.map(|r| r.status)
+                };
+                match tokio::time::timeout(Duration::from_secs(60), round).await {
+                    Ok(Ok(status)) => tally.add(format!("waiting: status {status}")),
+                    Ok(Err(e)) => tally.add(format!("waiting: {}", short(&e))),
+                    Err(_) => tally.add("waiting: gave up after 60 s"),
+                }
+            }
+        }));
+    }
+    let (churn_ok, churn_failed, churn_busy) =
+        (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    {
+        let (tls, ok, failed, busy) = (tls.clone(), churn_ok.clone(), churn_failed.clone(), churn_busy.clone());
+        tasks.push(tokio::spawn(async move {
+            let in_flight = Arc::new(AtomicU64::new(0));
+            let mut tick = tokio::time::interval(Duration::from_micros(3_333));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            while Instant::now() < end {
+                tick.tick().await;
+                if in_flight.load(Ordering::Relaxed) >= 600 {
+                    busy.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                in_flight.fetch_add(1, Ordering::Relaxed);
+                let (tls, ok, failed, in_flight) = (tls.clone(), ok.clone(), failed.clone(), in_flight.clone());
+                tokio::spawn(async move {
+                    let round = async {
+                        let mut c = H1::tls_from(CHURN, https, HOST, &tls).await.map_err(|e| e.to_string())?;
+                        c.get(HOST, "/").await.map(|r| r.status)
+                    };
+                    match tokio::time::timeout(Duration::from_secs(5), round).await {
+                        Ok(Ok(200)) => ok.fetch_add(1, Ordering::Relaxed),
+                        _ => failed.fetch_add(1, Ordering::Relaxed),
+                    };
+                    in_flight.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+        }));
+    }
+
+    // The app comes and goes; the router's anon memory every 250 ms.
+    let anon = || router.cgroup().and_then(|d| Memory::of(&d)).map_or(0, |m| m.anon);
+    let mut samples: Vec<(Duration, u64)> = Vec::new();
+    let (mut flaps, mut link_failed) = (0u32, false);
+    let mut next = t0 + Duration::from_secs(5);
+    let mut down_until: Option<Instant> = None;
+    while Instant::now() < end {
+        let now = Instant::now();
+        if down_until.is_some_and(|u| now >= u) {
+            down_until = None;
+            link_failed |= !gone_link_up().await;
+            cp.update(|r| {
+                r.service(gone_service(&agent, "running"));
+            });
+            flaps += 1;
+        } else if down_until.is_none() && now >= next {
+            gone_link_down().await;
+            cp.update(|r| {
+                r.service(gone_service(&agent, "sleeping"));
+            });
+            down_until = Some(now + Duration::from_secs(2));
+            next += Duration::from_secs(5);
+        }
+        samples.push((t0.elapsed(), anon()));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for task in &tasks {
+        task.abort();
+    }
+    let _ = app.start_kill();
+    gone_cleanup().await;
+
+    // Before the first change (from 3 s on, the waiting requests in place) and after it.
+    let first = Duration::from_secs(5);
+    let base = samples.iter().filter(|(at, _)| *at >= Duration::from_secs(3) && *at < first).map(|s| s.1).max();
+    let after = samples.iter().filter(|(at, _)| *at >= first).map(|s| s.1).max();
+    let mib = |b: u64| b as f64 / MIB;
+    let every5: Vec<String> = samples
+        .chunk_by(|a, b| a.0.as_secs() / 5 == b.0.as_secs() / 5)
+        .map(|c| format!("{:.1}", mib(c.iter().map(|s| s.1).max().unwrap_or(0))))
+        .collect();
+    let (Some(base), Some(after)) = (base, after) else {
+        return ("too short to compare (needs more than 5 s)".to_owned(), false);
+    };
+    let grew = after.saturating_sub(base);
+    let ok = grew <= 5 << 20 && !link_failed && flaps > 0;
+    let secs = seconds.max(1) as f64;
+    let note = format!(
+        "{waiting} waiting, {flaps} times gone and back{}, agent asked {} times | anon {:.1} MiB with the waiting requests, {:.1} at most after (+{:.1}; per 5 s: {}) | beside: {} new TLS connections answered ({:.0}/s), {} failed, {} skipped (600 open) | {}",
+        if link_failed { " (a link did not come back)" } else { "" },
+        agent.calls(),
+        mib(base),
+        mib(after),
+        mib(grew),
+        every5.join(" "),
+        churn_ok.load(Ordering::Relaxed),
+        churn_ok.load(Ordering::Relaxed) as f64 / secs,
+        churn_failed.load(Ordering::Relaxed),
+        churn_busy.load(Ordering::Relaxed),
+        tally.line(),
+    );
+    (note, ok)
+}
+
 #[tokio::main]
 async fn main() {
     oxarium_http_router_testkit::init_crypto();
     let argv: Vec<String> = std::env::args().collect();
     match argv.get(1).map(String::as_str) {
         Some("--serve-app") => return serve_app(argv[2].parse().expect("--serve-app IP")).await,
+        Some("--silent-app") => {
+            let seconds = argv[3].parse().expect("--silent-app ADDR SECONDS");
+            return silent_app(argv[2].parse().expect("--silent-app ADDR"), seconds).await;
+        }
         Some("--client") => {
             let ca = std::fs::read(&argv[4]).expect("CA file");
             println!("{}", veth_client(&argv[2], argv[3].parse().expect("ADDR"), ca).await);
@@ -1674,6 +1965,8 @@ async fn main() {
             "windows" => (windows(https, t.h2(), end, args.memory_mb).await, true),
             "beside" => beside(https, t.h2(), end, args.memory_mb, false).await,
             "echo" => beside(https, t.h2(), end, args.memory_mb, true).await,
+            "gone-app" => gone_app(&router, &cp, &fleet, t, end, 2, args.seconds).await,
+            "gone-app-200" => gone_app(&router, &cp, &fleet, t, end, 200, args.seconds).await,
             "upload-speed" | "download-speed" if args.veth.is_some() => {
                 let v = args.veth.as_ref().unwrap();
                 let modes = if name == "upload-speed" { ["h1-up", "h2-up"] } else { ["h1-down", "h2-down"] };

@@ -4,8 +4,14 @@ use std::process::ExitCode;
 
 use oxarium_http_router::config::{Config, ProcessEnv};
 
+#[cfg(not(feature = "alloc-trace"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+// Diagnostics only (Cargo.toml, `alloc-trace`): every allocation with its call site.
+#[cfg(feature = "alloc-trace")]
+#[global_allocator]
+static GLOBAL: dhat::Alloc = dhat::Alloc;
 
 fn init_tracing(config: &Config) {
     let builder = tracing_subscriber::fmt().with_max_level(config.log_level).with_target(false);
@@ -48,6 +54,9 @@ fn serve() -> ExitCode {
     };
     init_tracing(&config);
     raise_nofile();
+    #[cfg(feature = "alloc-trace")]
+    let profiler = std::env::var_os("OXARIUM_HTTP_ROUTER_ALLOC_TRACE")
+        .map(|file| dhat::Profiler::builder().file_name(file).trim_backtraces(Some(16)).build());
     let rt = match runtime(config.worker_threads) {
         Ok(rt) => rt,
         Err(e) => {
@@ -87,6 +96,9 @@ fn serve() -> ExitCode {
             }
         };
         wait_for_signal().await;
+        // The peak's allocations are written now, before the connections drain.
+        #[cfg(feature = "alloc-trace")]
+        drop(profiler);
         tracing::info!("shutting down");
         oxarium_http_router::shutdown(&router).await;
         ExitCode::SUCCESS

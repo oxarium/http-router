@@ -199,3 +199,54 @@ jobs:
               print(f"{rtt:>4} {mode:<8} {med(b, 0):>10.1f} {med(h, 0):>10.1f} {med(h, 0) / med(b, 0) * 100:>8.0f}% {med(b, 1):>7.0f}ms {med(h, 1):>7.0f}ms {med(w, 0):>10.1f}")
           PY
           { echo '```'; cat veth-medians.txt; echo; cat veth.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  # Where the memory goes: the router built with `alloc-trace` (dhat instead of mimalloc, symbols kept) under an attack,
+  # the call sites that held the most at its peak. Only on ci/trace* branches and by hand: it builds an image of its own.
+  trace:
+    if: startsWith(github.ref_name, 'ci/trace') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
+      SCENARIO: gone-app
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Router image with the allocation tracer
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          load: true
+          tags: oxarium-http-router:trace
+          build-args: FEATURES=alloc-trace
+          cache-from: type=gha,scope=oxarium-http-router-trace
+          cache-to: type=gha,scope=oxarium-http-router-trace,mode=max
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: attack
+      - name: attack
+        run: cargo build --release --locked -p oxarium-http-router-testkit --bin attack
+      - name: The attack against the traced router (its limit 128 MiB, the tracer's own tables beside it)
+        run: |
+          set -uo pipefail
+          ulimit -n 65536
+          export UID_GID="$(id -u):$(id -g)"
+          sudo sysctl -w net.ipv4.tcp_mem="11700 15600 23400"
+          mkdir -p trace
+          timeout 900 target/release/attack --image oxarium-http-router:trace --memory-mb 128 --kernel-mb 900 \
+            --worker-threads 2 --seconds 30 --scenario "$SCENARIO" --trace-dir "$PWD/trace" | tee trace.txt || true
+          if [ -s trace/dhat-heap.json ]; then
+            python3 scripts/dhat_top.py trace/dhat-heap.json 25 | tee -a trace.txt
+          else
+            echo "no trace written" | tee -a trace.txt
+          fi
+          { echo '```'; cat trace.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: success() || failure()
+        with:
+          name: dhat-heap
+          path: trace/dhat-heap.json
+          if-no-files-found: ignore
+          retention-days: 7
