@@ -279,10 +279,15 @@ pub struct H2Gate<S> {
     source: Option<Source>,
     slots: Vec<Slot>,
     taken: u64,
+    /// More streams open than this ends the connection (see [`H2Gate::new`]).
+    most_open: usize,
 }
 
 impl<S> H2Gate<S> {
-    pub fn new(inner: S, shared: Arc<H2Shared>, limit: Arc<Limit>, source: Option<Source>) -> Self {
+    /// `max_streams`: the concurrent streams h2 allows. h2 resets the ones over it, but after
+    /// our GOAWAY (a replacement's drain) it ignores new HEADERS without a reset, so their ids
+    /// would stay in the list: more than twice `max_streams` open ends the connection.
+    pub fn new(inner: S, shared: Arc<H2Shared>, limit: Arc<Limit>, source: Option<Source>, max_streams: u32) -> Self {
         Self {
             inner,
             reads: Frames::new(PREFACE),
@@ -295,6 +300,7 @@ impl<S> H2Gate<S> {
             source,
             slots: Vec::new(),
             taken: 0,
+            most_open: 2 * max_streams as usize,
         }
     }
 
@@ -369,6 +375,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for H2Gate<S> {
         let streams = &mut this.streams;
         let read = &buf.filled()[before..];
         this.received += this.reads.feed(read, &mut |k, f, id| streams.client_sent(k, f, id)).data;
+        if this.streams.open.len() > this.most_open {
+            return Poll::Ready(Err(io::Error::other("more HTTP/2 streams open than allowed")));
+        }
         if !read.is_empty() {
             this.shared.moved();
         }
@@ -462,7 +471,7 @@ mod tests {
     fn what_is_held_is_taken_from_the_budget_beyond_the_free_part() {
         let limit = Limit::new(1 << 20);
         let shared = Arc::new(H2Shared::default());
-        let mut gate = H2Gate::new((), shared.clone(), limit.clone(), None);
+        let mut gate = H2Gate::new((), shared.clone(), limit.clone(), None, 100);
         let waker = std::task::Waker::noop();
         let cx = Context::from_waker(waker);
         gate.streams.client_sent(HEADERS, 0, 1);
@@ -513,7 +522,7 @@ mod tests {
     fn a_connection_without_open_streams_holds_nothing() {
         let limit = Limit::new(1 << 20);
         let shared = Arc::new(H2Shared::default());
-        let mut gate = H2Gate::new((), shared, limit.clone(), None);
+        let mut gate = H2Gate::new((), shared, limit.clone(), None, 100);
         let cx = Context::from_waker(std::task::Waker::noop());
         gate.streams.client_sent(HEADERS, 0, 1);
         gate.received = FREE + (512 << 10);
@@ -530,12 +539,42 @@ mod tests {
         assert_eq!(limit.used(), 0);
     }
 
+    /// A client that goes on opening streams h2 no longer answers (after our GOAWAY).
+    #[test]
+    fn a_client_that_opens_streams_nobody_answers_is_ended() {
+        let mut bytes = vec![0u8; PREFACE];
+        for id in (1..=401u32).step_by(2) {
+            // HEADERS, no END_STREAM, an empty block (h2 would not parse it; the gate counts).
+            bytes.extend_from_slice(&[0, 0, 0, HEADERS, 0x4]);
+            bytes.extend_from_slice(&id.to_be_bytes());
+        }
+        let inner = std::io::Cursor::new(bytes);
+        let mut gate = H2Gate::new(inner, Arc::default(), Limit::new(1 << 20), None, 100);
+        let cx = &mut Context::from_waker(std::task::Waker::noop());
+        let mut buf = [0u8; 64];
+        let mut ended = None;
+        for _ in 0..1000 {
+            let mut read = ReadBuf::new(&mut buf);
+            match Pin::new(&mut gate).poll_read(cx, &mut read) {
+                Poll::Ready(Ok(())) if read.filled().is_empty() => break,
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => {
+                    ended = Some(e);
+                    break;
+                }
+                Poll::Pending => panic!("nothing to wait for"),
+            }
+        }
+        assert!(ended.is_some(), "201 streams open with 100 allowed end the connection");
+        assert_eq!(gate.streams.open.len(), 201);
+    }
+
     #[test]
     fn a_full_budget_stops_the_reading_until_a_share_is_free() {
         let limit = Limit::new(CHUNK as usize);
         let other = limit.take(None, CHUNK as usize).unwrap();
         let shared = Arc::new(H2Shared::default());
-        let mut gate = H2Gate::new((), shared.clone(), limit.clone(), None);
+        let mut gate = H2Gate::new((), shared.clone(), limit.clone(), None, 100);
         let waker = std::task::Waker::noop();
         let cx = Context::from_waker(waker);
         gate.streams.client_sent(HEADERS, 0, 1);
