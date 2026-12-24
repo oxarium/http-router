@@ -166,6 +166,13 @@ jobs:
             "linux-tools-$(uname -r)" >/dev/null || sudo apt-get install -y -q linux-tools-azure >/dev/null
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           echo "127.0.0.1 attack.apps.oxarium.test" | sudo tee -a /etc/hosts >/dev/null
+          # perf cannot open a binary inside the container's file system: a copy of each, for --symfs.
+          for side in base head; do
+            id=$(docker create "oxarium-http-router:$side")
+            mkdir -p "sym-$side"
+            docker cp "$id:/oxarium-http-router" "sym-$side/oxarium-http-router"
+            docker rm -f "$id" >/dev/null
+          done
           for load in http2:10 small:60 websocket:60; do
             for side in base head; do
               out="perf-${load%%:*}-$side"
@@ -174,9 +181,9 @@ jobs:
               sleep 12
               sudo perf record -q -F 2999 -g -C 0,1 -o "$out.data" -- sleep 10
               wait
-              sudo perf report -i "$out.data" --stdio --no-children -g none --sort comm,dso,symbol \
+              sudo perf report -i "$out.data" --symfs "sym-$side" --stdio --no-children -g none --sort dso,symbol \
                 --percent-limit 0.4 2>/dev/null | grep -v '^#' | grep -v '^$' > "$out.txt"
-              sudo perf report -i "$out.data" --stdio --children -g none --sort symbol --percent-limit 2 \
+              sudo perf report -i "$out.data" --symfs "sym-$side" --stdio --children -g none --sort symbol --percent-limit 2 \
                 2>/dev/null | grep -v '^#' | grep -v '^$' > "$out.children.txt"
               echo "== $load $side: $(grep -h '^speed' "$out.speed")"
               echo "samples: $(sudo perf report -i "$out.data" --stdio 2>/dev/null | grep -m1 'Samples' )"
