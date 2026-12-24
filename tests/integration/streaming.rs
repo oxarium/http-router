@@ -256,7 +256,7 @@ async fn large_bodies_pass_in_bounded_memory() {
     drop(resp);
 }
 
-async fn ws_handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, host: &str) -> String {
+pub async fn ws_handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, host: &str) -> String {
     let key = "dGhlIHNhbXBsZSBub25jZQ==";
     let request = format!(
         "GET /socket HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -272,7 +272,7 @@ async fn ws_handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, host: &
     head
 }
 
-async fn ws_roundtrip<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, payload: &[u8]) {
+pub async fn ws_roundtrip<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, payload: &[u8]) {
     stream.write_all(&ws_frame(payload, Some([0x12, 0x34, 0x56, 0x78]))).await.unwrap();
     let (opcode, echoed) = tokio::time::timeout(STEP, ws_read_frame(stream)).await.unwrap().unwrap();
     assert_eq!(opcode, 0x1);

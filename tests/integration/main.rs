@@ -19,6 +19,7 @@ mod internal;
 mod paths;
 mod routing;
 mod security;
+mod stopping;
 mod streaming;
 mod tls;
 mod wake;

@@ -69,6 +69,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Unit tests
         run: cargo test --locked --workspace --lib --bins
+      - name: Connections at a closed listener move to the other router, as on a node
+        run: sudo sysctl -w net.ipv4.tcp_migrate_req=1
       - name: Integration tests
         run: cargo test --locked --test integration
 

@@ -148,6 +148,18 @@ impl Stack {
         }
     }
 
+    /// Another router on this one's ports, started beside it as a node does to replace it.
+    pub async fn beside(&self, overrides: &[(&str, &str)]) -> Arc<Router> {
+        let [https, http, internal] = [self.https, self.http, self.internal].map(|addr| addr.to_string());
+        let mut all = overrides.to_vec();
+        all.extend([
+            ("OXARIUM_HTTP_ROUTER_HTTPS_LISTEN", https.as_str()),
+            ("OXARIUM_HTTP_ROUTER_HTTP_LISTEN", http.as_str()),
+            ("OXARIUM_HTTP_ROUTER_INTERNAL_LISTEN", internal.as_str()),
+        ]);
+        start_router(&self.cp.url(), &self.instance_id, &self.dir, &all).await.0
+    }
+
     /// Waits until the router serves the control plane's current
     /// generation.
     pub async fn sync(&self) {

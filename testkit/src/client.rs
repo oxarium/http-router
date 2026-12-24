@@ -125,6 +125,11 @@ pub async fn tls_connect_from(
     server_name: &str,
     options: &TlsOptions,
 ) -> io::Result<TlsStream<TcpStream>> {
+    tls_over(tcp_connect(addr, local).await?, server_name, options).await
+}
+
+/// The TLS handshake over a connection that is open already.
+pub async fn tls_over(stream: TcpStream, server_name: &str, options: &TlsOptions) -> io::Result<TlsStream<TcpStream>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&options.versions)
@@ -133,7 +138,6 @@ pub async fn tls_connect_from(
         .with_no_client_auth();
     config.alpn_protocols = options.alpn.clone();
     config.enable_sni = options.send_sni;
-    let stream = tcp_connect(addr, local).await?;
     let name = ServerName::try_from(server_name.to_owned()).map_err(io::Error::other)?;
     TlsConnector::from(Arc::new(config)).connect(name, stream).await
 }
