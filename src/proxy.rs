@@ -92,6 +92,13 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
             if let Some(target) = &route.redirect_to {
                 return pages::redirect(&https_location(target, config.public_https_port, &parts.uri));
             }
+            // A page opened at a name the server had before has its new address. What programs
+            // call there (webhooks, an API) is served as ever.
+            if let Some(origin) = &route.moved_to
+                && headers::opens_page(&parts)
+            {
+                return pages::moved(&format!("{origin}{}", path_and_query(&parts.uri)));
+            }
             // A path route serves its own (mounted) service: waking, holds,
             // limits and reports are that service's.
             let (service, path_route) = route.route(parts.uri.path());
@@ -108,8 +115,7 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
                 return collect(router, &service, salt.as_deref(), kind, parts, body, &host.name, peer, trusted).await;
             }
             let prefix = path_route.map(|p| p.header.clone());
-            let cookie_domain = if route.under_apps_domain { snapshot.apps_domain.clone() } else { None };
-            (service.clone(), "https", trusted, prefix, cookie_domain)
+            (service.clone(), "https", trusted, prefix, route.apps_domain.clone())
         }
         Listener::Internal => {
             // An instance is known by its address; the control plane, which is
@@ -238,9 +244,13 @@ fn host_for_log(host: &RequestHost) -> &str {
 
 /// `https://<host>[:port]<path and query>`.
 pub fn https_location(host: &str, port: u16, uri: &Uri) -> String {
-    let path = uri.path_and_query().map_or("/", |p| p.as_str());
-    let path = if path.starts_with('/') { path } else { "/" };
+    let path = path_and_query(uri);
     if port == 443 { format!("https://{host}{path}") } else { format!("https://{host}:{port}{path}") }
+}
+
+/// What follows the host; `/` for `*`.
+fn path_and_query(uri: &Uri) -> &str {
+    uri.path_and_query().map(|p| p.as_str()).filter(|p| p.starts_with('/')).unwrap_or("/")
 }
 
 /// Serves one request of the `http` listener: ACME HTTP-01 answers, and a

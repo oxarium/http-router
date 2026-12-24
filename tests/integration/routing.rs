@@ -172,6 +172,7 @@ async fn redirect_to_another_domain_of_the_service() {
                 service_id: "web".into(),
                 certificate_id: Some("wild".into()),
                 redirect_to: Some(apex.clone()),
+                moved_to: None,
                 paths: Vec::new(),
             });
         })
@@ -181,6 +182,39 @@ async fn redirect_to_another_domain_of_the_service() {
     assert_eq!(r.status, 308);
     assert_eq!(r.header("location"), Some(format!("https://{apex}/docs?page=2").as_str()));
     assert_eq!(a.requests(), 0);
+}
+
+/// The server has other names now: who opens a page at an old one is sent on, programs are served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_at_a_former_name_has_its_new_address() {
+    let stack = Stack::start(&[]).await;
+    let a = Upstream::start(echo("a")).await;
+    let (was, now) = (app_host("was"), "https://web-p4k9.apps.example.com:8443");
+    stack
+        .update(|r| {
+            r.service(ServiceSpec::new("web", "env-a", "web").upstream(UpstreamSpec::running("web-1", a.addr)));
+            r.host(&was, "web", Some("wild"));
+            r.hosts.last_mut().unwrap().moved_to = Some(now.to_owned());
+        })
+        .await;
+    let mut conn = stack.h1(&was).await;
+    let request = |method: Method, mode: &str| {
+        client::request(method, &was, "/docs?page=2")
+            .header("accept", "text/html")
+            .header("sec-fetch-mode", mode)
+            .body(client::no_body())
+            .unwrap()
+    };
+    let r = conn.send(request(Method::GET, "navigate")).await.unwrap();
+    assert_eq!(r.status, 307);
+    assert_eq!(r.header("location"), Some(format!("{now}/docs?page=2").as_str()));
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert_eq!(a.requests(), 0);
+    for request in [request(Method::GET, "cors"), request(Method::POST, "navigate")] {
+        assert_eq!(conn.send(request).await.unwrap().status, 200);
+    }
+    assert_eq!(conn.get(&was, "/hooks").await.unwrap().status, 200, "a program that accepts anything");
+    assert_eq!(a.requests(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

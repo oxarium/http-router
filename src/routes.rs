@@ -147,12 +147,15 @@ pub struct Host {
     pub service: Option<Arc<Service>>,
     /// Path routes, longest prefix first; empty for most hosts.
     pub paths: Box<[PathRoute]>,
-    /// The host is `apps_domain` or under it: `Set-Cookie` for the apps
-    /// domain itself is dropped (`compute.md`, "`APPS_DOMAIN` is a public
-    /// suffix").
-    pub under_apps_domain: bool,
+    /// The apps domain, present or former, that the host is or is under:
+    /// `Set-Cookie` for that domain itself is dropped (`compute.md`,
+    /// "`APPS_DOMAIN` is a public suffix").
+    pub apps_domain: Option<Arc<str>>,
     /// Answer `308` to this hostname instead of proxying.
     pub redirect_to: Option<Box<str>>,
+    /// A name the server had before: the origin (`https://<host>[:<port>]`)
+    /// of its new one, where whoever opens a page is sent.
+    pub moved_to: Option<Box<str>>,
     certificate: Option<Arc<CertifiedKey>>,
 }
 
@@ -184,8 +187,9 @@ pub struct Challenge {
 #[derive(Default)]
 pub struct Snapshot {
     pub generation: u64,
-    /// `APPS_DOMAIN`, lowercase, without a trailing dot.
-    pub apps_domain: Option<Arc<str>>,
+    /// `APPS_DOMAIN`, then those the server had before; lowercase, without
+    /// a trailing dot.
+    pub apps_domains: Vec<Arc<str>>,
     pub hosts: HashMap<Box<str>, Host>,
     pub services: HashMap<Box<str>, Arc<Service>>,
     /// Environment id → `internal_name` → service.
@@ -254,6 +258,8 @@ struct RawSnapshot {
     generation: u64,
     #[serde(default)]
     apps_domain: Option<String>,
+    #[serde(default)]
+    former_apps_domains: Vec<String>,
     #[serde(default)]
     trusted_proxies: Vec<String>,
     #[serde(default)]
@@ -324,6 +330,8 @@ struct RawHost {
     certificate_id: Option<String>,
     #[serde(default)]
     redirect_to: Option<String>,
+    #[serde(default)]
+    moved_to: Option<String>,
     /// From iteration 5; absent or empty when the host has no mounts.
     #[serde(default)]
     paths: Vec<RawPath>,
@@ -431,6 +439,17 @@ pub fn normalize_hostname(name: &str, wildcard: bool) -> Option<String> {
         return None;
     }
     Some(name.to_ascii_lowercase())
+}
+
+/// `https://<hostname>[:<port>]`, with a hostname as [`normalize_hostname`] takes it.
+fn normalize_origin(origin: &str) -> Option<String> {
+    let authority = origin.strip_prefix("https://")?;
+    match authority.split_once(':') {
+        Some((host, port)) => {
+            Some(format!("https://{}:{}", normalize_hostname(host, false)?, port.parse::<u16>().ok()?))
+        }
+        None => Some(format!("https://{}", normalize_hostname(authority, false)?)),
+    }
 }
 
 fn parse_wake_url(url: &str) -> Result<WakeTarget, RouteError> {
@@ -605,10 +624,11 @@ pub fn parse_snapshot(
     })?;
     let mut skipped = Vec::new();
     let mut snapshot = Snapshot { generation: raw.generation, ..Snapshot::default() };
-    match raw.apps_domain.as_deref().map(|d| normalize_hostname(d, false)) {
-        None => {}
-        Some(Some(d)) => snapshot.apps_domain = Some(d.into()),
-        Some(None) => skipped.push("apps_domain: invalid hostname".to_owned()),
+    for domain in raw.apps_domain.iter().chain(&raw.former_apps_domains) {
+        match normalize_hostname(domain, false) {
+            Some(d) => snapshot.apps_domains.push(d.into()),
+            None => skipped.push("apps_domain: invalid hostname".to_owned()),
+        }
     }
 
     for p in &raw.trusted_proxies {
@@ -680,6 +700,11 @@ pub fn parse_snapshot(
                 }
             },
         };
+        let moved_to = h.moved_to.as_deref().and_then(normalize_origin).map(String::into_boxed_str);
+        if h.moved_to.is_some() && moved_to.is_none() {
+            // The host itself goes on.
+            skipped.push(format!("host {hostname}: invalid moved_to"));
+        }
         let service = h.service_id.as_deref().and_then(|id| snapshot.services.get(id)).cloned();
         let certificate =
             h.certificate_id.as_deref().and_then(|id| snapshot.certificates.get(id)).map(|c| c.key.clone());
@@ -708,16 +733,14 @@ pub fn parse_snapshot(
         }
         // Longest first: the first match is the longest one.
         paths.sort_by_key(|p| std::cmp::Reverse(p.prefix.len()));
-        let under_apps_domain = snapshot
-            .apps_domain
-            .as_deref()
-            .is_some_and(|d| hostname.strip_suffix(d).is_some_and(|rest| rest.is_empty() || rest.ends_with('.')));
+        let is_under = |d: &str| hostname.strip_suffix(d).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+        let apps_domain = snapshot.apps_domains.iter().find(|d| is_under(d)).cloned();
         if hostname.parse::<Ipv4Addr>().is_ok() {
             snapshot.address_host = Some(hostname.as_str().into());
         }
         snapshot.hosts.insert(
             hostname.into(),
-            Host { service, paths: paths.into_boxed_slice(), under_apps_domain, redirect_to, certificate },
+            Host { service, paths: paths.into_boxed_slice(), apps_domain, redirect_to, moved_to, certificate },
         );
     }
 
@@ -875,6 +898,46 @@ mod tests {
     }
 
     #[test]
+    fn origins() {
+        assert_eq!(normalize_origin("https://Shop.example.com").as_deref(), Some("https://shop.example.com"));
+        assert_eq!(normalize_origin("https://a.example:8443").as_deref(), Some("https://a.example:8443"));
+        for bad in [
+            "shop.example.com",
+            "http://a.example",
+            "https://",
+            "https://a.example/",
+            "https://a.example:x",
+            "https://a.example:99999",
+            "https://u@a.example",
+            "https://a.example\r\nx: y",
+        ] {
+            assert_eq!(normalize_origin(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Of a server that had other names: each app host belongs to the domain it is under, present
+    /// or former, and a host goes on when only its new address is no address.
+    #[test]
+    fn names_the_server_had_before() {
+        let (s, skipped) = parse(serde_json::json!({
+            "generation": 1,
+            "apps_domain": "apps.example.com",
+            "former_apps_domains": ["apps.203-0-113-5.nip.io", "bad domain"],
+            "hosts": [
+                { "hostname": "web-p4k9.apps.example.com" },
+                { "hostname": "web-p4k9.apps.203-0-113-5.nip.io", "moved_to": "https://web-p4k9.apps.example.com" },
+                { "hostname": "203.0.113.5", "moved_to": "console.example.com" }
+            ]
+        }));
+        assert_eq!(skipped.0, ["apps_domain: invalid hostname", "host 203.0.113.5: invalid moved_to"]);
+        let host = |name: &str| (s.hosts[name].apps_domain.as_deref(), s.hosts[name].moved_to.as_deref());
+        assert_eq!(host("web-p4k9.apps.example.com"), (Some("apps.example.com"), None));
+        let former = (Some("apps.203-0-113-5.nip.io"), Some("https://web-p4k9.apps.example.com"));
+        assert_eq!(host("web-p4k9.apps.203-0-113-5.nip.io"), former);
+        assert_eq!(host("203.0.113.5"), (None, None));
+    }
+
+    #[test]
     fn services_hosts_and_environments() {
         let (s, skipped) = parse(serde_json::json!({
             "generation": 7,
@@ -923,9 +986,9 @@ mod tests {
         assert!(!s.services.contains_key("svc-3"));
 
         assert!(s.hosts["web-p4k9.apps.example.com"].service.is_some());
-        assert_eq!(s.apps_domain.as_deref(), Some("apps.example.com"));
-        assert!(s.hosts["web-p4k9.apps.example.com"].under_apps_domain);
-        assert!(!s.hosts["www.example.com"].under_apps_domain);
+        assert_eq!(s.apps_domains.iter().map(|d| &**d).collect::<Vec<_>>(), ["apps.example.com"]);
+        assert_eq!(s.hosts["web-p4k9.apps.example.com"].apps_domain.as_deref(), Some("apps.example.com"));
+        assert_eq!(s.hosts["www.example.com"].apps_domain, None);
         assert_eq!(s.hosts["www.example.com"].redirect_to.as_deref(), Some("example.com"));
         assert!(s.hosts["new.example.com"].service.is_none());
 

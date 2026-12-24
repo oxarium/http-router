@@ -18,6 +18,7 @@ pub const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 pub const X_OXARIUM_SOURCE: HeaderName = HeaderName::from_static("x-oxarium-source");
 pub const CF_CONNECTING_IP: HeaderName = HeaderName::from_static("cf-connecting-ip");
 const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
+const SEC_FETCH_MODE: HeaderName = HeaderName::from_static("sec-fetch-mode");
 const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
 
@@ -268,6 +269,19 @@ fn cookie_domain(value: &[u8]) -> Option<&[u8]> {
     domain
 }
 
+/// Whether a browser opens a page with this request (a link, a typed address, a redirect), and it
+/// is nothing that a page or a program fetches. A browser without `Sec-Fetch-Mode` is known by
+/// what it accepts.
+pub fn opens_page(parts: &request::Parts) -> bool {
+    if parts.method != Method::GET && parts.method != Method::HEAD {
+        return false;
+    }
+    match parts.headers.get(SEC_FETCH_MODE) {
+        Some(mode) => mode == "navigate",
+        None => parts.headers.get(header::ACCEPT).is_some_and(|v| v.as_bytes().starts_with(b"text/html")),
+    }
+}
+
 /// Whether `domain` is `apps_domain` or one of its parent domains
 /// (case-insensitive): `example.com` and `com` for `apps.example.com`.
 fn covers_apps_domain(domain: &[u8], apps_domain: &[u8]) -> bool {
@@ -417,6 +431,26 @@ mod tests {
         assert_eq!(cookie_domain(b"a=b; Path=/"), None);
         // The cookie's own value is not an attribute.
         assert_eq!(cookie_domain(b"Domain=apps.example.com"), None);
+    }
+
+    #[test]
+    fn pages_that_a_browser_opens() {
+        let opens = |method: Method, headers: &[(&'static str, &'static str)]| {
+            opens_page(&parts(|b| headers.iter().fold(b.method(method), |b, (name, value)| b.header(*name, *value))))
+        };
+        const HTML: (&str, &str) = ("accept", "text/html,application/xhtml+xml,*/*;q=0.8");
+        assert!(opens(Method::GET, &[HTML, ("sec-fetch-mode", "navigate")]));
+        assert!(opens(Method::GET, &[HTML]), "a browser without Sec-Fetch-Mode");
+        for (method, headers) in [
+            (Method::GET, vec![HTML, ("sec-fetch-mode", "cors")]),
+            (Method::GET, vec![("sec-fetch-mode", "websocket")]),
+            (Method::GET, vec![("accept", "*/*")]),
+            (Method::GET, vec![("accept", "application/json, text/html")]),
+            (Method::GET, vec![]),
+            (Method::POST, vec![HTML, ("sec-fetch-mode", "navigate")]),
+        ] {
+            assert!(!opens(method.clone(), &headers), "{method} {headers:?}");
+        }
     }
 
     #[test]

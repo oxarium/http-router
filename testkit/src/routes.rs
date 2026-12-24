@@ -147,6 +147,8 @@ pub struct HostSpec {
     pub service_id: String,
     pub certificate_id: Option<String>,
     pub redirect_to: Option<String>,
+    /// A former name of the server: its new address; omitted when `None`.
+    pub moved_to: Option<String>,
     /// `(prefix, service id)`; the field is omitted when empty, as from a
     /// control plane that predates it.
     pub paths: Vec<(String, String)>,
@@ -208,6 +210,7 @@ impl RoutesSpec {
             service_id: service_id.into(),
             certificate_id: certificate_id.map(str::to_owned),
             redirect_to: None,
+            moved_to: None,
             paths: Vec::new(),
         });
         self
@@ -266,6 +269,9 @@ impl RoutesSpec {
                     "certificate_id": h.certificate_id,
                     "redirect_to": h.redirect_to,
                 });
+                if let Some(origin) = &h.moved_to {
+                    v["moved_to"] = json!(origin);
+                }
                 if !h.paths.is_empty() {
                     v["paths"] = h.paths.iter().map(|(prefix, id)| json!({ "prefix": prefix, "service_id": id })).collect();
                 }

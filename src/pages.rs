@@ -130,11 +130,23 @@ pub fn error(reason: Reason, request_id: Option<&HeaderValue>, retry_after_s: u3
 
 /// `308 Permanent Redirect` to `location`.
 pub fn redirect(location: &str) -> Response<RespBody> {
+    redirect_with(StatusCode::PERMANENT_REDIRECT, location)
+}
+
+/// `307 Temporary Redirect` to `location`, which nothing remembers: a server that moved to other
+/// names may move back, and a browser that kept both ways would go round in a circle.
+pub fn moved(location: &str) -> Response<RespBody> {
+    let mut response = redirect_with(StatusCode::TEMPORARY_REDIRECT, location);
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn redirect_with(status: StatusCode, location: &str) -> Response<RespBody> {
     let Ok(location) = HeaderValue::from_str(location) else {
         return error(Reason::BadRequest, None, 0);
     };
     let mut response = Response::new(RespBody::Empty);
-    *response.status_mut() = StatusCode::PERMANENT_REDIRECT;
+    *response.status_mut() = status;
     response.headers_mut().insert(header::LOCATION, location);
     response.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
     response
