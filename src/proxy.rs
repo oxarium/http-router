@@ -145,14 +145,10 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
     let cost = REQUEST_HEAD_COST + body_cost;
     let request = match router.requests.take(source, cost) {
         Some(slot) => slot,
-        // An HTTP/2 request with a body does not wait: h2 would go on taking its body up to the
-        // stream's window, and what the gate cannot count would stay in the kernel.
-        None if conn.h2.is_some() && !body.is_end_stream() => {
-            service.state.counters.shed.fetch_add(1, Ordering::Relaxed);
-            router.overloaded.fetch_add(1, Ordering::Relaxed);
-            return refuse(Reason::Overloaded);
-        }
-        None => match wait_in_line(router, source, cost, &parts).await {
+        // h2 goes on taking an HTTP/2 body up to the stream's window while the request waits;
+        // it resets a stream that sends more than its content-length, so a known length bounds
+        // it. An HTTP/1.1 body is not read meanwhile.
+        None => match wait_in_line(router, source, cost, &parts, arriving(conn.h2.is_some(), &body)).await {
             Some(slot) => slot,
             None => {
                 service.state.counters.shed.fetch_add(1, Ordering::Relaxed);
@@ -402,20 +398,27 @@ enum SendError {
 /// refused: in the order they came, the first whose address may take its share again, at most
 /// [`LINE_WAIT`]. Only one with a head of at most [`LINE_PLACE`] waits, and the line holds a
 /// thirty-second of the limit at that much each, shared by address as the budget is. Its body
-/// is not read meanwhile (HTTP/1.1; an HTTP/2 request waits only without a body). `None`:
-/// refused.
+/// is not read meanwhile (HTTP/1.1); an HTTP/2 one waits when its head and its known length
+/// fit in the place. `None`: refused.
 async fn wait_in_line(
     router: &Router,
     source: Option<Source>,
     cost: usize,
     parts: &http::request::Parts,
+    arriving: Option<u64>,
 ) -> Option<Slot> {
     let start_line = parts.method.as_str().len() + parts.uri.to_string().len() + 11;
-    if headers::head_len(start_line, &parts.headers) > LINE_PLACE as u64 {
+    if headers::head_len(start_line, &parts.headers).saturating_add(arriving?) > LINE_PLACE as u64 {
         return None;
     }
     let _place = router.line.take(source, LINE_PLACE)?;
     tokio::time::timeout(LINE_WAIT, router.requests.take_in_turn(source, cost)).await.ok()
+}
+
+/// What of a request's body may arrive while it waits in line: nothing over HTTP/1.1 (it is not
+/// read), an HTTP/2 body's known length, `None` when that is unknown.
+fn arriving(h2: bool, body: &Incoming) -> Option<u64> {
+    if !h2 || body.is_end_stream() { Some(0) } else { body.size_hint().exact() }
 }
 
 /// The parts of the upstream request that are the same for every attempt.

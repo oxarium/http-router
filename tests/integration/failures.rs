@@ -512,10 +512,30 @@ async fn a_request_over_its_share_waits_in_line_and_is_served_when_one_ends() {
         let host = host.clone();
         tokio::spawn(async move { conn.get(&host, "/").await.unwrap() })
     };
+    // Over HTTP/2 a small body of known length waits too; a longer one is refused at once.
+    let mut h2 = client::H2::tls_from(local(1), stack.https, &host, &stack.tls()).await.unwrap();
+    let post = |len: usize| {
+        client::H2::request(Method::POST, &host, "/")
+            .header("content-length", len)
+            .body(client::body(vec![b'j'; len]))
+            .unwrap()
+    };
+    let small = {
+        let mut sender = h2.handle();
+        let request = post(100);
+        tokio::spawn(async move {
+            sender.ready().await.unwrap();
+            sender.send_request(request).await.unwrap().status().as_u16()
+        })
+    };
+    let started = Instant::now();
+    assert_eq!(h2.send(post(16 << 10)).await.unwrap().status, 503);
+    assert!(started.elapsed() < Duration::from_secs(1), "refused, not lined up");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(blocked.requests(), 4, "the fifth waits, it does not reach the app yet");
     gate.add_permits(10);
     assert_eq!(fifth.await.unwrap().status, 200);
+    assert_eq!(small.await.unwrap(), 200);
     for w in waiting {
         assert_eq!(w.await.unwrap().status, 200);
     }
