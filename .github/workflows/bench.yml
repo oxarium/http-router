@@ -69,7 +69,8 @@ jobs:
           lscpu | grep "Model name"
           status=0
           for round in 1 2 3; do
-            for side in base head; do
+            # The side that runs second loses up to 6 % at p99: the order changes every round.
+            for side in $([ $((round % 2)) = 1 ] && echo base head || echo head base); do
               taskset -c 2,3 target/release/attack --image "oxarium-http-router:$side" --memory-mb 256 --kernel-mb 91 \
                 --cpus 0,1 --seconds 5 --scenario request-speed | sed "s/^/$side $round /" | tee -a speed.txt || status=1
               # A 1 GB server's router: 600 at once must pass there too.
