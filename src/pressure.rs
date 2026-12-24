@@ -11,7 +11,10 @@
 //! * [`Level::Tight`], from half of either on: new connections to apps ask for a small receive
 //!   buffer before `connect`, reads from apps take at most 16 KiB, and new client connections get
 //!   a low `TCP_NOTSENT_LOWAT`.
-//! * [`Level::Over`], from three quarters on: as tight for now.
+//! * [`Level::Over`], from three quarters on: as tight, and at most once a second the HTTP/2
+//!   connections that have moved nothing for [`STILL_FOR`] and hold at least [`MIN_HOLD`] of
+//!   uploads are ended, the largest first, until it would be under half (one that waits for a
+//!   share with an app that echoes stands still too; crate::h2gate).
 //!
 //! The level goes down only after [`DOWN_AFTER`] under the lower mark, so that it does not
 //! flap.
@@ -28,6 +31,10 @@ pub const DOWN_AFTER: Duration = Duration::from_secs(2);
 pub const TIGHT_AT: f64 = 0.5;
 /// From this share on: [`Level::Over`].
 pub const OVER_AT: f64 = 0.75;
+/// A connection that moved nothing for this long may be ended at [`Level::Over`].
+pub const STILL_FOR: Duration = Duration::from_secs(1);
+/// A connection that holds less is never ended for pressure.
+pub const MIN_HOLD: u64 = 32 << 10;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -54,6 +61,13 @@ impl Level {
             Self::Over => "over",
         }
     }
+}
+
+/// Milliseconds since the process started: the clock connections note their progress by
+/// (crate::h2gate).
+pub fn now_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The level of this moment.

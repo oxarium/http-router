@@ -389,3 +389,36 @@ async fn idle_streams_are_closed() {
     let elapsed = started.elapsed();
     assert!(elapsed >= Duration::from_millis(1500) && elapsed < Duration::from_secs(20), "{elapsed:?}");
 }
+
+/// An upload refused before it is read (its declared length is over the service's limit) is thrown
+/// away by h2, which gives its window back only later: a connection with no stream open holds no
+/// share of the request budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uploads_answered_early_hold_no_budget_on_connections_kept_open() {
+    let stack = Stack::start(&[]).await;
+    let app = Upstream::start(handler(|_| async { upstream::text(200, "never asked") })).await;
+    let host = app_host("refuses");
+    stack
+        .update(|r| {
+            let mut service =
+                ServiceSpec::new("refuses", "env-a", "refuses").upstream(UpstreamSpec::running("refuses-1", app.addr));
+            service.max_body_bytes = Some(64 << 10);
+            r.service(service);
+            r.host(&host, "refuses", Some("wild"));
+        })
+        .await;
+    let mut conns = Vec::new();
+    for _ in 0..100 {
+        let mut conn = stack.h2(&host).await;
+        let req = H2::request(Method::POST, &host, "/up").body(RepeatBody::new(1 << 20).boxed()).unwrap();
+        let resp = tokio::time::timeout(STEP, conn.start(req)).await.expect("an answer").unwrap();
+        assert_eq!(resp.status(), 413);
+        let _ = resp.into_body().collect().await;
+        conns.push(conn);
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while stack.router.requests.used() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(stack.router.requests.used(), 0, "shares held by {} connections kept open", conns.len());
+}

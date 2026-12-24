@@ -34,6 +34,8 @@ pub struct Router {
     pub requests: Arc<Limit>,
     /// What memory is really used (crate::pressure).
     pub pressure: Arc<Pressure>,
+    /// The HTTP/2 connections' gates, for the watcher (crate::h2gate).
+    pub gates: std::sync::Mutex<Vec<std::sync::Weak<crate::h2gate::H2Shared>>>,
     /// Requests refused with `503 overloaded` since the start (`GET /healthz`).
     pub overloaded: std::sync::atomic::AtomicU64,
     shutdown: watch::Sender<bool>,
@@ -65,6 +67,7 @@ impl Router {
             connections: Limit::new(config.max_client_connections),
             requests: Limit::new(config.request_budget_bytes),
             pressure,
+            gates: std::sync::Mutex::default(),
             overloaded: std::sync::atomic::AtomicU64::new(0),
             shutdown,
             stopped,
@@ -108,9 +111,10 @@ impl Router {
     /// Watches what memory is really used and sets the pressure level (crate::pressure): every
     /// tick while there are client connections, nothing while there are none.
     pub async fn run_pressure(self: Arc<Self>) {
-        use crate::pressure::{Hysteresis, Level, Sources, TICK, wanted};
+        use crate::pressure::{Hysteresis, Level, STILL_FOR, Sources, TICK, wanted};
         let sources = Sources::discover();
         let mut hysteresis = Hysteresis::default();
+        let mut last_shed: Option<std::time::Instant> = None;
         loop {
             if self.connections.used() == 0 && hysteresis.level() == Level::Calm {
                 self.pressure.woken().await;
@@ -122,7 +126,53 @@ impl Router {
                 tracing::info!(level = level.as_str(), share = reading.ratio(), "memory pressure");
                 self.pressure.set(level);
             }
+            if level == Level::Over && last_shed.is_none_or(|t| t.elapsed() >= STILL_FOR) {
+                last_shed = Some(std::time::Instant::now());
+                let ended = self.shed(&reading);
+                if ended > 0 {
+                    tracing::warn!(connections = ended, "ended connections that held uploads without moving");
+                }
+            }
         }
+    }
+
+    /// Registers an HTTP/2 connection's gate for [`Self::shed`].
+    pub fn register_gate(&self, gate: &Arc<crate::h2gate::H2Shared>) {
+        let mut gates = self.gates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Those of connections that ended go when the list would double.
+        if gates.len() == gates.capacity() {
+            gates.retain(|g| g.strong_count() > 0);
+        }
+        gates.push(Arc::downgrade(gate));
+    }
+
+    /// Ends the connections that held uploads without moving, the largest first, until what is
+    /// used would be under half (crate::pressure).
+    fn shed(&self, reading: &crate::pressure::Reading) -> usize {
+        use crate::pressure::{MIN_HOLD, STILL_FOR, TIGHT_AT};
+        let still_ms = u64::try_from(STILL_FOR.as_millis()).unwrap_or(u64::MAX);
+        let mut list: Vec<(u64, Arc<crate::h2gate::H2Shared>)> = {
+            let mut gates = self.gates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            gates.retain(|g| g.strong_count() > 0);
+            gates
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .map(|g| (g.held(), g))
+                .filter(|(held, g)| *held >= MIN_HOLD && g.still_ms() >= still_ms)
+                .collect()
+        };
+        list.sort_by_key(|(held, _)| std::cmp::Reverse(*held));
+        let mut freed = 0;
+        let mut ended = 0;
+        for (held, gate) in list {
+            if reading.ratio_without(freed) < TIGHT_AT {
+                break;
+            }
+            gate.end();
+            freed += held;
+            ended += 1;
+        }
+        ended
     }
 
     /// Closes idle upstream connections every few seconds.

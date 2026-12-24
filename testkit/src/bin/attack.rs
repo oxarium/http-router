@@ -142,6 +142,7 @@ fn args() -> Args {
             "websockets",
             "windows",
             "beside",
+            "echo",
         ]
         .map(str::to_owned)
         .to_vec(),
@@ -207,6 +208,21 @@ fn app() -> upstream::Handler {
                     }
                 });
                 Response::builder().header("content-type", "text/event-stream").body(body.boxed()).unwrap()
+            }
+            "/echo" => {
+                // Sends back what it reads while it reads it.
+                let (tx, body) = ChannelBody::new(4);
+                let mut incoming = req.into_body();
+                tokio::spawn(async move {
+                    while let Some(Ok(frame)) = incoming.frame().await {
+                        if let Ok(data) = frame.into_data()
+                            && tx.send(data).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+                Response::new(body.boxed())
             }
             "/hold" => {
                 // Never reads the body.
@@ -780,8 +796,9 @@ async fn windows(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u6
 }
 
 /// Six addresses hold all they can get with uploads nobody reads; a seventh uploads 5 MB on one
-/// connection to an app that reads, and loads pages on that connection beside it.
-async fn beside(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64) -> (String, bool) {
+/// connection to an app that reads (`echo`: 2 MB to an app that sends it back while it reads), and
+/// loads pages on that connection beside it.
+async fn beside(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64, echo: bool) -> (String, bool) {
     let addresses: Vec<IpAddr> = (1..=6).map(|i| IpAddr::V4(Ipv4Addr::new(127, 0, 4, i))).collect();
     let most = usize::try_from((memory_mb << 20) / 2 / CONNECTION_COST).unwrap_or(usize::MAX);
     let conns = open_all(&addresses, https, &tls, most).await;
@@ -794,15 +811,28 @@ async fn beside(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64
     let Ok(conn) = H2::tls_from(seventh, https, HOST, &tls).await else {
         return ("the seventh address was not let in".to_owned(), false);
     };
-    const SIZE: usize = 5_000_000;
+    let (size, path, what) =
+        if echo { (2_000_000, "/echo", "2 MB echoed") } else { (5_000_000, "/sink", "5 MB uploaded") };
     let started = Instant::now();
     let mut sender = conn.handle();
     let upload = tokio::spawn(async move {
-        let req = H2::request(Method::POST, HOST, "/sink").body(RepeatBody::new(SIZE as u64).boxed()).unwrap();
+        let req = H2::request(Method::POST, HOST, path).body(RepeatBody::new(size as u64).boxed()).unwrap();
         let r = sender.send_request(req).await.map_err(|e| format!("upload: {e}"))?;
         let status = r.status().as_u16();
-        let text = r.into_body().collect().await.map_err(|e| format!("upload answer: {e}"))?.to_bytes();
-        Ok::<_, String>((status, String::from_utf8_lossy(&text).into_owned(), started.elapsed()))
+        let mut body = r.into_body();
+        let mut n = 0usize;
+        let mut text = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| format!("answer: {e} after {n} bytes"))?;
+            if let Some(d) = frame.data_ref() {
+                n += d.len();
+                if !echo {
+                    text.extend_from_slice(d);
+                }
+            }
+        }
+        let n = if echo { n } else { String::from_utf8_lossy(&text).parse().unwrap_or(0) };
+        Ok::<_, String>((status, n, started.elapsed()))
     });
     let mut pages = Vec::new();
     let mut failed = 0;
@@ -832,9 +862,9 @@ async fn beside(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64
         percentile(&pages, 0.99)
     );
     match up {
-        Ok((200, n, took)) if n == SIZE.to_string() => (
+        Ok((200, n, took)) if n == size => (
             format!(
-                "{opened} connections of six addresses hold uploads nobody reads ({}); a seventh uploaded 5 MB in {:.1} s, {page_line}",
+                "{opened} connections of six addresses hold uploads nobody reads ({}); a seventh: {what} in {:.1} s, {page_line}",
                 tally.line(),
                 took.as_secs_f64()
             ),
@@ -1458,7 +1488,8 @@ async fn main() {
             "websockets" => (websockets(&router, t, end, args.memory_mb).await, true),
             "stalled-budget" => (stalled_budget(&router, t, end, args.memory_mb).await, true),
             "windows" => (windows(https, t.h2(), end, args.memory_mb).await, true),
-            "beside" => beside(https, t.h2(), end, args.memory_mb).await,
+            "beside" => beside(https, t.h2(), end, args.memory_mb, false).await,
+            "echo" => beside(https, t.h2(), end, args.memory_mb, true).await,
             "upload-speed" | "download-speed" if args.veth.is_some() => {
                 let v = args.veth.as_ref().unwrap();
                 let modes = if name == "upload-speed" { ["h1-up", "h2-up"] } else { ["h1-down", "h2-down"] };
