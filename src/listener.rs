@@ -226,8 +226,6 @@ where
         .max_send_buf_size(H2_SEND_BUFFER)
         // What a client may send ahead; what of it the router holds is bounded where it reads
         // (crate::h2gate).
-        .initial_stream_window_size(config.h2_window)
-        .initial_connection_window_size(config.h2_window)
         .max_header_list_size(u32::try_from(config.max_head_bytes).unwrap_or(u32::MAX));
     let conn = builder.serve_connection(io, service);
     tokio::pin!(conn);
