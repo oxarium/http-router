@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::task::{Context, Poll};
@@ -148,6 +148,56 @@ async fn connect_app(addr: SocketAddr, tight: bool) -> io::Result<TcpStream> {
         socket.set_recv_buffer_size(APP_RECEIVE_BUFFER)?;
     }
     socket.connect(addr).await
+}
+
+/// When an app has not answered a connection by then, another one goes out beside it, and again
+/// after twice as long each time. An app whose queue of new connections is full drops them
+/// without a word, and the kernel repeats one only after a second. Longer than the 100 ms after
+/// which an instance that has used up its CPU time gets more: it answers late, but it answers.
+const ASK_AGAIN: Duration = Duration::from_millis(200);
+
+/// Connects to an app within `limit`: the first of the connections it answers.
+async fn reach(addr: SocketAddr, tight: bool, limit: Duration) -> io::Result<TcpStream> {
+    let mut first = pin!(connect_app(addr, tight));
+    let soon = ASK_AGAIN.min(limit);
+    if let Ok(answer) = tokio::time::timeout(soon, &mut first).await {
+        return answer;
+    }
+    tokio::time::timeout(limit - soon, ask_again(first, addr, tight))
+        .await
+        .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out")))
+}
+
+async fn ask_again(
+    mut first: Pin<&mut impl Future<Output = io::Result<TcpStream>>>,
+    addr: SocketAddr,
+    tight: bool,
+) -> io::Result<TcpStream> {
+    let mut more = Vec::new();
+    let mut pause = ASK_AGAIN;
+    loop {
+        more.push(Box::pin(connect_app(addr, tight)));
+        pause *= 2;
+        let answer = std::future::poll_fn(|cx| {
+            let mut answer = first.as_mut().poll(cx);
+            if answer.is_ready() {
+                return answer;
+            }
+            more.retain_mut(|again| match again.as_mut().poll(cx) {
+                Poll::Pending => true,
+                // The router's own trouble (no port, no descriptor): the others still wait.
+                Poll::Ready(Err(e)) if e.kind() != io::ErrorKind::ConnectionRefused => false,
+                Poll::Ready(result) => {
+                    answer = Poll::Ready(result);
+                    false
+                }
+            });
+            answer
+        });
+        if let Ok(answer) = tokio::time::timeout(pause, answer).await {
+            return answer;
+        }
+    }
 }
 
 /// One upstream connection, ready for a request.
@@ -345,10 +395,7 @@ impl Pool {
 
     /// Opens a new connection to `addr`.
     pub async fn connect(&self, addr: SocketAddr) -> io::Result<Conn> {
-        let stream = match tokio::time::timeout(self.connect_timeout, connect_app(addr, self.pressure.tight())).await {
-            Ok(r) => r?,
-            Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out")),
-        };
+        let stream = reach(addr, self.pressure.tight(), self.connect_timeout).await?;
         let _ = stream.set_nodelay(true);
         let end = Arc::new(AppEnd::default());
         let io = AppStream::new(stream, self.pressure.clone(), end.clone(), self.closer.clone());
@@ -484,6 +531,53 @@ mod tests {
 
     fn counts(pool: &Pool) -> (usize, usize, usize) {
         (pool.counts.open.load(Relaxed), pool.counts.in_use.load(Relaxed), pool.idle_count())
+    }
+
+    /// The app's queue of new connections is full: its kernel drops the next one without a word.
+    #[tokio::test]
+    async fn an_app_that_dropped_a_connection_is_asked_again_before_the_kernel_does() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut waiting = Vec::new();
+        while let Ok(conn) = tokio::time::timeout(Duration::from_millis(150), TcpStream::connect(addr)).await {
+            waiting.push(conn.unwrap());
+            assert!(waiting.len() < 16, "a queue of one takes them all");
+        }
+
+        let (pool, started) = (pool(4, LONG, LONG), Instant::now());
+        let connecting = tokio::spawn(async move { pool.connect(addr).await.map(drop) });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!connecting.is_finished(), "the queue had room");
+        // The app takes what waits; what it dropped before, it does not know of.
+        for _ in 0..waiting.len() {
+            listener.accept().await.unwrap();
+        }
+        connecting.await.unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn an_app_that_answers_no_connection_is_given_up_in_time() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut waiting = Vec::new();
+        while let Ok(conn) = tokio::time::timeout(Duration::from_millis(150), TcpStream::connect(addr)).await {
+            waiting.push(conn.unwrap());
+        }
+        let started = Instant::now();
+        let error = reach(addr, false, Duration::from_millis(700)).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!((700..1_500).contains(&started.elapsed().as_millis()), "{:?}", started.elapsed());
+        // One that does not listen says so at once.
+        drop(listener);
+        let started = Instant::now();
+        let error = reach(addr, false, Duration::from_millis(700)).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(started.elapsed() < Duration::from_millis(150), "{:?}", started.elapsed());
     }
 
     #[tokio::test]
