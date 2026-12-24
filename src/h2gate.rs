@@ -30,7 +30,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -93,6 +93,8 @@ impl H2Shared {
         if let Some(waker) = waker {
             waker.wake();
         }
+        // A gate that waits for a share has its waker there.
+        self.wait.wake();
     }
 
     fn ending(&self) -> bool {
@@ -377,6 +379,21 @@ impl<S> H2Gate<S> {
     }
 }
 
+impl<S> H2Gate<S> {
+    /// `Pending`, with the task's waker left for [`H2Shared::end`] (only a gate that holds
+    /// shares can be ended; once per task), or the end if it came meanwhile.
+    fn pending<T>(&mut self, cx: &Context<'_>) -> Poll<io::Result<T>> {
+        if self.taken > 0 && !self.end_parked.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            let mut slot = self.shared.end_waker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(cx.waker().clone());
+            drop(slot);
+            self.end_parked = Some(cx.waker().clone());
+        }
+        // Ended before the waker was in place: it was not woken.
+        if self.shared.ending() { Poll::Ready(Err(ended())) } else { Poll::Pending }
+    }
+}
+
 impl<S: AsyncRead + Unpin> AsyncRead for H2Gate<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
@@ -384,22 +401,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for H2Gate<S> {
             return Poll::Ready(Err(ended()));
         }
         if !this.settle(cx) {
-            return Poll::Pending;
+            return this.pending(cx);
         }
         let before = buf.filled().len();
         let Poll::Ready(read) = Pin::new(&mut this.inner).poll_read(cx, buf) else {
-            // Only a gate that holds shares can be ended: leave the waker for it, once per task.
-            if this.taken > 0 && !this.end_parked.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-                let mut slot = this.shared.end_waker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                *slot = Some(cx.waker().clone());
-                drop(slot);
-                this.end_parked = Some(cx.waker().clone());
-                // Ended before the waker was in place: it was not woken.
-                if this.shared.ending() {
-                    return Poll::Ready(Err(ended()));
-                }
-            }
-            return Poll::Pending;
+            return this.pending(cx);
         };
         read?;
         let streams = &mut this.streams;
@@ -421,7 +427,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2Gate<S> {
         if this.shared.ending() {
             return Poll::Ready(Err(ended()));
         }
-        let n = ready!(Pin::new(&mut this.inner).poll_write(cx, buf))?;
+        let Poll::Ready(n) = Pin::new(&mut this.inner).poll_write(cx, buf)? else {
+            return this.pending(cx);
+        };
         let streams = &mut this.streams;
         this.writes.feed(&buf[..n], &mut |k, f, id| streams.router_sent(k, f, id));
         if n > 0 {
@@ -439,7 +447,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2Gate<S> {
         if this.shared.ending() {
             return Poll::Ready(Err(ended()));
         }
-        let n = ready!(Pin::new(&mut this.inner).poll_write_vectored(cx, bufs))?;
+        let Poll::Ready(n) = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)? else {
+            return this.pending(cx);
+        };
         let mut left = n;
         for b in bufs {
             if left == 0 {
@@ -461,7 +471,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2Gate<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let this = &mut *self;
+        if this.shared.ending() {
+            return Poll::Ready(Err(ended()));
+        }
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => this.pending(cx),
+            ready => ready,
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -530,6 +547,66 @@ mod tests {
         assert!(read.is_err(), "the read fails");
         assert!(taken > 0);
         drop(client);
+    }
+
+    /// A client that sends without a pause: the gate stalls waiting for a share, not in a read.
+    #[tokio::test]
+    async fn an_ended_gate_that_waits_for_a_share_is_woken_and_fails() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let limit = Limit::new(CHUNK as usize);
+        let shared = Arc::new(H2Shared::default());
+        let mut gate = H2Gate::new(server, shared.clone(), limit.clone(), None, 100);
+        let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        bytes.extend(frame(HEADERS, 1, &[0; 20]));
+        bytes.extend(frame(0x0, 1, &vec![7; (FREE + CHUNK + 1) as usize]));
+        client.write_all(&bytes).await.unwrap();
+        let reader = tokio::spawn(async move {
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                if let Err(e) = gate.read(&mut buf).await {
+                    return e;
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(limit.used(), CHUNK as usize, "one share, waiting for the second");
+        shared.end();
+        tokio::time::timeout(Duration::from_secs(1), reader).await.unwrap().unwrap();
+        drop(client);
+    }
+
+    /// Stalled in a flush (a client that reads nothing), with uploads held.
+    #[tokio::test]
+    async fn an_ended_gate_stalled_in_a_flush_is_woken_and_fails() {
+        struct Stuck;
+        impl AsyncRead for Stuck {
+            fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for Stuck {
+            fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        let limit = Limit::new(1 << 20);
+        let shared = Arc::new(H2Shared::default());
+        let mut gate = H2Gate::new(Stuck, shared.clone(), limit.clone(), None, 100);
+        gate.streams.client_sent(HEADERS, 0, 1);
+        gate.received = FREE + 1;
+        assert!(gate.settle(&Context::from_waker(std::task::Waker::noop())));
+        let flushing =
+            tokio::spawn(async move { std::future::poll_fn(|cx| Pin::new(&mut gate).poll_flush(cx)).await.is_err() });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        shared.end();
+        assert!(tokio::time::timeout(Duration::from_secs(1), flushing).await.unwrap().unwrap());
     }
 
     #[test]
