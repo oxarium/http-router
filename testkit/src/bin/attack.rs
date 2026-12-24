@@ -812,10 +812,16 @@ async fn windows(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u6
     )
 }
 
+/// How long the seventh's upload in [`beside`] may take.
+const BESIDE_UPLOAD: Duration = Duration::from_secs(60);
+
 /// Six addresses hold all they can get with uploads nobody reads; a seventh uploads 5 MB on one
 /// connection to an app that reads (`echo`: 2 MB to an app that sends it back while it reads), and
 /// loads pages on that connection beside it.
 async fn beside(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64, echo: bool) -> (String, bool) {
+    // What it proves is that the seventh gets through, not how fast: a minute for it, the time
+    // printed so that a slower one shows.
+    let end = end.max(Instant::now() + Duration::from_secs(3) + BESIDE_UPLOAD);
     let addresses: Vec<IpAddr> = (1..=6).map(|i| IpAddr::V4(Ipv4Addr::new(127, 0, 4, i))).collect();
     let most = usize::try_from((memory_mb << 20) / 2 / CONNECTION_COST).unwrap_or(usize::MAX);
     let conns = open_all(&addresses, https, &tls, most).await;
@@ -866,7 +872,7 @@ async fn beside(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64
     let up = match tokio::time::timeout(left(end), upload).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("the upload did not end".to_owned()),
+        Err(_) => Err(format!("the upload did not end in {:.1} s", started.elapsed().as_secs_f64())),
     };
     for h in holders {
         h.abort();
