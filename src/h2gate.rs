@@ -29,7 +29,7 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
@@ -52,8 +52,9 @@ pub struct H2Shared {
     wait: Arc<Waiting>,
     /// The shares the gate holds now.
     held: AtomicU64,
-    /// When bytes last moved either way (crate::pressure::now_ms).
-    moved_ms: AtomicU64,
+    /// Bytes moved either way since the watcher last looked (a flag, not a clock: nothing on
+    /// the path of a read or a write reads the time).
+    moved: AtomicBool,
     /// Told when the watcher ends the connection (memory over three quarters).
     end: tokio::sync::Notify,
 }
@@ -66,7 +67,9 @@ impl H2Shared {
     }
 
     fn moved(&self) {
-        self.moved_ms.store(crate::pressure::now_ms(), Ordering::Relaxed);
+        if !self.moved.load(Ordering::Relaxed) {
+            self.moved.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The shares the connection's uploads hold.
@@ -74,9 +77,10 @@ impl H2Shared {
         self.held.load(Ordering::Acquire)
     }
 
-    /// How long nothing moved on the connection.
-    pub fn still_ms(&self) -> u64 {
-        crate::pressure::now_ms().saturating_sub(self.moved_ms.load(Ordering::Relaxed))
+    /// Whether nothing moved since the last look (the watcher looks at most once per
+    /// crate::pressure::STILL_FOR), and starts the next stretch.
+    pub fn still(&self) -> bool {
+        !self.moved.swap(false, Ordering::Relaxed)
     }
 
     /// Ends the connection.

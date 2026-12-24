@@ -127,10 +127,16 @@ async fn send(
     .map_err(CpError::Http)
 }
 
+/// The longest wait between two polls while the router has no snapshot yet.
+const FIRST_SNAPSHOT_RETRY: Duration = Duration::from_secs(4);
+
 /// Long-polls the routes forever, applying each new snapshot.
 pub async fn run_routes(router: Arc<Router>) {
     let mut since: u64 = 0;
     let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(60));
+    // Without a first snapshot the router serves nothing and holds new connections for it
+    // (crate::listener): it looks again every few seconds, not every minute.
+    let mut first = Backoff::new(Duration::from_secs(1), FIRST_SNAPSHOT_RETRY);
     let mut failing = false;
     loop {
         let wait = if router.routes.has_snapshot() { router.config.routes_wait_s } else { 0 };
@@ -165,9 +171,10 @@ pub async fn run_routes(router: Arc<Router>) {
                     failing = false;
                 }
                 backoff.reset();
+                first.reset();
             }
             Err(e) => {
-                let delay = backoff.next_delay();
+                let delay = if router.routes.has_snapshot() { backoff.next_delay() } else { first.next_delay() };
                 if !failing || matches!(e, CpError::Status(401 | 403)) {
                     tracing::warn!(error = %e, retry_ms = delay.as_millis() as u64, "routes poll failed; serving the last snapshot");
                 } else {

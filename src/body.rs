@@ -347,6 +347,11 @@ impl Streamed {
     /// `frame` with its share, or `Pending` with it kept until a share is free.
     fn send(&mut self, frame: Frame<Bytes>, cx: &Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
         let len = frame.data_ref().map_or(0, Bytes::len);
+        // The last piece of an answer with nothing waiting to be written goes as it is: an answer
+        // of one piece costs no allocation and no count.
+        if self.inner.is_end_stream() && self.shares.idle() {
+            return Poll::Ready(Some(Ok(frame)));
+        }
         if len > 0 && !self.shares.ready(len, cx) {
             self.waiting = Some(frame);
             return Poll::Pending;

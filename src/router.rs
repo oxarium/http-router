@@ -153,8 +153,7 @@ impl Router {
     /// Ends the connections that held uploads without moving, the largest first, until what is
     /// used would be under half (crate::pressure).
     fn shed(&self, reading: &crate::pressure::Reading) -> usize {
-        use crate::pressure::{MIN_HOLD, STILL_FOR, TIGHT_AT};
-        let still_ms = u64::try_from(STILL_FOR.as_millis()).unwrap_or(u64::MAX);
+        use crate::pressure::{MIN_HOLD, TIGHT_AT};
         let mut list: Vec<(u64, Arc<crate::h2gate::H2Shared>)> = {
             let mut gates = self.gates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             gates.retain(|g| g.strong_count() > 0);
@@ -162,7 +161,8 @@ impl Router {
                 .iter()
                 .filter_map(std::sync::Weak::upgrade)
                 .map(|g| (g.held(), g))
-                .filter(|(held, g)| *held >= MIN_HOLD && g.still_ms() >= still_ms)
+                // Called at most once per STILL_FOR (run_pressure): still since the last pass.
+                .filter(|(held, g)| *held >= MIN_HOLD && g.still())
                 .collect()
         };
         list.sort_by_key(|(held, _)| std::cmp::Reverse(*held));

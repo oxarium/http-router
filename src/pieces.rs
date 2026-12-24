@@ -64,25 +64,35 @@ impl Drop for Piece {
 pub struct Shares {
     limit: Arc<Limit>,
     source: Option<Source>,
-    out: Arc<Outstanding>,
+    /// Made at the first piece that is counted: an answer of one piece allocates nothing.
+    out: Option<Arc<Outstanding>>,
     taken: usize,
 }
 
 impl Shares {
     pub fn new(limit: Arc<Limit>, source: Option<Source>) -> Self {
-        Self { limit, source, out: Arc::default(), taken: 0 }
+        Self { limit, source, out: None, taken: 0 }
+    }
+
+    /// Nothing of this answer waits to be written: its last piece needs no share and no count.
+    pub fn idle(&self) -> bool {
+        self.out.as_ref().is_none_or(|o| o.bytes.load(Ordering::Acquire) == 0)
     }
 
     /// Whether a piece of `len` bytes may go now; `false`: the task is woken when it may.
     pub fn ready(&mut self, len: usize, cx: &Context<'_>) -> bool {
+        let Some(outstanding) = self.out.clone() else {
+            // Nothing counted yet: the first piece goes.
+            return true;
+        };
         for _ in 0..2 {
-            let out = self.out.bytes.load(Ordering::Acquire);
+            let out = outstanding.bytes.load(Ordering::Acquire);
             let need = out + len;
             // Nothing to take and nothing to give back: no lock.
             if (out == 0 || need <= self.taken) && self.taken < need + PIECE {
                 return true;
             }
-            let mut slots = self.out.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut slots = outstanding.slots.lock().unwrap_or_else(PoisonError::into_inner);
             while let Some(last) = slots.last() {
                 let amount = last.amount();
                 if self.taken - amount < need + PIECE {
@@ -95,26 +105,27 @@ impl Shares {
                 return true;
             }
             let ask = (need - self.taken).next_multiple_of(STEP);
-            if let Some(slot) = self.limit.take_or_wait(self.source, ask, &self.out.wait, cx.waker()) {
+            if let Some(slot) = self.limit.take_or_wait(self.source, ask, &outstanding.wait, cx.waker()) {
                 slots.push(slot);
                 self.taken += ask;
                 return true;
             }
             drop(slots);
             // Or a piece written meanwhile: woken by its drop too, then look again.
-            self.out.wait.park(cx.waker());
-            self.out.parked.store(true, Ordering::Release);
+            outstanding.wait.park(cx.waker());
+            outstanding.parked.store(true, Ordering::Release);
         }
         false
     }
 
     /// `data`, carrying its share until it is dropped (after [`Self::ready`] said yes).
-    pub fn carry(&self, data: Bytes) -> Bytes {
+    pub fn carry(&mut self, data: Bytes) -> Bytes {
         if data.is_empty() {
             return data;
         }
-        self.out.bytes.fetch_add(data.len(), Ordering::AcqRel);
-        Bytes::from_owner(Piece { data, out: self.out.clone() })
+        let out = self.out.get_or_insert_with(Arc::default).clone();
+        out.bytes.fetch_add(data.len(), Ordering::AcqRel);
+        Bytes::from_owner(Piece { data, out })
     }
 }
 

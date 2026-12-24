@@ -63,13 +63,6 @@ impl Level {
     }
 }
 
-/// Milliseconds since the process started: the clock connections note their progress by
-/// (crate::h2gate).
-pub fn now_ms() -> u64 {
-    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
 /// The level of this moment.
 #[derive(Debug, Default)]
 pub struct Pressure {
