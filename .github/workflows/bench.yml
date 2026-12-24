@@ -1,0 +1,110 @@
+# Answers a second, latencies and CPU time per answer of two commits on the same runner, base and
+# head in turns, each the image that a release ships: the router on CPUs 0 and 1, the clients and
+# the app on 2 and 3. Push to bench/<topic>, or start it by hand; BASE is the commit to compare with.
+# Actions are pinned by commit SHA; only GITHUB_TOKEN is used, read-only.
+name: bench
+
+on:
+  push:
+    branches: ["bench/**"]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "ref to compare with"
+        default: main
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: The base commit
+        env:
+          WANTED: ${{ inputs.base || 'main' }}
+        run: |
+          set -euo pipefail
+          git worktree add -q ../base "origin/$WANTED"
+          { echo "BASE=$(git -C ../base rev-parse --short HEAD)"; echo "HEAD_SHA=$(git rev-parse --short HEAD)"; } >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Router image of the head
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          load: true
+          tags: oxarium-http-router:head
+          cache-from: type=gha,scope=oxarium-http-router
+      - name: Router image of the base
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ../base
+          load: true
+          tags: oxarium-http-router:base
+          cache-from: type=gha,scope=oxarium-http-router
+      - name: Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: attack
+      - name: attack
+        run: cargo build --release --locked -p oxarium-http-router-testkit --bin attack
+      - name: Base and head in turns, three rounds
+        run: |
+          set -uo pipefail
+          ulimit -n 65536
+          export UID_GID="$(id -u):$(id -g)"
+          sudo apt-get update -q >/dev/null
+          sudo apt-get install -y -q --no-install-recommends wrk nghttp2-client >/dev/null
+          echo "127.0.0.1 attack.apps.oxarium.test" | sudo tee -a /etc/hosts >/dev/null
+          lscpu | grep "Model name"
+          status=0
+          for round in 1 2 3; do
+            for side in base head; do
+              taskset -c 2,3 target/release/attack --image "oxarium-http-router:$side" --memory-mb 256 --kernel-mb 91 \
+                --cpus 0,1 --seconds 5 --scenario request-speed | sed "s/^/$side $round /" | tee -a speed.txt || status=1
+            done
+          done
+          exit $status
+      - name: Medians
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          python3 -I - <<'PY' | tee medians.md >> "$GITHUB_STEP_SUMMARY"
+          import collections, os, statistics
+          runs = collections.defaultdict(lambda: collections.defaultdict(list))
+          for line in open("speed.txt"):
+              f = line.split()
+              if len(f) == 13 and f[2] == "speed":
+                  runs[(f[3], int(f[4]))][f[0]].append([float(x) for x in f[5:]])
+          print(f"Base `{os.environ['BASE']}`, head `{os.environ['HEAD_SHA']}`: medians of the rounds, base → head. "
+                "For `http2` p50 is the mean and p99 the maximum.\n")
+          print("| Load | clients | answers/s | | p50 ms | p99 ms | CPU µs per answer | refused, broken | connections to the app per 1 000 |")
+          print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+          for (load, clients), sides in runs.items():
+              m = {side: [statistics.median(c) for c in zip(*rows)] for side, rows in sides.items()}
+              b, h = m.get("base"), m.get("head")
+              if not b or not h:
+                  print(f"| {load} | {clients} | only {', '.join(m)} | | | | | | |")
+                  continue
+              both = lambda i, digits: f"{b[i]:.{digits}f} → {h[i]:.{digits}f}"
+              print(f"| {load} | {clients} | {both(0, 0)} | {(h[0] / b[0] - 1) * 100:+.0f} % | {both(1, 2)} | {both(3, 2)} | "
+                    f"{both(7, 1)} | {b[4] + b[5]:.0f} → {h[4] + h[5]:.0f} | {both(6, 1)} |")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: success() || failure()
+        with:
+          name: speed
+          path: |
+            speed.txt
+            medians.md
+          retention-days: 30

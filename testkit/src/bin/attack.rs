@@ -5,6 +5,7 @@
 //! ```text
 //! attack --image <router image> [--memory-mb 128] [--kernel-mb 0] [--seconds 30] [--scenario a,b,…]
 //!        [--https-port 0] [--veth CLIENT_NS,APP_NS,LISTEN_IP,APP_IP] [--worker-threads N]
+//!        [--cpus 0,1]
 //! ```
 //!
 //! `--veth`: the speed scenarios with the client and the app each in its own network namespace
@@ -30,7 +31,11 @@
 //! - `upload-speed`: how long one 50 MB upload over HTTP/2 takes (no attack; run it under
 //!   `tc netem` for the round-trip times);
 //! - `download-speed`: how long one 100 MB download over HTTP/1.1 takes, and the router's CPU
-//!   time for it.
+//!   time for it;
+//! - `request-speed`: answers a second, latencies and the router's CPU time per answer with 10,
+//!   60 and 600 clients (no attack; needs `wrk`, `h2load` and attack.apps.oxarium.test in
+//!   `/etc/hosts` as 127.0.0.1), a line `speed …` for each load. `--cpus` keeps the router on
+//!   its CPUs; `taskset` keeps this process and the clients on the others.
 //!
 //! The attacker connects from 127.0.0.1, the normal client from 127.0.0.2. The test process
 //! needs about 25 000 file descriptors (`ulimit -n 65536`). The router runs with
@@ -76,6 +81,8 @@ struct Args {
     veth: Option<Veth>,
     /// `--worker-threads`: the router's runtime threads (its default: one per CPU it may use).
     worker_threads: Option<String>,
+    /// `--cpus`: the CPUs the router's container may use.
+    cpus: Option<String>,
 }
 
 /// `--veth CLIENT_NS,APP_NS,LISTEN_IP,APP_IP`.
@@ -137,6 +144,7 @@ fn args() -> Args {
         https_port: 0,
         veth: None,
         worker_threads: None,
+        cpus: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -150,6 +158,7 @@ fn args() -> Args {
             "--https-port" => out.https_port = value.parse().expect("--https-port"),
             "--veth" => out.veth = Some(Veth::parse(&value)),
             "--worker-threads" => out.worker_threads = Some(value),
+            "--cpus" => out.cpus = Some(value),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -161,8 +170,9 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-/// The app behind the router: `/` a small answer, `/big` 1 GiB, `/events` an event stream,
-/// `/slow` reads its body at 1 KiB/s, `/sink` reads it as fast as it can.
+/// The app behind the router: `/` a small answer, `/wait` the same after 2 to 5 ms (an app that
+/// asks its database), `/big` 1 GiB, `/events` an event stream, `/slow` reads its body at
+/// 1 KiB/s, `/sink` reads it as fast as it can.
 fn app() -> upstream::Handler {
     handler(|mut req: Request<Incoming>| async move {
         let path = req.uri().path().to_owned();
@@ -170,6 +180,11 @@ fn app() -> upstream::Handler {
             return websocket(&mut req, path == "/ws");
         }
         match path.as_str() {
+            "/wait" => {
+                static ASKED: AtomicU64 = AtomicU64::new(0);
+                tokio::time::sleep(Duration::from_millis(2 + ASKED.fetch_add(1, Ordering::Relaxed) % 4)).await;
+                upstream::text(200, "ok")
+            }
             "/big" => Response::new(RepeatBody::new(1 << 30).boxed()),
             p if p.starts_with("/bytes/") => {
                 let n = p["/bytes/".len()..].parse().unwrap_or(0);
@@ -357,6 +372,9 @@ impl Router {
             .args(["--memory", &format!("{container_mb}m"), "--memory-swap", &format!("{container_mb}m")])
             .args(["--ulimit", "nofile=65536:65536", "--user", &uid_gid])
             .args(["-v", &format!("{0}:{0}:ro", dir.display())]);
+        if let Some(cpus) = &args.cpus {
+            c.args(["--cpuset-cpus", cpus]);
+        }
         for (k, v) in &env {
             c.args(["-e", &format!("{k}={v}")]);
         }
@@ -791,6 +809,117 @@ async fn oha(https: SocketAddr, tls: TlsOptions, end: Instant) -> (String, bool)
     (format!("200 connections of one address: {n} answered 200, others: [{}]", tally.line()), clean)
 }
 
+/// Prints one line `RESULT <answers> <seconds> <refused> <broken> <p50> <p95> <p99>` (µs).
+const WRK_RESULT: &str = "function done(summary, latency)
+  local e = summary.errors
+  io.write(string.format('RESULT %d %.3f %d %d %d %d %d\\n', summary.requests, summary.duration / 1e6, e.status,
+    e.connect + e.read + e.write + e.timeout, latency:percentile(50), latency:percentile(95), latency:percentile(99)))
+end
+";
+
+/// Answers a second as a browser or an API client sees them, a line per load:
+/// `speed <load> <clients> <answers/s> <p50 ms> <p95 ms> <p99 ms> <refused> <broken>
+/// <connections opened to the app per 1 000 answers> <router CPU µs per answer>`.
+async fn request_speed(router: &Router, app: &Upstream, seconds: u64) -> (String, bool) {
+    let script = router.dir.join("result.lua");
+    std::fs::write(&script, WRK_RESULT).unwrap();
+    let port = router.https.port();
+    let cpu = || router.cgroup().map_or(0, |d| cpu_usec(&d));
+    let mut clean = true;
+    // The warm-up: connections to the app, the router's allocator, its CPU caches.
+    let loads: [(&str, &str, &[u32]); 5] = [
+        ("small", "/", &[10, 60, 600]),
+        ("wait", "/wait", &[10, 60, 600]),
+        ("64-kib", "/bytes/65536", &[60]),
+        ("new-connections", "/", &[10, 60, 300]),
+        ("http2", "/", &[10, 60, 600]),
+    ];
+    for (load, path, clients) in loads {
+        let url = format!("https://{HOST}:{port}{path}");
+        for &n in clients {
+            let run = |seconds: u64| {
+                let (h2, close) = (load == "http2", load == "new-connections");
+                let mut c = tokio::process::Command::new(if h2 { "h2load" } else { "wrk" });
+                if h2 {
+                    // Ten streams on each connection, as a browser that loads a page.
+                    let connections = (n / 10).max(1).to_string();
+                    c.args(["-t", "2", "-m", "10", "-c", &connections, "-D", &seconds.to_string()]);
+                    if connections == "1" {
+                        c.args(["-t", "1"]);
+                    }
+                } else {
+                    c.args(["-t", "2", "-c", &n.to_string(), "-d", &format!("{seconds}s"), "--timeout", "10s"]);
+                    c.arg("-s").arg(&script);
+                    if close {
+                        c.args(["-H", "Connection: close"]);
+                    }
+                }
+                c.arg(&url).output()
+            };
+            let _ = run(1).await.expect("wrk and h2load are installed");
+            let (cpu_before, opened, asked) = (cpu(), app.connections(), app.requests());
+            let out = run(seconds).await.unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let (cpu_us, opened, answers) = (cpu() - cpu_before, app.connections() - opened, app.requests() - asked);
+            let answers = answers.max(1) as f64;
+            let result: Vec<f64> = if load == "http2" {
+                h2load_result(&text)
+            } else {
+                let line = text.lines().find_map(|l| l.strip_prefix("RESULT ")).unwrap_or("");
+                let f: Vec<f64> = line.split(' ').filter_map(|v| v.parse().ok()).collect();
+                match f[..] {
+                    [ok, s, refused, broken, p50, p95, p99] => {
+                        vec![(ok - refused) / s, p50 / 1000.0, p95 / 1000.0, p99 / 1000.0, refused, broken]
+                    }
+                    _ => Vec::new(),
+                }
+            };
+            let [rate, p50, p95, p99, refused, broken] = result[..] else {
+                eprintln!("{load} {n}: no result: {text}{}", String::from_utf8_lossy(&out.stderr));
+                clean = false;
+                continue;
+            };
+            clean &= refused + broken == 0.0;
+            println!(
+                "speed {load} {n} {rate:.0} {p50:.3} {p95:.3} {p99:.3} {refused:.0} {broken:.0} {:.2} {:.1}",
+                opened as f64 * 1000.0 / answers,
+                cpu_us as f64 / answers
+            );
+        }
+    }
+    ("the lines above".to_owned(), clean)
+}
+
+/// Answers a second, mean and maximum latency (it knows no percentiles: p50 is the mean, p95 and
+/// p99 the maximum), refused and failed, from what `h2load` prints.
+fn h2load_result(text: &str) -> Vec<f64> {
+    let field = |line: &str, i: usize| line.split_whitespace().nth(i).map(str::to_owned);
+    let ms = |v: String| {
+        let digits = v.trim_end_matches(char::is_alphabetic);
+        let unit = match &v[digits.len()..] {
+            "us" => 0.001,
+            "ms" => 1.0,
+            _ => 1000.0,
+        };
+        digits.parse::<f64>().ok().map(|n| n * unit)
+    };
+    let find = |start: &str| text.lines().find_map(|l| l.trim().strip_prefix(start).map(str::to_owned));
+    let parsed = (|| {
+        // "finished in 6.00s, 31234.17 req/s, 2.55MB/s"
+        let rate = field(&find("finished in ")?, 1)?.parse::<f64>().ok()?;
+        // "time for request:      312us     22.84ms      3.21ms      1.10ms    71.23%"
+        let times = find("time for request:")?;
+        let (most, mean) = (ms(field(&times, 1)?)?, ms(field(&times, 2)?)?);
+        // "status codes: 187405 2xx, 0 3xx, 0 4xx, 0 5xx"
+        let codes = find("status codes: ")?;
+        let refused = field(&codes, 4)?.parse::<f64>().ok()? + field(&codes, 6)?.parse::<f64>().ok()?;
+        // "requests: 187405 total, 187465 started, 187405 done, 187405 succeeded, 0 failed, 0 errored, 0 timeout"
+        let failed = field(&find("requests: ")?, 8)?.parse::<f64>().ok()?;
+        Some(vec![rate, mean, most, most, refused, failed])
+    })();
+    parsed.unwrap_or_default()
+}
+
 /// What an idle TLS connection costs: 1 000 HTTP/1.1 after one request each, then 1 000 HTTP/2.
 async fn cost(router: &Router, tls: TlsOptions) -> String {
     let settle = || tokio::time::sleep(Duration::from_secs(3));
@@ -1105,7 +1234,7 @@ async fn main() {
     let cp = FakeCp::start(&fleet).await;
     // With --veth the app runs in its namespace (its first line is its address); in-process otherwise.
     // Kept until the end: the app's process (killed on drop) or the app itself.
-    let (app_addr, _app_process, _app) = match &args.veth {
+    let (app_addr, _app_process, app) = match &args.veth {
         Some(v) => {
             let ip = v.app_ip.to_string();
             let mut child = Veth::command(&v.app_ns, &["--serve-app", &ip])
@@ -1169,7 +1298,7 @@ async fn main() {
             })
         });
         let seconds = Duration::from_secs(args.seconds);
-        let probing = !matches!(name.as_str(), "upload-speed" | "download-speed" | "cost");
+        let probing = !matches!(name.as_str(), "upload-speed" | "download-speed" | "request-speed" | "cost");
         let probe = probing.then(|| tokio::spawn(probes(router.https, tls.clone(), seconds)));
         let end = Instant::now() + seconds;
         let (https, t) = (router.https, tls.clone());
@@ -1203,6 +1332,10 @@ async fn main() {
                 }
                 (lines.join("; "), true)
             }
+            "request-speed" => match &app {
+                Some(app) => request_speed(&router, app, args.seconds).await,
+                None => ("not with --veth".to_owned(), false),
+            },
             "upload-speed" => (upload_speed(https, t.h2()).await, true),
             "download-speed" => (download_speed(&router, t).await, true),
             other => (format!("unknown scenario {other}"), false),
