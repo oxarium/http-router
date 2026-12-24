@@ -148,17 +148,12 @@ struct Lease {
 
 impl Lease {
     fn new(home: Arc<Addr>) -> Self {
-        let in_use = home.counts.in_use.fetch_add(1, Relaxed) + 1;
-        if in_use > home.counts.peak.load(Relaxed) {
-            home.counts.peak.fetch_max(in_use, Relaxed);
-        }
         Self { home, put_back: false }
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.home.counts.in_use.fetch_sub(1, Relaxed);
         if !self.put_back {
             self.home.counts.open.fetch_sub(1, Relaxed);
         }
