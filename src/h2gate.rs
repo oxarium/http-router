@@ -331,6 +331,7 @@ impl<S> H2Gate<S> {
 
     /// Gives back the pieces beyond `needed`.
     fn give_back(&mut self, needed: u64) {
+        let before = self.taken;
         while let Some(last) = self.slots.last() {
             let amount = last.amount() as u64;
             if self.taken - amount < needed {
@@ -339,7 +340,9 @@ impl<S> H2Gate<S> {
             self.taken -= amount;
             self.slots.pop();
         }
-        self.shared.held.store(self.taken, Ordering::Release);
+        if self.taken != before {
+            self.shared.held.store(self.taken, Ordering::Release);
+        }
     }
 
     /// After the router wrote: what it gave back (a WINDOW_UPDATE, the end of the last open
@@ -355,6 +358,17 @@ impl<S> H2Gate<S> {
     /// Gives back shares no longer needed; `false` if more is needed than can be had now (the
     /// task is woken when it may be).
     fn settle(&mut self, cx: &Context<'_>) -> bool {
+        // Nothing held and no more received than is free, whatever was delivered: nothing to
+        // take or give back (every request without a body).
+        if self.taken == 0 {
+            if self.streams.open.is_empty() {
+                self.idle_mark = self.received;
+            }
+            if self.received.saturating_sub(self.idle_mark) <= FREE {
+                return true;
+            }
+        }
+        let before = self.taken;
         for _ in 0..2 {
             let needed = self.needed();
             self.give_back(needed);
@@ -369,12 +383,16 @@ impl<S> H2Gate<S> {
                 }
             }
             if needed <= self.taken {
-                self.shared.held.store(self.taken, Ordering::Release);
+                if self.taken != before {
+                    self.shared.held.store(self.taken, Ordering::Release);
+                }
                 return true;
             }
             // Delivered meanwhile? The waker is in place now: look once more.
         }
-        self.shared.held.store(self.taken, Ordering::Release);
+        if self.taken != before {
+            self.shared.held.store(self.taken, Ordering::Release);
+        }
         false
     }
 }
