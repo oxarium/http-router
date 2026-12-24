@@ -111,9 +111,13 @@ impl Shares {
                 return true;
             }
             drop(slots);
-            // Or a piece written meanwhile: woken by its drop too, then look again.
+            // Or a piece written meanwhile: woken by its drop too, then look again. A swap, not a
+            // store: `Piece::drop` subtracts and then swaps `parked` too, and two read-modify-writes
+            // of one word are ordered, so either the drop sees `true` and wakes, or the look
+            // again below sees the smaller count. (A plain store could still sit in this core's
+            // store buffer while the old count is read, and the drop would wake nobody.)
             outstanding.wait.park(cx.waker());
-            outstanding.parked.store(true, Ordering::Release);
+            outstanding.parked.swap(true, Ordering::AcqRel);
         }
         false
     }
