@@ -165,11 +165,46 @@ struct Leave<'a> {
 
 impl Drop for Leave<'_> {
     fn drop(&mut self) {
-        if self.waiting.queued.load(Ordering::Acquire) {
+        let wake = {
             let mut used = self.limit.used.lock().unwrap_or_else(PoisonError::into_inner);
-            used.waiting.retain(|w| !Arc::ptr_eq(w, self.waiting));
+            if self.waiting.queued.load(Ordering::Acquire) {
+                used.waiting.retain(|w| !Arc::ptr_eq(w, self.waiting));
+                Vec::new()
+            } else {
+                // Chosen by a share given back, and gone before it took it: the next in line.
+                next_in_line(self.limit, &mut used)
+            }
+        };
+        for w in wake {
+            w.wake();
         }
     }
+}
+
+/// Out of the queue, the first that fit now, as if each took its share in turn; those that
+/// left go too. They are to be woken once the lock is let go.
+fn next_in_line(limit: &Limit, used: &mut Used) -> Vec<Arc<Waiting>> {
+    let mut wake = Vec::new();
+    let mut all = used.all;
+    let mut i = 0;
+    while i < used.waiting.len() && all < limit.total {
+        let w = used.waiting[i].clone();
+        if Arc::strong_count(&w) <= 2 {
+            used.waiting.remove(i);
+            w.queued.store(false, Ordering::Release);
+            continue;
+        }
+        let (source, amount) = *w.ask.lock().unwrap_or_else(PoisonError::into_inner);
+        if fits(limit.total, used, all, source, amount) {
+            used.waiting.remove(i);
+            w.queued.store(false, Ordering::Release);
+            all += amount;
+            wake.push(w);
+        } else {
+            i += 1;
+        }
+    }
+    wake
 }
 
 /// One counted thing; given back on drop.
@@ -192,8 +227,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut wake = Vec::new();
-        {
+        let wake = {
             let mut used = self.limit.used.lock().unwrap_or_else(PoisonError::into_inner);
             used.all -= self.amount;
             if let Some(source) = self.source
@@ -204,27 +238,8 @@ impl Drop for Slot {
                     used.by_source.remove(&source);
                 }
             }
-            // The first that fit now, as if each took its share in turn; those that left go.
-            let mut all = used.all;
-            let mut i = 0;
-            while i < used.waiting.len() && all < self.limit.total {
-                let w = used.waiting[i].clone();
-                if Arc::strong_count(&w) <= 2 {
-                    used.waiting.remove(i);
-                    w.queued.store(false, Ordering::Release);
-                    continue;
-                }
-                let (source, amount) = *w.ask.lock().unwrap_or_else(PoisonError::into_inner);
-                if fits(self.limit.total, &used, all, source, amount) {
-                    used.waiting.remove(i);
-                    w.queued.store(false, Ordering::Release);
-                    all += amount;
-                    wake.push(w);
-                } else {
-                    i += 1;
-                }
-            }
-        }
+            next_in_line(&self.limit, &mut used)
+        };
         for w in wake {
             w.wake();
         }
@@ -277,6 +292,28 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::AcqRel);
         }
+    }
+
+    /// Chosen by a share given back and gone before it took it: the next in line is told.
+    #[tokio::test]
+    async fn one_that_gives_up_when_chosen_passes_the_turn_on() {
+        use std::task::Context;
+        let limit = Limit::new(100);
+        let held = limit.take(None, 100).unwrap();
+        let first = Box::pin(limit.take_in_turn(None, 100));
+        let mut first = Some(first);
+        let cx = &mut Context::from_waker(Waker::noop());
+        assert!(first.as_mut().unwrap().as_mut().poll(cx).is_pending());
+        let second = tokio::spawn({
+            let limit = limit.clone();
+            async move { limit.take_in_turn(None, 100).await.amount() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // The first is chosen and woken, and gives up before it takes the share.
+        drop(held);
+        drop(first.take());
+        let amount = tokio::time::timeout(std::time::Duration::from_secs(1), second).await.unwrap().unwrap();
+        assert_eq!(amount, 100);
     }
 
     #[tokio::test]
