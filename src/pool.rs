@@ -22,6 +22,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::body::UpBody;
+use crate::closer::{Closer, End};
 use crate::pressure::Pressure;
 
 /// Largest response head (and read buffer) per upstream connection (compute.md: an app's
@@ -34,28 +35,64 @@ const MAX_RESPONSE_BUFFER: usize = 64 * 1024;
 /// with the 9 bytes of an HTTP/2 frame head fill one TLS record exactly.
 pub const APP_READ: u64 = 16_375;
 
+/// How a connection to an app is to end (crate::closer), as the proxy learns it.
+#[derive(Default)]
+pub struct AppEnd(std::sync::atomic::AtomicU8);
+
+impl AppEnd {
+    const OPEN: u8 = 0;
+    /// The answer said `Connection: close` or was HTTP/1.0: the app closes.
+    const APP_CLOSES: u8 = 1;
+    /// The router ends it (an answer cut off) or it became a tunnel: an ordinary close.
+    const ROUTER_ENDS: u8 = 2;
+
+    fn get(&self) -> u8 {
+        self.0.load(Relaxed)
+    }
+}
+
 /// An app's socket whose reads take at most [`APP_READ`] while memory is tight (without a copy:
 /// `Take` hands the read buffer on, shortened), and what hyper asks for in calm; writes go to the
-/// socket itself.
-struct AppStream(tokio::io::Take<TcpStream>, Arc<Pressure>);
+/// socket itself. When hyper is done with it, the socket goes to the closer (crate::closer):
+/// hyper's shutdown sends no FIN, the drop decides.
+struct AppStream {
+    /// `None` only once dropped.
+    io: Option<tokio::io::Take<TcpStream>>,
+    pressure: Arc<Pressure>,
+    end: Arc<AppEnd>,
+    /// A read found the app's end of stream.
+    eof: bool,
+    closer: Arc<Closer>,
+}
 
 impl AppStream {
-    fn new(stream: TcpStream, pressure: Arc<Pressure>) -> Self {
-        Self(stream.take(u64::MAX), pressure)
+    fn new(stream: TcpStream, pressure: Arc<Pressure>, end: Arc<AppEnd>, closer: Arc<Closer>) -> Self {
+        Self { io: Some(stream.take(u64::MAX)), pressure, end, eof: false, closer }
+    }
+
+    fn socket(&mut self) -> io::Result<&mut TcpStream> {
+        self.io.as_mut().map(tokio::io::Take::get_mut).ok_or_else(|| io::ErrorKind::NotConnected.into())
     }
 }
 
 impl AsyncRead for AppStream {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let limit = if self.1.tight() { APP_READ } else { u64::MAX };
-        self.0.set_limit(limit);
-        Pin::new(&mut self.0).poll_read(cx, buf)
+        let limit = if self.pressure.tight() { APP_READ } else { u64::MAX };
+        let this = &mut *self;
+        let Some(io) = this.io.as_mut() else { return Poll::Ready(Err(io::ErrorKind::NotConnected.into())) };
+        io.set_limit(limit);
+        let (before, room) = (buf.filled().len(), buf.remaining() > 0);
+        let read = Pin::new(io).poll_read(cx, buf);
+        if room && matches!(read, Poll::Ready(Ok(()))) && buf.filled().len() == before {
+            this.eof = true;
+        }
+        read
     }
 }
 
 impl AsyncWrite for AppStream {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(self.0.get_mut()).poll_write(cx, buf)
+        Pin::new(self.socket()?).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -63,19 +100,37 @@ impl AsyncWrite for AppStream {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(self.0.get_mut()).poll_write_vectored(cx, bufs)
+        Pin::new(self.socket()?).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.0.get_ref().is_write_vectored()
+        self.io.as_ref().is_some_and(|io| io.get_ref().is_write_vectored())
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(self.0.get_mut()).poll_flush(cx)
+        Pin::new(self.socket()?).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(self.0.get_mut()).poll_shutdown(cx)
+        // A tunnel half-closes as the visitor did; otherwise hyper is done and the drop ends it.
+        if self.end.get() == AppEnd::ROUTER_ENDS {
+            return Pin::new(self.socket()?).poll_shutdown(cx);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for AppStream {
+    fn drop(&mut self) {
+        let Some(io) = self.io.take() else { return };
+        let end = match self.end.get() {
+            AppEnd::ROUTER_ENDS => End::RouterCloses,
+            AppEnd::APP_CLOSES => End::AppCloses,
+            _ if self.eof => End::AppCloses,
+            // hyper may be done with a short answer before the proxy has read its head.
+            _ => End::Unsure,
+        };
+        self.closer.close(io.into_inner(), end);
     }
 }
 /// The receive buffer the router asks for on its sockets to apps (the kernel doubles it to what
@@ -102,6 +157,20 @@ pub struct Conn {
     /// Taken from the pool: the upstream may have closed it meanwhile.
     pub reused: bool,
     lease: Lease,
+    end: Arc<AppEnd>,
+}
+
+impl Conn {
+    /// The answer said the app closes the connection (`Connection: close`, HTTP/1.0).
+    pub fn app_closes(&self) {
+        let _ = self.end.0.compare_exchange(AppEnd::OPEN, AppEnd::APP_CLOSES, Relaxed, Relaxed);
+    }
+
+    /// The router ends the connection (an answer cut off), or it becomes a tunnel: an ordinary
+    /// close, never a reset.
+    pub fn router_ends(&self) {
+        self.end.0.store(AppEnd::ROUTER_ENDS, Relaxed);
+    }
 }
 
 /// How long the most connections in use at once counts: from one to two of these.
@@ -138,6 +207,7 @@ impl Addr {
 struct Idle {
     sender: SendRequest<Box<UpBody>>,
     since: Instant,
+    end: Arc<AppEnd>,
 }
 
 /// A connection in use: counted until it is dropped (closed) or put back.
@@ -177,6 +247,8 @@ pub struct Pool {
     max_idle: usize,
     connect_timeout: Duration,
     pressure: Arc<Pressure>,
+    /// Where the sockets go that hyper is done with.
+    closer: Arc<Closer>,
 }
 
 impl Pool {
@@ -190,7 +262,14 @@ impl Pool {
             max_idle,
             connect_timeout,
             pressure,
+            // Counted like idle connections: no more wait than may be idle.
+            closer: Arc::new(Closer::new(max_idle.min(crate::closer::MOST_WAITING))),
         }
+    }
+
+    /// Sockets waiting for their app's end of stream.
+    pub fn closing(&self) -> usize {
+        self.closer.waiting()
     }
 
     fn home(&self, addr: SocketAddr) -> Arc<Addr> {
@@ -205,7 +284,7 @@ impl Pool {
     /// An idle connection to `addr`: the newest that is ready among the last few, else the
     /// oldest if it is (its task has long seen the end of its last answer), else the newest.
     /// Never walks the whole list: a busy app has hundreds, and every request comes here.
-    fn take(&self, addr: SocketAddr) -> Option<(SendRequest<Box<UpBody>>, Lease)> {
+    fn take(&self, addr: SocketAddr) -> Option<(SendRequest<Box<UpBody>>, Lease, Arc<AppEnd>)> {
         let home = self.addrs.read().unwrap_or_else(PoisonError::into_inner).get(&addr)?.clone();
         let now = Instant::now();
         let mut gone = 0;
@@ -236,7 +315,7 @@ impl Pool {
             }
         };
         self.counts.open.fetch_sub(gone, Relaxed);
-        taken.map(|e| (e.sender, Lease::new(home)))
+        taken.map(|e| (e.sender, Lease::new(home), e.end))
     }
 
     /// Whether an idle connection is of no use any more: closed by the app, or idle too long.
@@ -246,7 +325,7 @@ impl Pool {
 
     /// An idle connection to `addr` that is still open.
     pub async fn checkout(&self, addr: SocketAddr) -> Option<Conn> {
-        while let Some((mut sender, lease)) = self.take(addr) {
+        while let Some((mut sender, lease, end)) = self.take(addr) {
             // Not ready: its task has not yet noticed the end of the last answer; that takes
             // one scheduling round.
             let ready = match sender.is_ready() {
@@ -254,7 +333,7 @@ impl Pool {
                 false => tokio::time::timeout(READY_WAIT, sender.ready()).await,
             };
             match ready {
-                Ok(Ok(())) => return Some(Conn { sender, addr, reused: true, lease }),
+                Ok(Ok(())) => return Some(Conn { sender, addr, reused: true, lease, end }),
                 // The app has closed it: the next one.
                 Ok(Err(_)) => {}
                 // A new connection takes less than waiting for the next like it.
@@ -271,9 +350,11 @@ impl Pool {
             Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out")),
         };
         let _ = stream.set_nodelay(true);
+        let end = Arc::new(AppEnd::default());
+        let io = AppStream::new(stream, self.pressure.clone(), end.clone(), self.closer.clone());
         let (sender, conn) = http1::Builder::new()
             .max_buf_size(MAX_RESPONSE_BUFFER)
-            .handshake::<_, Box<UpBody>>(TokioIo::new(AppStream::new(stream, self.pressure.clone())))
+            .handshake::<_, Box<UpBody>>(TokioIo::new(io))
             .await
             .map_err(io::Error::other)?;
         tokio::spawn(async move {
@@ -284,17 +365,17 @@ impl Pool {
         self.counts.open.fetch_add(1, Relaxed);
         let lease = Lease::new(self.home(addr));
         self.trim();
-        Ok(Conn { sender, addr, reused: false, lease })
+        Ok(Conn { sender, addr, reused: false, lease, end })
     }
 
     /// Returns a connection whose response was read completely.
     pub fn put(&self, conn: Conn) {
-        let Conn { sender, mut lease, .. } = conn;
-        if sender.is_closed() {
+        let Conn { sender, mut lease, end, .. } = conn;
+        if sender.is_closed() || end.get() != AppEnd::OPEN {
             return;
         }
         let since = Instant::now();
-        lease.home.idle().push_back(Idle { sender, since });
+        lease.home.idle().push_back(Idle { sender, since, end });
         lease.put_back = true;
     }
 

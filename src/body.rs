@@ -341,6 +341,9 @@ impl Drop for Streamed {
         // byte, so a clean end is also seen here.
         if self.inner.is_end_stream() {
             self.finish();
+        } else if let Some(conn) = &self.conn {
+            // Cut off (the visitor went away): the router ends it, with a FIN.
+            conn.router_ends();
         }
     }
 }

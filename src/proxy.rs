@@ -740,6 +740,13 @@ async fn forward(
         // ---- answer ----------------------------------------------------------
         let status = response.status();
         let switching = status == StatusCode::SWITCHING_PROTOCOLS;
+        // How the app's connection ends (crate::closer): a tunnel never with a reset; an app that
+        // said it closes, with one instead of our FIN once its FIN is there.
+        if switching {
+            conn.router_ends();
+        } else if headers::app_closes(response.version(), response.headers()) {
+            conn.app_closes();
+        }
         if switching && !websocket {
             // An upgrade nobody asked for cannot be relayed.
             return refuse(Reason::UpstreamFailed);

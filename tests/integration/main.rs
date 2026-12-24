@@ -10,6 +10,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
 mod analytics;
+mod closing;
 mod control;
 mod failures;
 mod harness;

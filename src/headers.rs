@@ -78,6 +78,12 @@ fn connection_has(headers: &HeaderMap, token: &str) -> bool {
         .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
 }
 
+/// Whether an app's answer ends its connection: `Connection: close`, or HTTP/1.0 without
+/// `keep-alive` (RFC 9112 §9.3).
+pub fn app_closes(version: Version, headers: &HeaderMap) -> bool {
+    connection_has(headers, "close") || (version == Version::HTTP_10 && !connection_has(headers, "keep-alive"))
+}
+
 /// Whether the request asks for a WebSocket upgrade (HTTP/1.1 only; over
 /// HTTP/2 clients fall back to HTTP/1.1 because extended CONNECT is not
 /// offered).
