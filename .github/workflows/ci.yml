@@ -124,6 +124,12 @@ jobs:
               [ "$side" = head ] && status=1
             fi
           done
+          # 4 MiB HTTP/2 windows: taken only if the attacks on what clients send pass with them.
+          echo "## head with 4 MiB windows" | tee -a attack.txt
+          if ! timeout 1200 target/release/attack --image oxarium-http-router:head --memory-mb 128 --kernel-mb 91 --seconds 30 \
+            --scenario windows,beside,echo,upload --router-env OXARIUM_HTTP_ROUTER_H2_WINDOW_BYTES=4194304 | tee -a attack.txt; then
+            status=1
+          fi
           { echo '```'; cat attack.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
       - name: What an idle router costs with 2, 8 and 32 worker threads (the head)

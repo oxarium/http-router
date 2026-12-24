@@ -78,6 +78,10 @@ impl Shares {
         for _ in 0..2 {
             let out = self.out.bytes.load(Ordering::Acquire);
             let need = out + len;
+            // Nothing to take and nothing to give back: no lock.
+            if (out == 0 || need <= self.taken) && self.taken < need + PIECE {
+                return true;
+            }
             let mut slots = self.out.slots.lock().unwrap_or_else(PoisonError::into_inner);
             while let Some(last) = slots.last() {
                 let amount = last.amount();

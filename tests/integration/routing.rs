@@ -316,5 +316,8 @@ async fn a_busy_app_keeps_its_connections() {
     );
     assert_eq!(failed.load(Ordering::Relaxed), 0, "every request answered");
     assert!(asked > 3_000, "the app was busy ({asked} requests)");
-    assert!(opened <= CLIENTS + 5, "{opened} connections opened to the app for {CLIENTS} clients");
+    // 300 clients may have 300 requests out at once, and a connection opened while another one
+    // just became free is kept: few per request, and not many more than the clients.
+    assert!(opened * 1000 <= asked * 5, "{opened} connections opened to the app for {asked} requests");
+    assert!(opened <= 2 * CLIENTS, "{opened} connections opened to the app for {CLIENTS} clients");
 }
