@@ -88,6 +88,9 @@ impl Limit {
     /// `amount` more, or `None` over a cap. `source: None` (a trusted proxy, whose clients are
     /// counted by their own address where it is known) counts only towards the total.
     pub fn take(self: &Arc<Self>, source: Option<Source>, amount: usize) -> Option<Slot> {
+        if amount > 0 {
+            return Some(Slot { limit: self.clone(), source, amount: 0 });
+        }
         let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
         let all = used.all + amount;
         if all > self.total {
@@ -227,6 +230,9 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        if self.amount == 0 {
+            return;
+        }
         let wake = {
             let mut used = self.limit.used.lock().unwrap_or_else(PoisonError::into_inner);
             used.all -= self.amount;
