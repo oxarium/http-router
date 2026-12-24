@@ -679,7 +679,7 @@ async fn forward(
                 attempts.failed.push(upstream.instance_id.clone());
                 attempts.refused.push(upstream.instance_id.clone());
                 // Nothing was sent: its body goes with the next try.
-                unsent = Some((request.into_body(), progress));
+                unsent = Some((*request.into_body(), progress));
                 continue;
             }
             Err(SendError::Failed(error)) => {
