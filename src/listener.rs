@@ -2,9 +2,12 @@
 //! health endpoint.
 
 use std::convert::Infallible;
+use std::future::poll_fn;
 use std::net::SocketAddr;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 use std::time::Duration;
 
 use http::StatusCode;
@@ -68,6 +71,40 @@ async fn leaving(shutdown: &mut watch::Receiver<bool>, info: &ConnInfo, idle: Du
     tokio::time::sleep(idle).await;
     if !info.asked.load(Ordering::Relaxed) {
         tokio::time::sleep(FIRST_REQUEST.saturating_sub(idle)).await;
+    }
+}
+
+/// Drives a client's connection to its end. When `leave` resolves, `close` tells it to go: the request in flight is
+/// still answered.
+///
+/// `leave` is asked once, and after that only when shutdown has `begun`: once is enough to be woken then (a task's
+/// waker stays the same), and asking takes a lock that all connections share.
+async fn until_told<C: Future>(
+    mut conn: Pin<&mut C>,
+    begun: impl Fn() -> bool,
+    leave: impl Future<Output = ()>,
+    close: impl FnOnce(Pin<&mut C>),
+) -> C::Output {
+    // The one time counts: a task whose budget is used up would be told to come back instead, and never ask again.
+    let mut leave = pin!(tokio::task::unconstrained(leave));
+    let mut asked = false;
+    let ended = poll_fn(|cx| {
+        if let Poll::Ready(output) = conn.as_mut().poll(cx) {
+            return Poll::Ready(Some(output));
+        }
+        if asked && !begun() {
+            return Poll::Pending;
+        }
+        asked = true;
+        leave.as_mut().poll(cx).map(|()| None)
+    })
+    .await;
+    match ended {
+        Some(output) => output,
+        None => {
+            close(conn.as_mut());
+            conn.await
+        }
     }
 }
 
@@ -234,18 +271,10 @@ where
             }
         })
     };
-    let conn = h1_builder(&router).serve_connection(io, service).with_upgrades();
-    tokio::pin!(conn);
+    let conn = pin!(h1_builder(&router).serve_connection(io, service).with_upgrades());
     let mut shutdown = router.subscribe_shutdown();
-    let result = tokio::select! {
-        r = conn.as_mut() => r,
-        () = leaving(&mut shutdown, &info, LEAVING) => {
-            // Finish the request in flight, then close.
-            conn.as_mut().graceful_shutdown();
-            conn.await
-        }
-    };
-    if let Err(error) = result {
+    let leave = leaving(&mut shutdown, &info, LEAVING);
+    if let Err(error) = until_told(conn, || router.shutting_down(), leave, |conn| conn.graceful_shutdown()).await {
         tracing::trace!(%error, "client connection ended");
     }
 }
@@ -276,18 +305,11 @@ where
         .initial_stream_window_size(config.h2_window)
         .initial_connection_window_size(config.h2_window)
         .max_header_list_size(u32::try_from(config.max_head_bytes).unwrap_or(u32::MAX));
-    let conn = builder.serve_connection(io, service);
-    tokio::pin!(conn);
+    let conn = pin!(builder.serve_connection(io, service));
     let mut shutdown = router.subscribe_shutdown();
-    let result = tokio::select! {
-        r = conn.as_mut() => r,
-        () = leaving(&mut shutdown, &info, Duration::ZERO) => {
-            // Tells the client to go (GOAWAY); what it sent until it hears that is still answered.
-            conn.as_mut().graceful_shutdown();
-            conn.await
-        }
-    };
-    if let Err(error) = result {
+    // Told to go at once (GOAWAY); what the client sent until it hears that is still answered.
+    let leave = leaving(&mut shutdown, &info, Duration::ZERO);
+    if let Err(error) = until_told(conn, || router.shutting_down(), leave, |conn| conn.graceful_shutdown()).await {
         tracing::trace!(%error, "client connection ended");
     }
 }
@@ -358,4 +380,47 @@ pub async fn healthcheck(addr: SocketAddr) -> bool {
         Some(buf.starts_with(b"HTTP/1.1 200 "))
     };
     matches!(tokio::time::timeout(Duration::from_secs(3), check).await, Ok(Some(true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// A connection hears of the stop although its task's budget was used up when it first asked, and is then asked
+    /// for nothing more than its end.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_hears_of_the_stop_whatever_its_first_poll_found() {
+        let (stop, mut shutdown) = watch::channel(false);
+        let begun = Arc::new(AtomicBool::new(false));
+        let info = ConnInfo::new("192.0.2.1:1".parse().unwrap(), Listener::Internal, None);
+        info.note_request();
+        let (many, mut taken) = tokio::sync::mpsc::unbounded_channel();
+        (0..1_000).for_each(|n| many.send(n).unwrap());
+        // It uses up the budget at its first poll, is quiet then, and ends once it is told to.
+        let told = Arc::new(tokio::sync::Notify::new());
+        let its_end = told.clone();
+        let client = async move {
+            poll_fn(|cx| {
+                while taken.poll_recv(cx).is_ready() {}
+                Poll::Ready(())
+            })
+            .await;
+            assert!(!tokio::task::coop::has_budget_remaining());
+            its_end.notified().await;
+        };
+        let flag = begun.clone();
+        let served = tokio::spawn(async move {
+            let conn = pin!(client);
+            let leave = leaving(&mut shutdown, &info, LEAVING);
+            until_told(conn, || flag.load(Ordering::Relaxed), leave, |_| told.notify_one()).await;
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!served.is_finished());
+        begun.store(true, Ordering::Relaxed);
+        stop.send_replace(true);
+        let before = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), served).await.expect("it hears of the stop").unwrap();
+        assert_eq!(before.elapsed().as_millis() / 10, LEAVING.as_millis() / 10);
+    }
 }
