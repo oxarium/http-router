@@ -245,9 +245,11 @@ impl Stack {
 
 pub const H2_DATA: u8 = 0x0;
 pub const H2_HEADERS: u8 = 0x1;
+pub const H2_RST_STREAM: u8 = 0x3;
 pub const H2_SETTINGS: u8 = 0x4;
 pub const H2_WINDOW_UPDATE: u8 = 0x8;
 pub const H2_END_STREAM: u8 = 0x1;
+pub const H2_ACK: u8 = 0x1;
 pub const H2_END_HEADERS: u8 = 0x4;
 
 /// One HTTP/2 frame (RFC 9113 4.1).
@@ -291,6 +293,52 @@ pub async fn h2_await(stream: &mut TlsStream<TcpStream>, kind: u8, count: usize)
         while let Some((k, ..)) = h2_take(&mut seen) {
             frames += usize::from(k == kind);
         }
+    }
+}
+
+/// Sends an upload on stream 1 for as long as the router gives credit for it, then its end: what nobody takes out of
+/// the window stays with the router. Returns how much was sent.
+pub async fn h2_fill(stream: &mut TlsStream<TcpStream>) -> usize {
+    // The windows of the stream and of the connection until the router says otherwise (RFC 9113 6.9.2).
+    let (mut one, mut all) = (65_535i64, 65_535i64);
+    let (mut seen, mut sent, data) = (Vec::new(), 0, [0u8; 16 << 10]);
+    loop {
+        while let Ok(n) = tokio::time::timeout(Duration::from_millis(500), stream.read_buf(&mut seen)).await {
+            assert!(n.unwrap() > 0, "the connection ended after {sent} bytes");
+            while let Some((kind, flags, id, content)) = h2_take(&mut seen) {
+                let number = |at: usize| i64::from(u32::from_be_bytes(content[at..at + 4].try_into().unwrap()));
+                match kind {
+                    // SETTINGS_INITIAL_WINDOW_SIZE, which holds for what comes after the client has agreed.
+                    H2_SETTINGS if flags == 0 => {
+                        one += (0..content.len())
+                            .step_by(6)
+                            .filter(|at| content[at + 1] == 4)
+                            .map(|at| number(at + 2) - 65_535)
+                            .sum::<i64>();
+                        let mut agreed = Vec::new();
+                        h2_frame(&mut agreed, H2_SETTINGS, H2_ACK, 0, &[]);
+                        stream.write_all(&agreed).await.unwrap();
+                    }
+                    H2_RST_STREAM => panic!("the router gave up the upload after {sent} bytes: {content:?}"),
+                    H2_WINDOW_UPDATE if id == 0 => all += number(0),
+                    H2_WINDOW_UPDATE => one += number(0),
+                    _ => {}
+                }
+            }
+        }
+        let frames = usize::try_from(one.min(all)).unwrap() / data.len();
+        let mut out = Vec::new();
+        if frames == 0 {
+            h2_frame(&mut out, H2_DATA, H2_END_STREAM, 1, &[]);
+            stream.write_all(&out).await.unwrap();
+            return sent;
+        }
+        for _ in 0..frames {
+            h2_frame(&mut out, H2_DATA, 0, 1, &data);
+        }
+        stream.write_all(&out).await.unwrap();
+        let bytes = frames * data.len();
+        (one, all, sent) = (one - bytes as i64, all - bytes as i64, sent + bytes);
     }
 }
 
