@@ -299,7 +299,7 @@ impl Track {
     }
 
     /// The request's place, for its upload.
-    pub fn place(&self) -> Option<Arc<Slot>> {
+    pub fn place(&mut self) -> Option<Arc<Slot>> {
         self.request.shared()
     }
 

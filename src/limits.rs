@@ -61,6 +61,8 @@ struct Used {
 #[derive(Default)]
 pub struct Waiting {
     waker: Mutex<Option<Waker>>,
+    /// Whether there is a waker.
+    parked: AtomicBool,
     ask: Mutex<(Option<Source>, usize)>,
     queued: AtomicBool,
 }
@@ -72,13 +74,26 @@ impl Waiting {
         if !w.as_ref().is_some_and(|w| w.will_wake(waker)) {
             *w = Some(waker.clone());
         }
+        self.parked.store(true, Ordering::SeqCst);
     }
 
     /// Wakes the task, if it waits.
     pub fn wake(&self) {
-        let waker = self.waker.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let waker = {
+            let mut waker = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+            self.parked.store(false, Ordering::Relaxed);
+            waker.take()
+        };
         if let Some(waker) = waker {
             waker.wake();
+        }
+    }
+
+    /// [`Self::wake`] after something changed that the task looks at once it is parked, both with `SeqCst`: no lock
+    /// while nobody waits.
+    pub fn wake_if_parked(&self) {
+        if self.parked.load(Ordering::SeqCst) {
+            self.wake();
         }
     }
 }
@@ -127,12 +142,7 @@ impl Limit {
             return Some(slot);
         }
         let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
-        {
-            let mut w = waiting.waker.lock().unwrap_or_else(PoisonError::into_inner);
-            if !w.as_ref().is_some_and(|w| w.will_wake(waker)) {
-                *w = Some(waker.clone());
-            }
-        }
+        waiting.park(waker);
         *waiting.ask.lock().unwrap_or_else(PoisonError::into_inner) = (source, amount);
         if !waiting.queued.swap(true, Ordering::AcqRel) {
             used.waiting.push_back(waiting.clone());
@@ -277,11 +287,23 @@ impl Slot {
         self.amount = to;
         self.limit.give_back(self.source, less);
     }
+
+    /// Takes `other` over, so that both go back at once; or returns it, if it is counted for somebody else.
+    pub fn join(&mut self, mut other: Self) -> Option<Self> {
+        if self.source != other.source || !Arc::ptr_eq(&self.limit, &other.limit) {
+            return Some(other);
+        }
+        self.amount += std::mem::take(&mut other.amount);
+        None
+    }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.limit.give_back(self.source, self.amount);
+        // Nothing is left of one that was joined to another.
+        if self.amount > 0 {
+            self.limit.give_back(self.source, self.amount);
+        }
     }
 }
 
@@ -353,6 +375,23 @@ mod tests {
         drop(first.take());
         let amount = tokio::time::timeout(std::time::Duration::from_secs(1), second).await.unwrap().unwrap();
         assert_eq!(amount, 100);
+    }
+
+    #[test]
+    fn joined_slots_go_back_together() {
+        let limit = Limit::new(100);
+        let (one, other) = (Some(Source::of(ip("192.0.2.1"))), Some(Source::of(ip("192.0.2.2"))));
+        let mut slot = limit.take(one, 10).unwrap();
+        assert!(slot.join(limit.take(one, 20).unwrap()).is_none());
+        assert_eq!((slot.amount(), limit.used()), (30, 30));
+        let others = slot.join(limit.take(other, 5).unwrap()).unwrap();
+        assert!(slot.join(Limit::new(100).take(one, 5).unwrap()).is_some(), "of another limit");
+        assert_eq!((slot.amount(), limit.used()), (30, 35));
+        drop(slot);
+        assert_eq!(limit.used(), 5);
+        drop(others);
+        assert_eq!(limit.used(), 0);
+        assert!(limit.take(one, 50).is_some(), "nothing is left for the address");
     }
 
     #[test]
