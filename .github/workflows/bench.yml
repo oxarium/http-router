@@ -58,7 +58,7 @@ jobs:
           key: attack
       - name: attack
         run: cargo build --release --locked -p oxarium-http-router-testkit --bin attack
-      - name: Base and head in turns, three rounds
+      - name: Base and head in turns, four rounds
         run: |
           set -uo pipefail
           ulimit -n 65536
@@ -68,8 +68,10 @@ jobs:
           echo "127.0.0.1 attack.apps.oxarium.test" | sudo tee -a /etc/hosts >/dev/null
           lscpu | grep "Model name"
           status=0
-          for round in 1 2 3; do
-            for side in base head; do
+          for round in 1 2 3 4; do
+            # Who goes first changes: a machine that gets faster or slower favours neither.
+            if [ $((round % 2)) = 1 ]; then sides="base head"; else sides="head base"; fi
+            for side in $sides; do
               taskset -c 2,3 target/release/attack --image "oxarium-http-router:$side" --memory-mb 256 --kernel-mb 91 \
                 --cpus 0,1 --seconds 5 --scenario request-speed | sed "s/^/$side $round /" | tee -a speed.txt || status=1
               # A 1 GB server's router: 600 at once must pass there too.
