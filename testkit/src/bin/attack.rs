@@ -213,6 +213,29 @@ fn app() -> upstream::Handler {
                 upstream::text(200, "ok")
             }
             "/big" => Response::new(RepeatBody::new(1 << 30).boxed()),
+            "/early" => {
+                // Answers and leaves the body unread for as long as its connection lives.
+                let body = req.into_body();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(600)).await;
+                    drop(body);
+                });
+                upstream::text(200, "early")
+            }
+            "/drip" => {
+                // A byte at a time, without a pause.
+                let (tx, body) = ChannelBody::new(1024);
+                tokio::spawn(async move { while tx.send(Bytes::from_static(b"x")).await.is_ok() {} });
+                Response::new(body.boxed())
+            }
+            p if p.starts_with("/head/") => {
+                let kib: usize = p["/head/".len()..].parse().unwrap_or(0);
+                let mut answer = Response::builder();
+                for _ in 0..kib {
+                    answer = answer.header("x-fill", "v".repeat(1010));
+                }
+                answer.body(upstream::full("ok")).unwrap()
+            }
             // An app that closes after every answer (HTTP/1.0 servers, `Connection: close`).
             "/close" => Response::builder().header("connection", "close").body(upstream::full("ok")).unwrap(),
             p if p.starts_with("/bytes/") => {
@@ -1120,6 +1143,357 @@ async fn bursts(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64
     format!("{most} HTTP/2 connections, each with a hundred requests at once, then open: {}", tally.line())
 }
 
+/// Windows as large as they get, then `requests` (method, path) at once.
+fn wide(requests: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    frame(&mut out, 0x4, 0, 0, &[0, 4, 0x7f, 0xff, 0xff, 0xff]);
+    frame(&mut out, 0x8, 0, 0, &0x7fff_0000u32.to_be_bytes());
+    for (n, (method, path)) in requests.iter().enumerate() {
+        let mut block = Vec::new();
+        literal(&mut block, ":method", method);
+        literal(&mut block, ":scheme", "https");
+        literal(&mut block, ":path", path);
+        literal(&mut block, ":authority", HOST);
+        frame(&mut out, 0x1, 0x5, 2 * n as u32 + 1, &block);
+    }
+    out
+}
+
+/// Eight HTTP/2 connections from four addresses, each with 50 answers that the app sends a byte at a time without a
+/// pause; nothing of them is read.
+async fn drip(https: SocketAddr, tls: TlsOptions, end: Instant) -> String {
+    let out = Arc::new(wide(&[("GET", "/drip"); 50]));
+    let tally = Tally::default();
+    let mut tasks = Vec::new();
+    for i in 0..8u8 {
+        let (tls, tally, out) = (tls.clone(), tally.clone(), out.clone());
+        let from = IpAddr::V4(Ipv4Addr::new(127, 0, 10, i % 4 + 1));
+        tasks.push(tokio::spawn(async move {
+            let Ok(mut s) = client::tls_connect_from(Some(from), https, HOST, &tls).await else {
+                return tally.add("refused");
+            };
+            if s.write_all(&out).await.is_err() {
+                return tally.add("closed by the router");
+            }
+            tally.add("asked");
+            tokio::time::sleep(end.saturating_duration_since(Instant::now())).await;
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    format!("8 HTTP/2 connections, each with 50 answers in pieces of a byte, never read: {}", tally.line())
+}
+
+/// Sends an upload on stream 1 for as long as the router gives credit for it, then its end.
+async fn fill(s: &mut (impl AsyncRead + tokio::io::AsyncWrite + Unpin)) -> std::io::Result<usize> {
+    let (mut one, mut all) = (65_535i64, 65_535i64);
+    let (mut seen, mut sent, data) = (Vec::new(), 0usize, [0u8; 16 << 10]);
+    loop {
+        while let Ok(n) = tokio::time::timeout(Duration::from_millis(300), s.read_buf(&mut seen)).await {
+            if n? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            while seen.len() >= 9 {
+                let end = 9 + ((usize::from(seen[0]) << 16) | (usize::from(seen[1]) << 8) | usize::from(seen[2]));
+                if seen.len() < end {
+                    break;
+                }
+                let f: Vec<u8> = seen.drain(..end).collect();
+                let number = |at: usize| i64::from(u32::from_be_bytes([f[at], f[at + 1], f[at + 2], f[at + 3]]));
+                match (f[3], number(5)) {
+                    (0x4, _) if f[4] == 0 => {
+                        for at in (9..end).step_by(6).filter(|at| f[at + 1] == 4) {
+                            one += number(at + 2) - 65_535;
+                        }
+                        let mut agreed = Vec::new();
+                        frame(&mut agreed, 0x4, 0x1, 0, &[]);
+                        s.write_all(&agreed).await?;
+                    }
+                    (0x8, 0) => all += number(9),
+                    (0x8, _) => one += number(9),
+                    (0x3, _) => return Err(std::io::ErrorKind::ConnectionReset.into()),
+                    _ => {}
+                }
+            }
+        }
+        let frames = usize::try_from(one.min(all)).unwrap_or(0) / data.len();
+        let mut out = Vec::new();
+        if frames == 0 {
+            frame(&mut out, 0x0, 0x1, 1, &[]);
+            s.write_all(&out).await?;
+            s.flush().await?;
+            return Ok(sent);
+        }
+        for _ in 0..frames {
+            frame(&mut out, 0x0, 0, 1, &data);
+        }
+        s.write_all(&out).await?;
+        let bytes = frames * data.len();
+        (one, all, sent) = (one - bytes as i64, all - bytes as i64, sent + bytes);
+    }
+}
+
+/// 32 clients from four addresses, one upload after the other, each on a connection of its own, to an app that answers
+/// at once and leaves the body unread.
+async fn early(https: SocketAddr, tls: TlsOptions, end: Instant) -> String {
+    let (tally, bytes) = (Tally::default(), Arc::new(AtomicU64::new(0)));
+    let mut tasks = Vec::new();
+    for i in 0..32u8 {
+        let (tls, tally, bytes) = (tls.clone(), tally.clone(), bytes.clone());
+        let from = IpAddr::V4(Ipv4Addr::new(127, 0, 12, i % 4 + 1));
+        tasks.push(tokio::spawn(async move {
+            while Instant::now() < end {
+                let Ok(mut s) = client::tls_connect_from(Some(from), https, HOST, &tls).await else {
+                    tally.add("refused");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                };
+                let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+                frame(&mut out, 0x4, 0, 0, &[]);
+                let mut block = Vec::new();
+                literal(&mut block, ":method", "POST");
+                literal(&mut block, ":scheme", "https");
+                literal(&mut block, ":path", "/early");
+                literal(&mut block, ":authority", HOST);
+                frame(&mut out, 0x1, 0x4, 1, &block);
+                let upload = async {
+                    s.write_all(&out).await?;
+                    fill(&mut s).await
+                };
+                match tokio::time::timeout(left(end), upload).await {
+                    Ok(Ok(n)) => {
+                        bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        tally.add("sent to the end");
+                    }
+                    Ok(Err(_)) => tally.add("ended by the router"),
+                    Err(_) => tally.add("stood still"),
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    let mib = bytes.load(Ordering::Relaxed) >> 20;
+    format!("uploads to an app that answers and does not read, one after the other: {}, {mib} MiB in all", tally.line())
+}
+
+/// As many HTTP/2 connections as four addresses are let in, each with a hundred uploads that are answered at once and
+/// that do not end.
+async fn unended(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64) -> String {
+    let most = usize::try_from((memory_mb << 20) / 2 / CONNECTION_COST).unwrap_or(usize::MAX);
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    frame(&mut out, 0x4, 0, 0, &[]);
+    let mut block = Vec::new();
+    literal(&mut block, ":method", "POST");
+    literal(&mut block, ":scheme", "https");
+    literal(&mut block, ":path", "/early");
+    literal(&mut block, ":authority", HOST);
+    for n in 0..100 {
+        frame(&mut out, 0x1, 0x4, 2 * n + 1, &block);
+    }
+    let (out, tally, sem) = (Arc::new(out), Tally::default(), Arc::new(tokio::sync::Semaphore::new(16)));
+    let mut tasks = Vec::new();
+    for i in 0..most {
+        let (tls, tally, sem, out) = (tls.clone(), tally.clone(), sem.clone(), out.clone());
+        let from = IpAddr::V4(Ipv4Addr::new(127, 0, 13, (i % 4) as u8 + 1));
+        tasks.push(tokio::spawn(async move {
+            let permit = sem.acquire_owned().await;
+            let Ok(mut s) = client::tls_connect_from(Some(from), https, HOST, &tls).await else {
+                return tally.add("refused");
+            };
+            if s.write_all(&out).await.is_err() {
+                return tally.add("closed by the router");
+            }
+            match tokio::time::timeout(Duration::from_secs(3), frames_with(&mut s, 0x1, 100)).await {
+                Ok(true) => tally.add("a hundred answered"),
+                Ok(false) => return tally.add("closed by the router"),
+                Err(_) => tally.add("fewer"),
+            }
+            drop(permit);
+            tokio::time::sleep(left(end)).await;
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    format!("{most} HTTP/2 connections, each with a hundred uploads that are answered and do not end: {}", tally.line())
+}
+
+/// 64 clients from four addresses, one HTTP/1.1 upload after the other to an app that answers at once and leaves the
+/// body unread; each goes when nothing more is taken.
+async fn left_behind(https: SocketAddr, tls: TlsOptions, end: Instant) -> String {
+    let (tally, bytes) = (Tally::default(), Arc::new(AtomicU64::new(0)));
+    let mut tasks = Vec::new();
+    for i in 0..64u8 {
+        let (tls, tally, bytes) = (tls.clone(), tally.clone(), bytes.clone());
+        let from = IpAddr::V4(Ipv4Addr::new(127, 0, 14, i % 4 + 1));
+        tasks.push(tokio::spawn(async move {
+            let data = [0u8; 16 << 10];
+            while Instant::now() < end {
+                let Ok(mut s) = client::tls_connect_from(Some(from), https, HOST, &tls).await else {
+                    tally.add("refused");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                };
+                let head = format!("POST /early HTTP/1.1\r\nhost: {HOST}\r\ncontent-length: {}\r\n\r\n", 64 << 20);
+                let mut taken = s.write_all(head.as_bytes()).await.is_ok();
+                let mut sent = 0u64;
+                while taken {
+                    match tokio::time::timeout(Duration::from_millis(300), s.write_all(&data)).await {
+                        Ok(Ok(())) => sent += data.len() as u64,
+                        Ok(Err(_)) => taken = false,
+                        Err(_) => break,
+                    }
+                }
+                tally.add(if taken { "left behind" } else { "ended by the router" });
+                bytes.fetch_add(sent, Ordering::Relaxed);
+            }
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    let mib = bytes.load(Ordering::Relaxed) >> 20;
+    format!(
+        "HTTP/1.1 uploads to an app that answers and does not read, one after the other: {}, {mib} MiB in all",
+        tally.line()
+    )
+}
+
+/// As many connections as 64 addresses are let in, each with a request's head that does not end: 31 KiB over HTTP/1.1, 96
+/// KiB of a header block over HTTP/2; one that the router ends is opened again. `beside`: 120 connections of six other
+/// addresses hold uploads that nobody reads.
+async fn open_heads(
+    https: SocketAddr,
+    tls: TlsOptions,
+    end: Instant,
+    memory_mb: u64,
+    h2: bool,
+    beside: bool,
+) -> String {
+    let most = usize::try_from((memory_mb << 20) / 2 / CONNECTION_COST).unwrap_or(usize::MAX);
+    let (tally, held) = (Tally::default(), Tally::default());
+    let holders: Vec<tokio::task::JoinHandle<()>> = if beside {
+        let addresses: Vec<IpAddr> = (1..=6).map(|i| IpAddr::V4(Ipv4Addr::new(127, 0, 16, i))).collect();
+        let mut conns = Vec::new();
+        for a in &addresses {
+            conns.extend(open_all(&[*a], https, &tls.clone().h2(), 20).await);
+        }
+        conns.into_iter().map(|c| tokio::spawn(hold_upload(c, 4 << 20, end, held.clone()))).collect()
+    } else {
+        Vec::new()
+    };
+    let mut out = Vec::new();
+    if h2 {
+        out.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        frame(&mut out, 0x4, 0, 0, &[]);
+        // A field whose value is longer than what comes of it: 100,000 bytes.
+        let mut block = vec![0u8, 1, b'x', 0x7f];
+        let mut rest = 100_000usize - 127;
+        while rest >= 128 {
+            block.push((rest % 128) as u8 | 0x80);
+            rest /= 128;
+        }
+        block.push(rest as u8);
+        block.resize(16 << 10, b'v');
+        frame(&mut out, 0x1, 0x1, 1, &block);
+        for _ in 0..5 {
+            frame(&mut out, 0x9, 0, 1, &[b'v'; 16 << 10]);
+        }
+    } else {
+        out.extend_from_slice(format!("GET / HTTP/1.1\r\nhost: {HOST}\r\nx: ").as_bytes());
+        out.resize(31 << 10, b'v');
+    }
+    let (tls, out) = (if h2 { tls.h2() } else { tls }, Arc::new(out));
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut tasks = Vec::new();
+    for i in 0..most - if beside { 120 } else { 0 } {
+        let (tls, tally, sem, out) = (tls.clone(), tally.clone(), sem.clone(), out.clone());
+        let from = IpAddr::V4(Ipv4Addr::new(127, 0, 15, (i % 64) as u8 + 1));
+        tasks.push(tokio::spawn(async move {
+            while Instant::now() < end {
+                let permit = sem.clone().acquire_owned().await;
+                let Ok(mut s) = client::tls_connect_from(Some(from), https, HOST, &tls).await else {
+                    tally.add("refused");
+                    drop(permit);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                };
+                let mut taken = true;
+                for piece in out.chunks(8 << 10) {
+                    taken &= s.write_all(piece).await.is_ok();
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                drop(permit);
+                tally.add(if taken { "sent" } else { "ended while it was sent" });
+                let mut buf = [0u8; 512];
+                loop {
+                    match tokio::time::timeout(left(end), s.read(&mut buf)).await {
+                        Ok(Ok(0) | Err(_)) => break tally.add("ended by the router"),
+                        Ok(Ok(_)) => {}
+                        Err(_) => break tally.add("open to the end"),
+                    }
+                }
+            }
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    for h in holders {
+        let _: Result<(), _> = h.await;
+    }
+    format!("{most} connections with heads that do not end: {}; uploads beside: {}", tally.line(), held.line())
+}
+
+/// 200 HTTP/2 connections from four addresses; each fills its socket with a large answer that it does not read, then
+/// asks for the heads of 99 more, ten at a time, each with 16 KiB of fields.
+async fn heads(https: SocketAddr, tls: TlsOptions, end: Instant) -> String {
+    let (tally, sem) = (Tally::default(), Arc::new(tokio::sync::Semaphore::new(16)));
+    let mut tasks = Vec::new();
+    for i in 0..200u32 {
+        let (tls, tally, sem) = (tls.clone(), tally.clone(), sem.clone());
+        let from = IpAddr::V4(Ipv4Addr::new(127, 0, 11, (i % 4) as u8 + 1));
+        tasks.push(tokio::spawn(async move {
+            let permit = sem.acquire_owned().await;
+            let Ok(mut s) = client::tls_connect_from(Some(from), https, HOST, &tls).await else {
+                return tally.add("refused");
+            };
+            if s.write_all(&wide(&[("GET", "/big")])).await.is_err() {
+                return tally.add("closed by the router");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut block = Vec::new();
+            literal(&mut block, ":method", "HEAD");
+            literal(&mut block, ":scheme", "https");
+            literal(&mut block, ":path", "/head/16");
+            literal(&mut block, ":authority", HOST);
+            for batch in 0..10u32 {
+                let mut out = Vec::new();
+                for n in 0..10 {
+                    if batch * 10 + n < 99 {
+                        frame(&mut out, 0x1, 0x5, 2 * (batch * 10 + n) + 3, &block);
+                    }
+                }
+                if s.write_all(&out).await.is_err() {
+                    return tally.add("closed by the router");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            drop(permit);
+            tally.add("asked");
+            tokio::time::sleep(end.saturating_duration_since(Instant::now())).await;
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    format!("200 HTTP/2 connections, each with 99 heads of 16 KiB behind an answer that is not read: {}", tally.line())
+}
+
 /// 1 000 HTTP/1.1 uploads of a declared 10 MiB that send a byte a second.
 async fn slow_upload(https: SocketAddr, tls: TlsOptions, end: Instant) -> String {
     let tally = Tally::default();
@@ -1536,6 +1910,66 @@ async fn cost(router: &Router, tls: TlsOptions) -> String {
     )
 }
 
+/// What an idle HTTP/2 connection costs after what it did once: 300 connections each after one
+/// request, after 100 requests at once, after one upload of 1 MiB, and HTTP/1.1 after an upload.
+async fn high_water(router: &Router, tls: TlsOptions) -> String {
+    let settle = || tokio::time::sleep(Duration::from_secs(3));
+    let memory = || router.cgroup().and_then(|d| Memory::of(&d)).unwrap_or_default();
+    let mut lines = Vec::new();
+    let mut open = Vec::new();
+    let mut open_h1 = Vec::new();
+    settle().await;
+    for (n, what) in ["one request", "100 requests at once", "an upload of 1 MiB", "HTTP/1.1: an upload of 1 MiB"]
+        .into_iter()
+        .enumerate()
+    {
+        let before = memory();
+        let mut done = 0;
+        for i in 0..300u32 {
+            let from = IpAddr::V4(Ipv4Addr::new(127, 0, 8 + n as u8, (i % 200) as u8 + 1));
+            if n == 3 {
+                let Ok(mut c) = H1::tls_from(from, router.https, HOST, &tls).await else { continue };
+                let req = client::request(Method::POST, HOST, "/sink").body(RepeatBody::new(1 << 20).boxed()).unwrap();
+                done += u32::from(c.send(req).await.is_ok_and(|r| r.status == 200));
+                open_h1.push(c);
+                continue;
+            }
+            let Ok(c) = H2::tls_from(from, router.https, HOST, &tls).await else { continue };
+            let mut asked = Vec::new();
+            for _ in 0..if n == 1 { 100 } else { 1 } {
+                let mut s = c.handle();
+                asked.push(tokio::spawn(async move {
+                    let (method, path, body) = match n {
+                        2 => (Method::POST, "/sink", RepeatBody::new(1 << 20).boxed()),
+                        _ => (Method::GET, "/", client::no_body()),
+                    };
+                    let r = s.send_request(H2::request(method, HOST, path).body(body).unwrap()).await.ok()?;
+                    let ok = r.status() == 200;
+                    r.into_body().collect().await.ok()?;
+                    Some(ok)
+                }));
+            }
+            let mut ok = true;
+            for a in asked {
+                ok &= a.await.ok().flatten() == Some(true);
+            }
+            done += u32::from(ok);
+            open.push(c);
+        }
+        settle().await;
+        let after = memory();
+        let kib = |a: u64, b: u64| b.saturating_sub(a) as f64 / 1024.0 / 300.0;
+        lines.push(format!(
+            "{what}: {:.1} KiB each ({:.1} anon, {:.1} sock; {done} of 300 done)",
+            kib(before.current, after.current),
+            kib(before.anon, after.anon),
+            kib(before.sock, after.sock)
+        ));
+    }
+    drop((open, open_h1));
+    format!("an idle connection after {}", lines.join("; after "))
+}
+
 /// Reads `n` bytes of the answer to `GET /big` on a raw HTTP/1.1 TLS connection, then holds it
 /// unread until `end`.
 async fn read_then_stall(
@@ -1880,12 +2314,14 @@ async fn main() {
             })
         });
         let seconds = Duration::from_secs(args.seconds);
-        let probing = !matches!(name.as_str(), "upload-speed" | "download-speed" | "request-speed" | "cost");
+        let probing =
+            !matches!(name.as_str(), "upload-speed" | "download-speed" | "request-speed" | "cost" | "high-water");
         let probe = probing.then(|| tokio::spawn(probes(router.https, tls.clone(), seconds)));
         let end = Instant::now() + seconds;
         let (https, t) = (router.https, tls.clone());
         let (note, own_ok) = match name.as_str() {
             "cost" => (cost(&router, t).await, true),
+            "high-water" => (high_water(&router, t).await, true),
             "idle" => (idle(https, t, end).await, true),
             "h2" => (h2_unread(https, t, end).await, true),
             "upload" => (upload(https, t.h2(), end).await, true),
@@ -1901,6 +2337,15 @@ async fn main() {
             "events" => (events(https, t, end).await, true),
             "small-frames" => (small_frames(https, t.h2(), end, args.memory_mb).await, true),
             "untaken" => (untaken(https, t.h2(), end, args.memory_mb).await, true),
+            "drip" => (drip(https, t.h2(), end).await, true),
+            "early" => (early(https, t.h2(), end).await, true),
+            "unended" => (unended(https, t.h2(), end, args.memory_mb).await, true),
+            "left-behind" => (left_behind(https, t, end).await, true),
+            "open-heads" => (open_heads(https, t, end, args.memory_mb, false, false).await, true),
+            "open-blocks" => (open_heads(https, t, end, args.memory_mb, true, false).await, true),
+            "open-heads-beside" => (open_heads(https, t, end, args.memory_mb, false, true).await, true),
+            "open-blocks-beside" => (open_heads(https, t, end, args.memory_mb, true, true).await, true),
+            "heads" => (heads(https, t.h2(), end).await, true),
             "bursts" => (bursts(https, t.h2(), end, args.memory_mb).await, true),
             "upload-speed" | "download-speed" if args.veth.is_some() => {
                 let v = args.veth.as_ref().unwrap();
