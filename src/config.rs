@@ -110,10 +110,12 @@ pub struct Config {
 pub const DEFAULT_MEMORY: usize = 256 << 20;
 /// All client connections at most, whatever the limit.
 pub const MAX_CONNECTIONS: usize = 20_000;
-/// What one idle client connection costs the router (a TLS one, kernel socket buffers
-/// included), measured with `attack --scenario cost` on the release image in its container:
-/// 31.5 KiB over HTTP/1.1, 38.8 KiB over HTTP/2 (1 000 of each), so the larger, rounded up.
-pub const CONNECTION_COST: usize = 40 << 10;
+/// What a client connection may cost the router beside its requests. An idle one (TLS, kernel
+/// socket buffers included), measured with `attack --scenario cost` on the release image in its
+/// container: 31.5 KiB over HTTP/1.1, 38.8 KiB over HTTP/2 (1 000 of each). One that is in the
+/// middle of a TLS record holds up to 34 KiB more, the record and its text. So the larger of the
+/// two with that.
+pub const CONNECTION_COST: usize = 72 << 10;
 /// Response bytes buffered per HTTP/2 stream for a client that does not read (as before); what
 /// they hold is counted where they are (crate::pieces).
 pub const H2_SEND_BUFFER: usize = 64 << 10;

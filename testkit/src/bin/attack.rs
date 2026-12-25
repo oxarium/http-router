@@ -76,7 +76,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_EVERY: Duration = Duration::from_millis(250);
 const MIB: f64 = 1_048_576.0;
 /// The router's `config::CONNECTION_COST`.
-const CONNECTION_COST: u64 = 40 << 10;
+const CONNECTION_COST: u64 = 72 << 10;
 /// The router's `config::REQUEST_HEAD_COST` (the testkit does not depend on the router).
 const REQUEST_HEAD_COST: u64 = 26 << 10;
 
