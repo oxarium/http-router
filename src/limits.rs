@@ -39,7 +39,14 @@ pub fn source_may_take(cap: usize, used: usize, mine: usize, cost: usize) -> boo
 pub struct Limit {
     total: usize,
     used: Mutex<Used>,
+    tight: Tight,
 }
+
+/// Whether more than three quarters are in use. On a cache line of its own: every HTTP/2 connection reads it, and it is
+/// written when it changes.
+#[derive(Default)]
+#[repr(align(64))]
+struct Tight(AtomicBool);
 
 #[derive(Default)]
 struct Used {
@@ -83,7 +90,7 @@ fn fits(total: usize, used: &Used, all: usize, source: Option<Source>, amount: u
 
 impl Limit {
     pub fn new(total: usize) -> Arc<Self> {
-        Arc::new(Self { total, used: Mutex::new(Used::default()) })
+        Arc::new(Self { total, used: Mutex::new(Used::default()), tight: Tight::default() })
     }
 
     /// `amount` more, or `None` over a cap. `source: None` (a trusted proxy, whose clients are
@@ -103,6 +110,7 @@ impl Limit {
             }
         }
         used.all = all;
+        self.note(all);
         Some(Slot { limit: self.clone(), source, amount })
     }
 
@@ -154,6 +162,19 @@ impl Limit {
         slot
     }
 
+    /// `all` is in use now (under the lock).
+    fn note(&self, all: usize) {
+        let tight = all > self.total / 4 * 3;
+        if tight != self.tight.0.load(Ordering::Relaxed) {
+            self.tight.0.store(tight, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether more than three quarters are in use.
+    pub fn tight(&self) -> bool {
+        self.tight.0.load(Ordering::Relaxed)
+    }
+
     pub fn used(&self) -> usize {
         self.used.lock().unwrap_or_else(PoisonError::into_inner).all
     }
@@ -163,6 +184,7 @@ impl Limit {
         let wake = {
             let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
             used.all -= amount;
+            self.note(used.all);
             if let Some(source) = source
                 && let Entry::Occupied(mut mine) = used.by_source.entry(source)
             {
@@ -344,6 +366,20 @@ mod tests {
         drop(slot);
         assert_eq!(limit.used(), 0);
         assert!(limit.used.lock().unwrap().by_source.is_empty());
+    }
+
+    #[test]
+    fn it_is_tight_over_three_quarters() {
+        let limit = Limit::new(100);
+        let most = limit.take(None, 75).unwrap();
+        assert!(!limit.tight());
+        let mut more = limit.take(None, 25).unwrap();
+        assert!(limit.tight());
+        more.shrink(1);
+        assert!(limit.tight());
+        drop(more);
+        assert!(!limit.tight());
+        drop(most);
     }
 
     #[tokio::test]

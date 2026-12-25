@@ -69,12 +69,15 @@ const SHORTEST: u64 = HEAD as u64 + 1;
 const PREFACE: usize = 24;
 /// What h2 keeps for each of the most streams that were open at once (measured with 100: 1.02 KiB).
 const TABLES: u64 = 1 << 10;
+/// What h2 may have of a request's head that comes in several frames, before the last of them: the fields that it
+/// could read (183 KiB), and the bytes that it could not (96 KiB).
+const IN_PIECES: usize = 256 << 10;
 /// How many requests h2 may read ahead of what it has handed over, with those that one more read brings
 /// ([`H2Gate::ahead`]).
 const AHEAD: u64 = 16;
-/// The longest trailers of a request on the wire. They are not forwarded, and h2 keeps them for as long as the app does
-/// not read the body; each byte may stand for a whole field of 100.
-const TRAILERS: usize = 256;
+/// The longest trailers of a request on the wire, in one frame. They are not forwarded, and h2 keeps them for as long as
+/// the app does not read the body; each byte may stand for a whole field of 100.
+const TRAILERS: usize = 96;
 
 /// What a connection's service and the pressure watcher share with its gate.
 #[derive(Default)]
@@ -95,6 +98,8 @@ pub struct H2Shared {
     /// Requests that the router is serving, and how many h2 has handed over in all.
     served: AtomicUsize,
     entered: AtomicU64,
+    /// Requests that were refused and whose answers h2 does not have yet ([`Refused`]).
+    refused: AtomicUsize,
     /// The places of requests that were served while h2 still has their answers ([`Place`]), and
     /// how many they are.
     places: Mutex<Vec<Arc<Slot>>>,
@@ -318,6 +323,29 @@ impl Drop for Place {
     }
 }
 
+/// A refused request until h2 has its answer. It is a task until then, and those of all connections that wait for a
+/// thread are in no budget: its connection reads on when it is over ([`H2Gate::ahead`]).
+pub struct Refused(Option<Arc<H2Shared>>);
+
+impl Refused {
+    pub fn of(h2: Option<Arc<H2Shared>>) -> Self {
+        if let Some(h2) = &h2 {
+            h2.refused.fetch_add(1, Ordering::SeqCst);
+        }
+        Self(h2)
+    }
+}
+
+impl Drop for Refused {
+    fn drop(&mut self) {
+        if let Some(h2) = &self.0
+            && h2.refused.fetch_sub(1, Ordering::SeqCst) == 1
+        {
+            h2.look_again();
+        }
+    }
+}
+
 /// What a stretch of frames carried.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Counted {
@@ -339,7 +367,7 @@ pub struct Frames {
     payload: usize,
     left: usize,
     kind: Kind,
-    /// A header block that has begun and not ended: the payload of its frames, with that of the one that is coming.
+    /// What h2 may have of a header block that has begun and not ended.
     block: usize,
     /// The longest of the blocks that began no stream.
     trailers: usize,
@@ -350,7 +378,6 @@ enum Kind {
     /// HEADERS or CONTINUATION; `last`: the block ends with it.
     Block {
         last: bool,
-        trailers: bool,
     },
     /// `content`: what h2 keeps of it, its payload without the padding (0 for a stream that is
     /// not open); `padded`: the byte that says how long that is is still to come.
@@ -386,17 +413,25 @@ impl Frames {
         self.skip + self.left + HEAD - self.have
     }
 
-    /// A header block goes on: `payload` bytes more, and whether they are the last.
-    fn block(&mut self, flags: u8, trailers: bool) -> Kind {
-        self.block += self.payload;
-        if trailers {
-            self.trailers = self.trailers.max(self.block);
-        }
+    /// The kind of a frame of a header block; `begins`: it is the first, and whether it opens a stream.
+    fn block(&mut self, flags: u8, begins: Option<bool>) -> Kind {
         let last = flags & END_HEADERS != 0;
+        if let Some(opens) = begins {
+            // h2 reads the fields of each frame once it is there; of a single one the request has them at once.
+            self.block = if last { self.payload } else { IN_PIECES };
+            if !opens {
+                self.trailers = self.trailers.max(if last { self.payload } else { usize::MAX });
+            }
+        }
         if last && self.payload == 0 {
             self.block = 0;
         }
-        Kind::Block { last, trailers }
+        Kind::Block { last }
+    }
+
+    /// Whether a head has begun that comes in several frames.
+    fn in_pieces(&self) -> bool {
+        self.block == IN_PIECES
     }
 
     /// Counts what `bytes` carry; `on_head` gets each frame's type, flags and stream, and says
@@ -411,7 +446,7 @@ impl Frames {
             } else if self.left > 0 {
                 let n = self.left.min(bytes.len());
                 match &mut self.kind {
-                    Kind::Block { last, .. } => {
+                    Kind::Block { last } => {
                         if *last && n == self.left {
                             self.block = 0;
                         }
@@ -457,11 +492,8 @@ impl Frames {
                         DATA if open => Kind::Data { content: self.payload, padded: flags & PADDED != 0 },
                         DATA => Kind::Data { content: 0, padded: false },
                         0x8 if stream == 0 => Kind::ConnectionWindow { value: 0, have: 0 },
-                        HEADERS => {
-                            self.block = 0;
-                            self.block(flags, !open)
-                        }
-                        CONTINUATION => self.block(flags, matches!(self.kind, Kind::Block { trailers: true, .. })),
+                        HEADERS => self.block(flags, Some(open)),
+                        CONTINUATION => self.block(flags, None),
                         _ => Kind::Other,
                     };
                 }
@@ -753,17 +785,23 @@ impl<S> H2Gate<S> {
     }
 
     /// What the connection holds beyond [`FREE`] as of the last look, with the frame that is coming: of uploads, and of
-    /// a request's head that has not ended (h2 keeps it until then; afterwards the request has its place).
+    /// a request's head that has not ended (afterwards the request has its place).
     fn needed(&self) -> u64 {
         (self.kept.bytes(self.reads.data_coming().into()) + self.reads.block as u64).saturating_sub(FREE)
     }
 
     /// Whether h2 is to hand over requests before it reads on. It reads all that has come before it hands over the
-    /// first, and only then do they have their places (crate::proxy::enter): a hundred with many fields would be in
-    /// memory uncounted.
-    fn ahead(&mut self, cx: &Context<'_>) -> bool {
+    /// first, and only then do they have their places (crate::proxy): a hundred with many fields would be in memory
+    /// uncounted. While little is left it is one at a time, and those that were refused are to be over.
+    fn ahead(&mut self) -> bool {
+        if self.shared.refused.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
         let entered = self.shared.entered.load(Ordering::Relaxed);
-        if self.streams.came < entered + AHEAD {
+        if self.streams.came <= entered {
+            return false;
+        }
+        if self.streams.came < entered + if self.limit.tight() { 1 } else { AHEAD } {
             return false;
         }
         if self.waited_at.replace(entered) == Some(entered) {
@@ -772,14 +810,16 @@ impl<S> H2Gate<S> {
             self.waited_at = None;
             return false;
         }
-        cx.waker().wake_by_ref();
         true
     }
 
     /// How much the next read may bring, so that the shares cover it whatever it is: the rest of
     /// the frame that has begun, as many of the shortest frames as there is room for, and the head
-    /// of one more (never nothing, which would be the end of the stream).
+    /// of one more (never nothing, which would be the end of the stream). While little is left of all shares, one frame.
     fn may_read(&self) -> u64 {
+        if self.limit.tight() {
+            return self.reads.next_head() as u64;
+        }
         let coming = self.reads.data_coming().into();
         let more = self.kept.room((FREE + self.taken).saturating_sub(self.reads.block as u64)).saturating_sub(coming);
         self.reads.next_head() as u64 + more * SHORTEST
@@ -881,7 +921,19 @@ impl<S: AsyncRead + Unpin> AsyncRead for H2Gate<S> {
         let (before, room) = (buf.filled().len(), buf.remaining());
         let end = buf.filled().as_ptr() as usize + before + room;
         this.kept.reads_into(end, (this.reads.unfinished() + room) as u64);
-        if this.ahead(cx) || !this.settle(cx) {
+        if this.ahead() {
+            let waits = this.pending(cx);
+            // The last one that was refused wakes it, unless it was over before the waker was in place.
+            if this.shared.refused.load(Ordering::SeqCst) == 0 {
+                cx.waker().wake_by_ref();
+            }
+            return waits;
+        }
+        if !this.settle(cx) {
+            if this.reads.in_pieces() {
+                // It would wait with what h2 has read of it.
+                return Poll::Ready(Err(io::Error::other("no room for a request's head in several frames")));
+            }
             return this.pending(cx);
         }
         this.inner.set_limit(this.may_read());
@@ -1313,38 +1365,102 @@ mod tests {
         drop(client);
     }
 
-    /// h2 keeps a request's head until its last frame has come: more than the free part of it waits for a share.
+    /// h2 has the fields of a head in several frames before the last of them: it has its shares from the first one's
+    /// head on, or the connection ends.
     #[tokio::test]
-    async fn a_head_that_has_not_ended_counts() {
+    async fn a_head_in_several_frames_counts_until_it_ends() {
         use tokio::io::AsyncWriteExt;
-        let (mut client, server) = tokio::io::duplex(1 << 20);
-        let limit = Limit::new(4 * CHUNK as usize);
-        let all = limit.take(None, 4 * CHUNK as usize).unwrap();
-        let mut gate = H2Gate::new(server, Arc::default(), limit.clone(), None, 100);
-        let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
-        bytes.extend(frame(HEADERS, 1, &[0; 16 << 10]));
-        for _ in 0..4 {
-            bytes.extend(frame(CONTINUATION, 1, &[0; 16 << 10]));
-        }
         let read = async |gate: &mut H2Gate<tokio::io::DuplexStream>| {
             let (mut n, mut buf) = (0, vec![0u8; 8 << 10]);
-            while let Ok(Ok(more)) = tokio::time::timeout(Duration::from_millis(50), gate.read(&mut buf)).await {
-                n += more;
+            loop {
+                match tokio::time::timeout(Duration::from_millis(50), gate.read(&mut buf)).await {
+                    Ok(Ok(more)) => n += more,
+                    Ok(Err(_)) => return Err(n),
+                    Err(_) => return Ok(n),
+                }
             }
-            n
         };
-        client.write_all(&bytes).await.unwrap();
-        assert_eq!(
-            read(&mut gate).await,
-            PREFACE + 2 * HEAD + (16 << 10),
-            "one frame is free, and the next one's head"
-        );
-        drop(all);
-        assert_eq!(read(&mut gate).await, 4 * (16 << 10) + 3 * HEAD);
-        assert_eq!(shares(&limit), 1, "80 KiB, 17 of them free");
-        client.write_all(&frame_with(CONTINUATION, END_HEADERS, 1, &[])).await.unwrap();
-        read(&mut gate).await;
-        assert_eq!(limit.used(), 0, "it is a request now");
+        let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        bytes.extend(frame(HEADERS, 1, &[0; 5_000]));
+        for shares_free in [3, 4] {
+            let (mut client, server) = tokio::io::duplex(1 << 20);
+            let limit = Limit::new(shares_free * CHUNK as usize);
+            let mut gate = H2Gate::new(server, Arc::default(), limit.clone(), None, 100);
+            client.write_all(&bytes).await.unwrap();
+            let n = read(&mut gate).await;
+            if shares_free == 3 {
+                assert!(n.is_err_and(|n| n < 5_000), "it ends before its first frame has come: {n:?}");
+                continue;
+            }
+            assert_eq!(n, Ok(bytes.len()));
+            assert_eq!(shares(&limit), 4);
+            client.write_all(&frame(CONTINUATION, 1, &[0; 100])).await.unwrap();
+            read(&mut gate).await.unwrap();
+            assert_eq!(shares(&limit), 4);
+            client.write_all(&frame_with(CONTINUATION, END_HEADERS, 1, &[])).await.unwrap();
+            read(&mut gate).await.unwrap();
+            assert_eq!(limit.used(), 0, "it is a request now");
+        }
+    }
+
+    /// One that was refused is a task until its answer is h2's: its connection waits for that.
+    #[tokio::test]
+    async fn refused_requests_are_over_before_more_are_read() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let shared = Arc::new(H2Shared::default());
+        let mut gate = H2Gate::new(server, shared.clone(), Limit::new(1 << 20), None, 100);
+        client.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+        let (first, second) = (Refused::of(Some(shared.clone())), Refused::of(Some(shared.clone())));
+        let mut buf = [0u8; 100];
+        assert!(tokio::time::timeout(Duration::from_millis(50), gate.read(&mut buf)).await.is_err());
+        drop(first);
+        let waits = tokio::spawn(async move { gate.read(&mut buf).await.map(|n| (n, gate)) });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waits.is_finished());
+        drop(second);
+        let (n, _gate) = tokio::time::timeout(Duration::from_secs(10), waits).await.unwrap().unwrap().unwrap();
+        assert_eq!(n, PREFACE);
+    }
+
+    /// While little is left of all shares, h2 has one request at a time.
+    #[tokio::test]
+    async fn one_request_is_read_at_a_time_while_shares_are_short() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let limit = Limit::new(1 << 20);
+        let _most = limit.take(None, 1_000_000).unwrap();
+        let shared = Arc::new(H2Shared::default());
+        let mut gate = H2Gate::new(server, shared.clone(), limit, None, 100);
+        client.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+        for i in 0..20 {
+            client.write_all(&frame_with(HEADERS, END_HEADERS | END_STREAM, 2 * i + 1, &[0; 9])).await.unwrap();
+        }
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut buf = [0u8; 1000];
+        let (mut bytes, mut most, mut entered) = (0, 0, 0);
+        while bytes < PREFACE + 20 * (HEAD + 9) {
+            // h2's round: it reads until nothing comes, then hands over one request, and again.
+            loop {
+                let mut buf = ReadBuf::new(&mut buf);
+                match Pin::new(&mut gate).poll_read(&mut cx, &mut buf) {
+                    Poll::Ready(read) => read.unwrap(),
+                    Poll::Pending => break,
+                }
+                bytes += buf.filled().len();
+                if buf.filled().is_empty() {
+                    break;
+                }
+            }
+            let whole = bytes.saturating_sub(PREFACE) / (HEAD + 9);
+            most = most.max(whole - entered);
+            if whole > entered {
+                entered += 1;
+                drop(Place::of(Some(shared.clone())));
+            }
+        }
+        assert!((1..=2).contains(&most), "{most} at once");
+        drop(client);
     }
 
     /// Requests are handed over, and counted, before many more of them are read.
@@ -1382,13 +1498,12 @@ mod tests {
     #[tokio::test]
     async fn long_trailers_end_the_connection() {
         use tokio::io::AsyncWriteExt;
-        for (len, ends) in [(TRAILERS, false), (TRAILERS + 1, true)] {
+        for (len, last, ends) in [(TRAILERS, true, false), (TRAILERS + 1, true, true), (1, false, true)] {
             let (mut client, server) = tokio::io::duplex(1 << 20);
             let mut gate = H2Gate::new(server, Arc::default(), Limit::new(1 << 20), None, 100);
             let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
             bytes.extend(frame_with(HEADERS, END_HEADERS, 1, &[0; 3000]));
-            bytes.extend(frame_with(HEADERS, END_STREAM, 1, &vec![0; len - 1]));
-            bytes.extend(frame_with(CONTINUATION, END_HEADERS, 1, &[0]));
+            bytes.extend(frame_with(HEADERS, END_STREAM | if last { END_HEADERS } else { 0 }, 1, &vec![0; len]));
             client.write_all(&bytes).await.unwrap();
             drop(client);
             let mut buf = [0u8; 1000];
@@ -1399,7 +1514,7 @@ mod tests {
                     Err(_) => break true,
                 }
             };
-            assert_eq!(ended, ends, "{len} bytes");
+            assert_eq!(ended, ends, "{len} bytes, all in one frame: {last}");
         }
     }
 

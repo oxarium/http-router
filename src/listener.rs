@@ -283,14 +283,8 @@ where
     let service = {
         let connection = connection.clone();
         service_fn(move |request| {
-            let (router, info) = &*connection;
-            info.note_request();
-            let entered = proxy::enter(router, info, request);
-            let connection = connection.clone();
-            async move {
-                let (router, info) = &*connection;
-                proxy::handle_h2(router, info, entered).await
-            }
+            connection.1.note_request();
+            proxy::handle_h2(&connection, request)
         })
     };
     let (router, info) = &*connection;

@@ -3,8 +3,10 @@
 //! request and stream the answer back. `compute.md`, "The HTTP router".
 
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use http::header::HeaderValue;
@@ -19,7 +21,7 @@ use tokio::time::Instant;
 use crate::analytics::{self, Reserved};
 use crate::body::{ReqProgress, RespBody, Track, UpBody};
 use crate::config::{HEAD_FIELDS, LINE_PLACE, LINE_WAIT, REQUEST_HEAD_COST, request_body_cost, request_head_cost};
-use crate::h2gate::{H2Shared, Place};
+use crate::h2gate::{H2Shared, Place, Refused};
 use crate::headers::{self, Forwarding, RequestHost};
 use crate::io::{Counted, EofSignal, IdleStream};
 use crate::limits::{Slot, Source};
@@ -104,44 +106,64 @@ impl std::fmt::Display for NoRoom {
 
 impl std::error::Error for NoRoom {}
 
-/// A request of an HTTP/2 connection that has entered ([`enter`]).
-pub struct Entered {
-    /// The request, or its refusal.
-    request: Result<Request<Incoming>, Result<Response<RespBody>, NoRoom>>,
-    place: Place,
-    /// Its place in the line, while it has none of its own.
-    line: Option<Slot>,
+type Answered = Result<Response<RespBody>, NoRoom>;
+
+/// The answer to a request over HTTP/2, which has a task of its own.
+pub enum Answer {
+    /// It found no place. However many come at once, each is no more than this until its task has run.
+    Refused(Option<Answered>, Refused),
+    Coming(Pin<Box<dyn Future<Output = Answered> + Send>>),
 }
 
-/// Lets a request of an HTTP/2 connection in. Whatever its answer is, h2 keeps it until the client takes it, so each
+impl Future for Answer {
+    type Output = Answered;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Answered> {
+        match &mut *self {
+            Self::Refused(answer, _) => Poll::Ready(answer.take().unwrap_or(Err(NoRoom))),
+            Self::Coming(answer) => answer.as_mut().poll(cx),
+        }
+    }
+}
+
+/// Serves one request of an HTTP/2 connection. Whatever its answer is, h2 keeps it until the client takes it, so each
 /// has its place before anything else, the router's own answers too (crate::h2gate). One that finds none waits for it
 /// in line, or is refused at once and its head let go. Called in the connection's own task: the requests that came
 /// with it are counted, or gone, before h2 reads on.
-pub fn enter(router: &Router, conn: &ConnInfo, request: Request<Incoming>) -> Entered {
+pub fn handle_h2(connection: &Arc<(Arc<Router>, ConnInfo)>, request: Request<Incoming>) -> Answer {
+    let (router, conn) = &**connection;
     let mut place = Place::of(conn.h2.clone());
     let source = conn.source.or_else(|| counted_for(request.headers(), conn.peer.ip().to_canonical(), true));
-    if let Some(slot) = router.requests.take(source, request_head_cost(request.headers().len())) {
-        place.keep(slot);
-        return Entered { request: Ok(request), place, line: None };
-    }
-    let line = router.line.take(source, LINE_PLACE);
+    let slot = router.requests.take(source, request_head_cost(request.headers().len()));
     let (parts, body) = request.into_parts();
-    // h2 goes on taking the body up to the stream's window while the request waits; it resets a stream that sends
-    // more than its content-length, so a known length bounds it.
-    if line.is_some() && may_wait(&parts, arriving(&body)) {
-        return Entered { request: Ok(Request::from_parts(parts, body)), place, line };
-    }
-    let refused = overloaded(router, &parts, line, place);
-    Entered { request: Err(refused), place: Place::default(), line: None }
+    let line = match slot {
+        Some(slot) => {
+            place.keep(slot);
+            None
+        }
+        None => {
+            let line = router.line.take(source, LINE_PLACE);
+            // h2 goes on taking the body up to the stream's window while the request waits; it resets a stream that
+            // sends more than its content-length, so a known length bounds it.
+            if line.is_none() || !may_wait(&parts, arriving(&body)) {
+                let told = Refused::of(conn.h2.clone());
+                return Answer::Refused(Some(overloaded(router, &parts, line, place)), told);
+            }
+            line
+        }
+    };
+    Answer::Coming(Box::pin(serve_in_turn(connection.clone(), parts, body, place, line)))
 }
 
-/// Serves a request of an HTTP/2 connection.
-pub async fn handle_h2(router: &Arc<Router>, conn: &ConnInfo, entered: Entered) -> Result<Response<RespBody>, NoRoom> {
-    let Entered { request, mut place, line } = entered;
-    let (parts, body) = match request {
-        Ok(request) => request.into_parts(),
-        Err(refused) => return refused,
-    };
+/// Serves a request of an HTTP/2 connection that has its place, or one in the line (`line`) until it has.
+async fn serve_in_turn(
+    connection: Arc<(Arc<Router>, ConnInfo)>,
+    parts: http::request::Parts,
+    body: Incoming,
+    mut place: Place,
+    line: Option<Slot>,
+) -> Answered {
+    let (router, conn) = &*connection;
     if let Some(line) = line {
         match in_turn(router, line.source(), REQUEST_HEAD_COST).await {
             Some(slot) => place.keep(slot),
@@ -152,12 +174,7 @@ pub async fn handle_h2(router: &Arc<Router>, conn: &ConnInfo, entered: Entered) 
 }
 
 /// The answer to an HTTP/2 request that found no place. It has the one of the line, as h2 keeps it too.
-fn overloaded(
-    router: &Router,
-    parts: &http::request::Parts,
-    line: Option<Slot>,
-    mut place: Place,
-) -> Result<Response<RespBody>, NoRoom> {
+fn overloaded(router: &Router, parts: &http::request::Parts, line: Option<Slot>, mut place: Place) -> Answered {
     let snapshot = router.routes.snapshot();
     let route = headers::request_host(parts).and_then(|host| snapshot.hosts.get(host.name.as_str()));
     match route.and_then(|route| route.route(parts.uri.path()).0) {
@@ -1178,7 +1195,9 @@ mod future_sizes {
     #[test]
     fn the_futures_of_a_request() {
         let handle = size3::<&'static Arc<Router>, &'static ConnInfo, Request<Incoming>, _>(super::handle);
-        let handle_h2 = size3::<&'static Arc<Router>, &'static ConnInfo, Entered, _>(super::handle_h2);
+        let handle_h2 = size5::<Arc<(Arc<Router>, ConnInfo)>, http::request::Parts, Incoming, Place, Option<Slot>, _>(
+            serve_in_turn,
+        );
         let forward = size9::<
             &'static Arc<Router>,
             Arc<Service>,
@@ -1198,6 +1217,8 @@ mod future_sizes {
             handle <= 4608 && handle_h2 <= 5120 && forward <= 3840 && send <= 2048,
             "futures: {handle}, over HTTP/2 {handle_h2}, {forward}, {send} bytes"
         );
+        // What is a task over HTTP/2, however many of them were refused.
+        assert!(std::mem::size_of::<Answer>() <= 192, "{} bytes", std::mem::size_of::<Answer>());
         // hyper's channel to an upstream keeps 32 slots of a request for the connection's life
         // (296 bytes with the body inline).
         let slot = std::mem::size_of::<Request<Box<UpBody>>>();

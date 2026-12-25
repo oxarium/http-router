@@ -138,10 +138,10 @@ pub const TLS_BUFFER_CALM: usize = 64 << 10;
 /// ([`request_body_cost`]).
 pub const REQUEST_HEAD_COST: usize = 26 << 10;
 /// Fields of a head that [`REQUEST_HEAD_COST`] has room for, and what each more costs. A list of fields is bounded by
-/// its length (over HTTP/2 32 bytes more for each), and the map that it is read into takes 104 bytes a field, with an
-/// allocation for a name of its own.
+/// its length (over HTTP/2 32 bytes more for each), and the map that it is read into takes 104 bytes a field, up to
+/// twice that when it has just grown, and an allocation for a name of its own.
 pub const HEAD_FIELDS: usize = 64;
-pub const FIELD_COST: usize = 128;
+pub const FIELD_COST: usize = 192;
 /// A request over its address's share waits in line for it, at most this long, then `503`
 /// (crate::proxy); only one whose head is at most [`LINE_PLACE`] waits, counted at that much.
 pub const LINE_WAIT: Duration = Duration::from_secs(2);
