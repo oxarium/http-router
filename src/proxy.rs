@@ -461,21 +461,25 @@ fn arriving(h2: bool, body: &Incoming) -> Option<u64> {
     if !h2 || body.is_end_stream() { Some(0) } else { body.size_hint().exact() }
 }
 
-/// The parts of the upstream request that are the same for every attempt.
-struct UpstreamHead {
+/// What the upstream request of every attempt is made from. Each makes its headers anew: few requests need a second
+/// attempt, and all would pay for a copy kept for it.
+struct UpstreamHead<'a> {
     method: Method,
     uri: Uri,
+    /// As the client sent them.
     headers: http::HeaderMap,
+    forwarding: &'a Forwarding<'a>,
+    websocket: bool,
 }
 
-impl UpstreamHead {
+impl UpstreamHead<'_> {
     /// The body is boxed: hyper's channel to the upstream keeps 32 slots the size of a request
     /// for the connection's life (crate::config::REQUEST_HEAD_COST).
     fn request(&self, body: UpBody) -> Request<Box<UpBody>> {
         let mut request = Request::new(Box::new(body));
         *request.method_mut() = self.method.clone();
         *request.uri_mut() = self.uri.clone();
-        *request.headers_mut() = self.headers.clone();
+        *request.headers_mut() = headers::upstream_headers(&self.headers, self.forwarding, self.websocket);
         request
     }
 }
@@ -574,12 +578,9 @@ async fn forward(
     let mut body = Some(body);
     // Only requests that are safe to send twice are retried.
     let retryable = !has_body && (parts.method == Method::GET || parts.method == Method::HEAD);
-    let head = UpstreamHead {
-        method: parts.method.clone(),
-        uri: parts.uri.path_and_query().map_or(Uri::from_static("/"), |p| Uri::from(p.clone())),
-        headers: headers::upstream_headers(&parts.headers, forwarding, websocket),
-    };
-    drop(parts);
+    let http::request::Parts { method, uri, headers, .. } = parts;
+    let uri = uri.path_and_query().map_or(Uri::from_static("/"), |p| Uri::from(p.clone()));
+    let head = UpstreamHead { method, uri, headers, forwarding, websocket };
 
     let mut attempts = Attempts::default();
     let mut hold: Option<Hold> = None;
