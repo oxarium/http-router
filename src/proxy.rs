@@ -363,11 +363,12 @@ fn choose<'a>(service: &'a Service, attempts: &Attempts, spread: bool, wake_cach
 
     // 1. Round robin over the running replicas that have not failed.
     if attempts.asleep.is_empty() && attempts.failed.is_empty() || spread {
-        let fresh: Vec<&Upstream> =
-            running().filter(|u| !listed(&attempts.failed, u) && !listed(&attempts.asleep, u)).collect();
-        if !fresh.is_empty() {
-            let turn = service.state.cursor.fetch_add(1, Ordering::Relaxed);
-            let upstream = fresh[turn % fresh.len()];
+        let fresh = || running().filter(|u| !listed(&attempts.failed, u) && !listed(&attempts.asleep, u));
+        let turn = match fresh().count() {
+            0 | 1 => 0,
+            many => service.state.cursor.fetch_add(1, Ordering::Relaxed) % many,
+        };
+        if let Some(upstream) = fresh().nth(turn) {
             return Choice::Send(upstream.addr, upstream);
         }
     }
@@ -597,9 +598,8 @@ async fn forward(
         // ---- pick an upstream, waking or holding if there is none ----------
         let spread = retryable || attempts.nothing_sent();
         let (addr, upstream) = match choose(&service, &attempts, spread, config.wake_cache) {
-            Choice::Send(addr, upstream) => (addr, upstream.clone()),
+            Choice::Send(addr, upstream) => (addr, upstream),
             Choice::Wake(upstream) => {
-                let upstream = upstream.clone();
                 if hold.is_none() {
                     match Hold::begin(&state, config.max_held) {
                         Some(h) => hold = Some(h),
@@ -607,7 +607,7 @@ async fn forward(
                     }
                 }
                 let deadline = started + config.wake_hold;
-                match tokio::time::timeout_at(deadline, router.waker.wake(&upstream)).await {
+                match tokio::time::timeout_at(deadline, router.waker.wake(upstream)).await {
                     Err(_) if not_wakeable => return refuse(Reason::NoUpstream),
                     Err(_) => return refuse(Reason::WakingTimeout),
                     Ok((WakeOutcome::Ready { addr, woke }, leader)) => {
@@ -636,7 +636,7 @@ async fn forward(
                         continue;
                     }
                     Ok((WakeOutcome::Failed(_), _)) => {
-                        if listed(&attempts.asleep, &upstream) {
+                        if listed(&attempts.asleep, upstream) {
                             // The routes call it running and neither it nor
                             // its agent answers: the node is gone, not asleep.
                             attempts.failed.push(upstream.instance_id.clone());
@@ -721,8 +721,8 @@ async fn forward(
                     // may have been put to sleep after the routes were
                     // written: ask its agent before giving up on it.
                     let may_sleep = upstream.wake.is_some()
-                        && !listed(&attempts.woken, &upstream)
-                        && !listed(&attempts.asleep, &upstream);
+                        && !listed(&attempts.woken, upstream)
+                        && !listed(&attempts.asleep, upstream);
                     if may_sleep {
                         attempts.asleep.push(upstream.instance_id.clone());
                         if retryable {
