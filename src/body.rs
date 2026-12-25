@@ -263,20 +263,16 @@ pub struct Track {
 }
 
 impl Track {
-    /// Counts the request against the service's concurrency.
-    pub fn start(state: Arc<ServiceState>) -> Self {
+    /// Counts the request against the service's concurrency, and keeps its place among those in flight until the
+    /// last body byte.
+    pub fn start(state: Arc<ServiceState>, request: Slot) -> Self {
         state.in_flight.fetch_add(1, Ordering::AcqRel);
-        Self { state, bytes_out: 0, request: None }
+        Self { state, bytes_out: 0, request: Some(request) }
     }
 
     /// The address the request is counted for.
     pub fn source(&self) -> Option<Source> {
         self.request.as_ref().and_then(Slot::source)
-    }
-
-    /// Keeps the request counted among those in flight until the last body byte.
-    pub fn hold(&mut self, request: Slot) {
-        self.request = Some(request);
     }
 
     /// An upgraded connection (a WebSocket) is a connection now, no longer a request in flight:

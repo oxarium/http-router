@@ -180,28 +180,22 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
     };
     let forwarding =
         Forwarding { peer, trusted, proto, host: &host.raw, request_id: &request_id, prefix: prefix.as_ref() };
-    let method = parts.method.clone();
-    let response = forward(
-        router,
-        service.clone(),
-        parts,
-        body,
-        &forwarding,
-        cookie_domain.as_deref(),
-        started,
-        request,
-        conn.h2.clone(),
-    )
-    .await;
-    tracing::debug!(
-        service = %service.id,
-        host = %host_for_log(&host),
-        %method,
-        status = response.status().as_u16(),
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        request_id = request_id.to_str().unwrap_or("-"),
-        "request"
-    );
+    // What the log line needs, only if there is one: all threads write to the count of a service.
+    let logged = tracing::enabled!(tracing::Level::DEBUG).then(|| (service.clone(), parts.method.clone()));
+    let response =
+        forward(router, service, parts, body, &forwarding, cookie_domain.as_deref(), started, request, conn.h2.clone())
+            .await;
+    if let Some((service, method)) = logged {
+        tracing::debug!(
+            service = %service.id,
+            host = %host_for_log(&host),
+            %method,
+            status = response.status().as_u16(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            request_id = request_id.to_str().unwrap_or("-"),
+            "request"
+        );
+    }
     response
 }
 
@@ -536,15 +530,14 @@ async fn forward(
     h2: Option<Arc<crate::h2gate::H2Shared>>,
 ) -> Response<RespBody> {
     let config = &router.config;
-    let state = service.state.clone();
+    let mut track = Track::start(service.state.clone(), request);
+    let state = track.state();
     let counters = &state.counters;
     counters.requests.fetch_add(1, Ordering::Relaxed);
     counters.bytes_in.fetch_add(
         headers::head_len(parts.method.as_str().len() + parts.uri.path().len() + 12, &parts.headers),
         Ordering::Relaxed,
     );
-    let mut track = Track::start(state.clone());
-    track.hold(request);
 
     // Every answer the router gives itself goes through here.
     let refuse = |reason: Reason| {
@@ -601,7 +594,7 @@ async fn forward(
             Choice::Send(addr, upstream) => (addr, upstream),
             Choice::Wake(upstream) => {
                 if hold.is_none() {
-                    match Hold::begin(&state, config.max_held) {
+                    match Hold::begin(state, config.max_held) {
                         Some(h) => hold = Some(h),
                         None => return shed(Reason::TooManyRequests),
                     }
@@ -657,7 +650,7 @@ async fn forward(
             }
             Choice::Hold => {
                 if hold.is_none() {
-                    match Hold::begin(&state, config.max_held) {
+                    match Hold::begin(state, config.max_held) {
                         Some(h) => hold = Some(h),
                         None => return shed(Reason::TooManyRequests),
                     }
@@ -680,7 +673,7 @@ async fn forward(
                 let deadline = started + config.refused_hold;
                 if !attempts.refused.is_empty() && attempts.nothing_sent() && Instant::now() < deadline {
                     if hold.is_none() {
-                        match Hold::begin(&state, config.max_held) {
+                        match Hold::begin(state, config.max_held) {
                             Some(h) => hold = Some(h),
                             None => return shed(Reason::TooManyRequests),
                         }
