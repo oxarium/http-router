@@ -248,6 +248,7 @@ pub const H2_HEADERS: u8 = 0x1;
 pub const H2_RST_STREAM: u8 = 0x3;
 pub const H2_SETTINGS: u8 = 0x4;
 pub const H2_WINDOW_UPDATE: u8 = 0x8;
+pub const H2_CONTINUATION: u8 = 0x9;
 pub const H2_END_STREAM: u8 = 0x1;
 pub const H2_ACK: u8 = 0x1;
 pub const H2_END_HEADERS: u8 = 0x4;

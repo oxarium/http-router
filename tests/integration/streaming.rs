@@ -17,8 +17,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::harness::{
-    H2_DATA, H2_END_STREAM, H2_HEADERS, H2_WINDOW_UPDATE, Stack, app_host, eventually, h2_await, h2_fill, h2_frame,
-    h2_request, rss_without_logs,
+    H2_CONTINUATION, H2_DATA, H2_END_STREAM, H2_HEADERS, H2_WINDOW_UPDATE, Stack, app_host, eventually, h2_await,
+    h2_fill, h2_frame, h2_request, rss_without_logs,
 };
 
 /// Generous: the tests run on shared, loaded machines.
@@ -493,6 +493,51 @@ async fn an_answer_that_is_not_taken_keeps_its_place() {
         eventually("the places to be given back", STEP, || async { used() == 0 }).await;
         drop(conn);
     }
+}
+
+/// A request's head counts while it comes, in however many frames, and as a request for each of its many fields.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_counts_while_it_comes_and_for_its_fields() {
+    let stack = Stack::start(&[]).await;
+    // An app that takes connections and never answers.
+    let app = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = app_host("holds");
+    stack
+        .update(|r| {
+            let addr = app.local_addr().unwrap();
+            r.service(ServiceSpec::new("holds", "env-a", "holds").upstream(UpstreamSpec::running("holds-1", addr)));
+            r.host(&host, "holds", Some("wild"));
+        })
+        .await;
+    let used = || stack.router.requests.used();
+    let mut conn = stack.h2_raw(&host, &[]).await;
+    let mut out = Vec::new();
+    // A field whose value is longer than what comes of it.
+    h2_frame(&mut out, H2_HEADERS, 0, 1, &[&[0, 1, b'x', 0x7f, 0xff, 0xff, 0x7f][..], &[b'v'; 16_000]].concat());
+    for _ in 0..4 {
+        h2_frame(&mut out, H2_CONTINUATION, 0, 1, &[b'v'; 16_000]);
+    }
+    conn.write_all(&out).await.unwrap();
+    eventually("a share for the head", STEP, || async { used() >= 64 << 10 }).await;
+    drop(conn);
+    eventually("the share to be given back", STEP, || async { used() == 0 }).await;
+
+    const FIELDS: usize = 900;
+    let mut conn = stack.h2_raw(&host, &[]).await;
+    let mut out = Vec::new();
+    h2_request(&mut out, 1, H2_END_STREAM, "GET", "/", &host);
+    let names = (0..FIELDS).map(|i| format!("x{i:03}"));
+    let fields: Vec<u8> = names.flat_map(|name| [&[0, 4][..], name.as_bytes(), &[0]].concat()).collect();
+    // They belong to the same head: its length, and that it does not end with the first frame.
+    let head = u32::from_be_bytes([0, out[0], out[1], out[2]]) as usize + fields.len();
+    out.extend_from_slice(&fields);
+    out[..3].copy_from_slice(&u32::try_from(head).unwrap().to_be_bytes()[1..]);
+    conn.write_all(&out).await.unwrap();
+    let least = oxarium_http_router::config::request_head_cost(FIELDS);
+    assert!(least > 4 * oxarium_http_router::config::REQUEST_HEAD_COST);
+    eventually("the request with its fields", STEP, || async { used() >= least }).await;
+    drop(conn);
+    eventually("its place to be given back", STEP, || async { used() == 0 }).await;
 }
 
 /// The host of an app that answers an upload once it has its head and never reads the rest; its connections stay open
