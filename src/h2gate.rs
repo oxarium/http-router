@@ -69,6 +69,12 @@ const SHORTEST: u64 = HEAD as u64 + 1;
 const PREFACE: usize = 24;
 /// What h2 keeps for each of the most streams that were open at once (measured with 100: 1.02 KiB).
 const TABLES: u64 = 1 << 10;
+/// How many requests h2 may read ahead of what it has handed over, with those that one more read brings
+/// ([`H2Gate::ahead`]).
+const AHEAD: u64 = 16;
+/// The longest trailers of a request on the wire. They are not forwarded, and h2 keeps them for as long as the app does
+/// not read the body; each byte may stand for a whole field of 100.
+const TRAILERS: usize = 256;
 
 /// What a connection's service and the pressure watcher share with its gate.
 #[derive(Default)]
@@ -86,8 +92,9 @@ pub struct H2Shared {
     left: Mutex<Vec<Slot>>,
     /// Streams that wait for the end of their answer on the wire.
     open: AtomicUsize,
-    /// Requests that the router is serving.
+    /// Requests that the router is serving, and how many h2 has handed over in all.
     served: AtomicUsize,
+    entered: AtomicU64,
     /// The places of requests that were served while h2 still has their answers ([`Place`]), and
     /// how many they are.
     places: Mutex<Vec<Arc<Slot>>>,
@@ -270,6 +277,7 @@ impl Place {
     pub fn of(h2: Option<Arc<H2Shared>>) -> Self {
         if let Some(h2) = &h2 {
             h2.served.fetch_add(1, Ordering::SeqCst);
+            h2.entered.fetch_add(1, Ordering::Relaxed);
             // Its stream was open before: until now it looked like one more answer that waits.
             if h2.kept.load(Ordering::Relaxed) > h2.answers() {
                 h2.keep_places(None);
@@ -331,10 +339,19 @@ pub struct Frames {
     payload: usize,
     left: usize,
     kind: Kind,
+    /// A header block that has begun and not ended: the payload of its frames, with that of the one that is coming.
+    block: usize,
+    /// The longest of the blocks that began no stream.
+    trailers: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    /// HEADERS or CONTINUATION; `last`: the block ends with it.
+    Block {
+        last: bool,
+        trailers: bool,
+    },
     /// `content`: what h2 keeps of it, its payload without the padding (0 for a stream that is
     /// not open); `padded`: the byte that says how long that is is still to come.
     Data {
@@ -351,7 +368,7 @@ enum Kind {
 impl Frames {
     /// After `skip` bytes that are not frames (the client's preface).
     pub fn new(skip: usize) -> Self {
-        Self { skip, head: [0; HEAD], have: 0, payload: 0, left: 0, kind: Kind::Other }
+        Self { skip, head: [0; HEAD], have: 0, payload: 0, left: 0, kind: Kind::Other, block: 0, trailers: 0 }
     }
 
     /// Bytes of a frame that has begun and not ended.
@@ -369,8 +386,21 @@ impl Frames {
         self.skip + self.left + HEAD - self.have
     }
 
+    /// A header block goes on: `payload` bytes more, and whether they are the last.
+    fn block(&mut self, flags: u8, trailers: bool) -> Kind {
+        self.block += self.payload;
+        if trailers {
+            self.trailers = self.trailers.max(self.block);
+        }
+        let last = flags & END_HEADERS != 0;
+        if last && self.payload == 0 {
+            self.block = 0;
+        }
+        Kind::Block { last, trailers }
+    }
+
     /// Counts what `bytes` carry; `on_head` gets each frame's type, flags and stream, and says
-    /// whether the stream is open.
+    /// whether the stream is open (for HEADERS: whether they open it).
     pub fn feed(&mut self, mut bytes: &[u8], on_head: &mut impl FnMut(u8, u8, u32) -> bool) -> Counted {
         let mut out = Counted::default();
         while !bytes.is_empty() {
@@ -381,6 +411,11 @@ impl Frames {
             } else if self.left > 0 {
                 let n = self.left.min(bytes.len());
                 match &mut self.kind {
+                    Kind::Block { last, .. } => {
+                        if *last && n == self.left {
+                            self.block = 0;
+                        }
+                    }
                     Kind::Data { content, padded } => {
                         out.data += n as u64;
                         if std::mem::take(padded) {
@@ -417,10 +452,16 @@ impl Frames {
                     self.left = self.payload;
                     let stream = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff;
                     let open = on_head(h[3], h[4], stream);
-                    self.kind = match h[3] {
-                        DATA if open => Kind::Data { content: self.payload, padded: h[4] & PADDED != 0 },
+                    let (kind, flags) = (h[3], h[4]);
+                    self.kind = match kind {
+                        DATA if open => Kind::Data { content: self.payload, padded: flags & PADDED != 0 },
                         DATA => Kind::Data { content: 0, padded: false },
                         0x8 if stream == 0 => Kind::ConnectionWindow { value: 0, have: 0 },
+                        HEADERS => {
+                            self.block = 0;
+                            self.block(flags, !open)
+                        }
+                        CONTINUATION => self.block(flags, matches!(self.kind, Kind::Block { trailers: true, .. })),
                         _ => Kind::Other,
                     };
                 }
@@ -433,7 +474,9 @@ impl Frames {
 const DATA: u8 = 0x0;
 const HEADERS: u8 = 0x1;
 const RST_STREAM: u8 = 0x3;
+const CONTINUATION: u8 = 0x9;
 const END_STREAM: u8 = 0x1;
+const END_HEADERS: u8 = 0x4;
 const PADDED: u8 = 0x8;
 
 /// The streams of a connection that are open, from the frames on the wire: opened by the
@@ -448,6 +491,8 @@ struct Streams {
     /// Those of them that wait for the end of their answer.
     waiting: usize,
     highest: u32,
+    /// How many were opened.
+    came: u64,
 }
 
 #[derive(Debug)]
@@ -460,14 +505,21 @@ struct Open {
 }
 
 impl Streams {
-    /// `false` for a DATA frame whose stream is not open: h2 throws it away.
+    /// `false` for a DATA frame whose stream is not open: h2 throws it away; and for HEADERS that open none (trailers).
     fn client_sent(&mut self, kind: u8, flags: u8, id: u32) -> bool {
         let end = flags & END_STREAM != 0;
         match kind {
             HEADERS if id > self.highest => {
                 self.highest = id;
+                self.came += 1;
                 self.waiting += 1;
                 self.open.push(Open { id, client_ended: end, router_ended: false, data: false });
+            }
+            HEADERS => {
+                if end {
+                    self.ended(id, true);
+                }
+                return false;
             }
             DATA => {
                 let Some(stream) = self.open.iter_mut().find(|s| s.id == id) else { return false };
@@ -476,7 +528,6 @@ impl Streams {
                     self.ended(id, true);
                 }
             }
-            HEADERS if end => self.ended(id, true),
             RST_STREAM => self.close(id),
             _ => {}
         }
@@ -640,6 +691,8 @@ pub struct H2Gate<S> {
     most: usize,
     /// How many wait for the end of their answer, as `shared` was told.
     told: usize,
+    /// How many requests h2 had handed over when the reading last waited for that ([`H2Gate::ahead`]).
+    waited_at: Option<u64>,
 }
 
 impl<S: AsyncRead> H2Gate<S> {
@@ -663,6 +716,7 @@ impl<S: AsyncRead> H2Gate<S> {
             most_open: 2 * max_streams as usize,
             most: 0,
             told: 0,
+            waited_at: None,
         }
     }
 }
@@ -698,9 +752,28 @@ impl<S> H2Gate<S> {
         }
     }
 
-    /// What the connection holds beyond [`FREE`] as of the last look, with the frame that is coming.
+    /// What the connection holds beyond [`FREE`] as of the last look, with the frame that is coming: of uploads, and of
+    /// a request's head that has not ended (h2 keeps it until then; afterwards the request has its place).
     fn needed(&self) -> u64 {
-        self.kept.bytes(self.reads.data_coming().into()).saturating_sub(FREE)
+        (self.kept.bytes(self.reads.data_coming().into()) + self.reads.block as u64).saturating_sub(FREE)
+    }
+
+    /// Whether h2 is to hand over requests before it reads on. It reads all that has come before it hands over the
+    /// first, and only then do they have their places (crate::proxy::enter): a hundred with many fields would be in
+    /// memory uncounted.
+    fn ahead(&mut self, cx: &Context<'_>) -> bool {
+        let entered = self.shared.entered.load(Ordering::Relaxed);
+        if self.streams.came < entered + AHEAD {
+            return false;
+        }
+        if self.waited_at.replace(entered) == Some(entered) {
+            // None since: h2 has refused them itself.
+            self.streams.came = entered;
+            self.waited_at = None;
+            return false;
+        }
+        cx.waker().wake_by_ref();
+        true
     }
 
     /// How much the next read may bring, so that the shares cover it whatever it is: the rest of
@@ -708,7 +781,7 @@ impl<S> H2Gate<S> {
     /// of one more (never nothing, which would be the end of the stream).
     fn may_read(&self) -> u64 {
         let coming = self.reads.data_coming().into();
-        let more = self.kept.room(FREE + self.taken).saturating_sub(coming);
+        let more = self.kept.room((FREE + self.taken).saturating_sub(self.reads.block as u64)).saturating_sub(coming);
         self.reads.next_head() as u64 + more * SHORTEST
     }
 
@@ -808,7 +881,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for H2Gate<S> {
         let (before, room) = (buf.filled().len(), buf.remaining());
         let end = buf.filled().as_ptr() as usize + before + room;
         this.kept.reads_into(end, (this.reads.unfinished() + room) as u64);
-        if !this.settle(cx) {
+        if this.ahead(cx) || !this.settle(cx) {
             return this.pending(cx);
         }
         this.inner.set_limit(this.may_read());
@@ -833,6 +906,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for H2Gate<S> {
         }
         if this.streams.open.len() > this.most_open {
             return Poll::Ready(Err(io::Error::other("more HTTP/2 streams open than allowed")));
+        }
+        if this.reads.trailers > TRAILERS {
+            return Poll::Ready(Err(io::Error::other("HTTP/2 trailers longer than allowed")));
         }
         if !read.is_empty() {
             this.shared.moved();
@@ -1189,7 +1265,7 @@ mod tests {
         let shared = Arc::new(H2Shared::default());
         let mut gate = H2Gate::new(server, shared.clone(), limit.clone(), None, 100);
         let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
-        bytes.extend(frame(HEADERS, 1, &[0; 20]));
+        bytes.extend(frame_with(HEADERS, END_HEADERS, 1, &[0; 20]));
         for _ in 0..2_000 {
             bytes.extend(frame(DATA, 1, &[7]));
         }
@@ -1223,7 +1299,7 @@ mod tests {
         let _all = limit.take(None, CHUNK as usize).unwrap();
         let mut gate = H2Gate::new(server, Arc::default(), limit.clone(), None, 100);
         let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
-        bytes.extend(frame(HEADERS, 1, &[0; 200]));
+        bytes.extend(frame_with(HEADERS, END_HEADERS, 1, &[0; 200]));
         client.write_all(&bytes).await.unwrap();
         let mut h2 = Keeps::new();
         h2.read(&mut gate).await;
@@ -1235,6 +1311,96 @@ mod tests {
         h2.read(&mut gate).await;
         assert_eq!(h2.data, 1);
         drop(client);
+    }
+
+    /// h2 keeps a request's head until its last frame has come: more than the free part of it waits for a share.
+    #[tokio::test]
+    async fn a_head_that_has_not_ended_counts() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let limit = Limit::new(4 * CHUNK as usize);
+        let all = limit.take(None, 4 * CHUNK as usize).unwrap();
+        let mut gate = H2Gate::new(server, Arc::default(), limit.clone(), None, 100);
+        let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        bytes.extend(frame(HEADERS, 1, &[0; 16 << 10]));
+        for _ in 0..4 {
+            bytes.extend(frame(CONTINUATION, 1, &[0; 16 << 10]));
+        }
+        let read = async |gate: &mut H2Gate<tokio::io::DuplexStream>| {
+            let (mut n, mut buf) = (0, vec![0u8; 8 << 10]);
+            while let Ok(Ok(more)) = tokio::time::timeout(Duration::from_millis(50), gate.read(&mut buf)).await {
+                n += more;
+            }
+            n
+        };
+        client.write_all(&bytes).await.unwrap();
+        assert_eq!(
+            read(&mut gate).await,
+            PREFACE + 2 * HEAD + (16 << 10),
+            "one frame is free, and the next one's head"
+        );
+        drop(all);
+        assert_eq!(read(&mut gate).await, 4 * (16 << 10) + 3 * HEAD);
+        assert_eq!(shares(&limit), 1, "80 KiB, 17 of them free");
+        client.write_all(&frame_with(CONTINUATION, END_HEADERS, 1, &[])).await.unwrap();
+        read(&mut gate).await;
+        assert_eq!(limit.used(), 0, "it is a request now");
+    }
+
+    /// Requests are handed over, and counted, before many more of them are read.
+    #[tokio::test]
+    async fn few_requests_are_read_ahead() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let shared = Arc::new(H2Shared::default());
+        let mut gate = H2Gate::new(server, shared.clone(), Limit::new(1 << 20), None, 100);
+        client.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+        for i in 0..60 {
+            client.write_all(&frame_with(HEADERS, END_HEADERS | END_STREAM, 2 * i + 1, &[0; 91])).await.unwrap();
+        }
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        // As h2 does: until nothing comes. How many requests came in all.
+        let mut read = |gate: &mut H2Gate<tokio::io::DuplexStream>| {
+            let mut buf = [0u8; 1000];
+            loop {
+                match Pin::new(&mut *gate).poll_read(&mut cx, &mut ReadBuf::new(&mut buf)) {
+                    Poll::Ready(read) => read.unwrap(),
+                    Poll::Pending => return u64::from(gate.streams.highest).div_ceil(2),
+                }
+            }
+        };
+        let first = read(&mut gate);
+        assert!((AHEAD..2 * AHEAD).contains(&first), "{first} at first");
+        let served: Vec<_> = (0..10).map(|_| Place::of(Some(shared.clone()))).collect();
+        let then = read(&mut gate);
+        assert!(then > first && then < 10 + 2 * AHEAD, "{then} when ten are handed over");
+        // The others h2 has refused itself, which nobody is told: it goes on.
+        assert_eq!((0..10).map(|_| read(&mut gate)).last(), Some(60));
+        drop(served);
+    }
+
+    #[tokio::test]
+    async fn long_trailers_end_the_connection() {
+        use tokio::io::AsyncWriteExt;
+        for (len, ends) in [(TRAILERS, false), (TRAILERS + 1, true)] {
+            let (mut client, server) = tokio::io::duplex(1 << 20);
+            let mut gate = H2Gate::new(server, Arc::default(), Limit::new(1 << 20), None, 100);
+            let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+            bytes.extend(frame_with(HEADERS, END_HEADERS, 1, &[0; 3000]));
+            bytes.extend(frame_with(HEADERS, END_STREAM, 1, &vec![0; len - 1]));
+            bytes.extend(frame_with(CONTINUATION, END_HEADERS, 1, &[0]));
+            client.write_all(&bytes).await.unwrap();
+            drop(client);
+            let mut buf = [0u8; 1000];
+            let ended = loop {
+                match gate.read(&mut buf).await {
+                    Ok(0) => break false,
+                    Ok(_) => {}
+                    Err(_) => break true,
+                }
+            };
+            assert_eq!(ended, ends, "{len} bytes");
+        }
     }
 
     #[test]
@@ -1446,7 +1612,8 @@ mod tests {
                     ended = Some(e);
                     break;
                 }
-                Poll::Pending => panic!("nothing to wait for"),
+                // For h2 to hand over what it has: none of them.
+                Poll::Pending => {}
             }
         }
         assert!(ended.is_some(), "201 streams open with 100 allowed end the connection");
