@@ -33,6 +33,10 @@
 //! kept by h2 until the client takes it. So a request has its place among those in flight until
 //! the end of its answer is on the wire ([`Place`]), not until the router is done with it.
 //!
+//! What h2 needed for the most streams that were open at once it keeps as long as the connection
+//! lives. That is in no budget, as a browser that has loaded a page rightly has it: while memory
+//! is over three quarters, connections with much of it are ended (crate::pressure).
+//!
 //! A gated connection does not get its own WINDOW_UPDATE frames read either, so its downloads
 //! may pause too: only while the budget is full, and only for a connection that is itself
 //! sending a body. An app that sends its answer while it reads the upload (an echo) can stand
@@ -62,6 +66,8 @@ const HEAD: usize = 9;
 const SHORTEST: u64 = HEAD as u64 + 1;
 /// What a client sends before its first frame.
 const PREFACE: usize = 24;
+/// What h2 keeps for each of the most streams that were open at once (measured with 100: 1.02 KiB).
+const TABLES: u64 = 1 << 10;
 
 /// What a connection's service and the pressure watcher share with its gate.
 #[derive(Default)]
@@ -85,6 +91,8 @@ pub struct H2Shared {
     /// how many they are.
     places: Mutex<Vec<Slot>>,
     kept: AtomicUsize,
+    /// What h2 keeps for the most streams that were open at once.
+    tables: AtomicU64,
     /// Bytes moved either way since the watcher last looked (a flag, not a clock: nothing on
     /// the path of a read or a write reads the time).
     moved: AtomicBool,
@@ -151,6 +159,22 @@ impl H2Shared {
         self.kept.store(places.len(), Ordering::Relaxed);
     }
 
+    /// What h2 keeps for the most streams that were open at once.
+    pub fn tables(&self) -> u64 {
+        self.tables.load(Ordering::Relaxed)
+    }
+
+    /// What the connection holds in all: its uploads, the answers that its client has not taken, the tables.
+    pub fn holds(&self) -> u64 {
+        let answers = self.kept.load(Ordering::Relaxed) * crate::config::REQUEST_HEAD_COST;
+        self.held() + answers as u64 + self.tables()
+    }
+
+    /// Whether no stream waits for its answer.
+    pub fn idle(&self) -> bool {
+        self.open.load(Ordering::Relaxed) == 0
+    }
+
     fn moved(&self) {
         if !self.moved.load(Ordering::Relaxed) {
             self.moved.store(true, Ordering::Relaxed);
@@ -176,13 +200,13 @@ impl H2Shared {
         self.wait.wake();
     }
 
-    fn ending(&self) -> bool {
+    pub fn ending(&self) -> bool {
         self.ending.load(Ordering::Acquire)
     }
 }
 
 fn ended() -> io::Error {
-    io::Error::other("ended: memory over, uploads held without moving")
+    io::Error::other("ended: memory over, and the connection holds much of it")
 }
 
 /// A request body on its way to an app. What h2 has for it counts as long as this lives, also when
@@ -591,6 +615,8 @@ pub struct H2Gate<S> {
     parked: Option<Waker>,
     /// More streams open than this ends the connection (see [`H2Gate::new`]).
     most_open: usize,
+    /// The most streams that were open at once.
+    most: usize,
     /// How many wait for the end of their answer, as `shared` was told.
     told: usize,
 }
@@ -614,6 +640,7 @@ impl<S: AsyncRead> H2Gate<S> {
             paused: false,
             parked: None,
             most_open: 2 * max_streams as usize,
+            most: 0,
             told: 0,
         }
     }
@@ -626,6 +653,7 @@ impl<S> Drop for H2Gate<S> {
         self.shared.waiting(0);
         lock(&self.shared.left).append(&mut self.slots);
         self.shared.held.store(0, Ordering::Release);
+        self.shared.tables.store(0, Ordering::Relaxed);
         lock(&self.shared.waker).take();
     }
 }
@@ -778,6 +806,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for H2Gate<S> {
             this.look();
         }
         this.tell();
+        if this.streams.open.len() > this.most {
+            this.most = this.streams.open.len();
+            this.shared.tables.store(this.most as u64 * TABLES, Ordering::Relaxed);
+        }
         if this.streams.open.len() > this.most_open {
             return Poll::Ready(Err(io::Error::other("more HTTP/2 streams open than allowed")));
         }
