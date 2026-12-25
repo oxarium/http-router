@@ -65,7 +65,7 @@ jobs:
           export UID_GID="$(id -u):$(id -g)"
           sudo apt-get update -q >/dev/null
           sudo apt-get install -y -q --no-install-recommends wrk nghttp2-client >/dev/null
-          echo "127.0.0.1 attack.apps.oxarium.test" | sudo tee -a /etc/hosts >/dev/null
+          echo "127.0.0.1 attack.apps.oxarium.test events.apps.oxarium.test" | sudo tee -a /etc/hosts >/dev/null
           lscpu | grep "Model name"
           status=0
           for round in 1 2 3 4; do
@@ -167,7 +167,7 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends wrk nghttp2-client linux-tools-common \
             "linux-tools-$(uname -r)" >/dev/null || sudo apt-get install -y -q linux-tools-azure >/dev/null
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          echo "127.0.0.1 attack.apps.oxarium.test" | sudo tee -a /etc/hosts >/dev/null
+          echo "127.0.0.1 attack.apps.oxarium.test events.apps.oxarium.test" | sudo tee -a /etc/hosts >/dev/null
           # perf cannot open a binary inside the container's file system: a copy of each, for --symfs.
           for side in base head; do
             id=$(docker create "oxarium-http-router:$side")
