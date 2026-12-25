@@ -137,6 +137,11 @@ pub const TLS_BUFFER_CALM: usize = 64 << 10;
 /// (crate::pieces), and with an HTTP/1.1 body also what of it may be sent before the app reads
 /// ([`request_body_cost`]).
 pub const REQUEST_HEAD_COST: usize = 26 << 10;
+/// Fields of a head that [`REQUEST_HEAD_COST`] has room for, and what each more costs. A list of fields is bounded by
+/// its length (over HTTP/2 32 bytes more for each), and the map that it is read into takes 104 bytes a field, with an
+/// allocation for a name of its own.
+pub const HEAD_FIELDS: usize = 64;
+pub const FIELD_COST: usize = 128;
 /// A request over its address's share waits in line for it, at most this long, then `503`
 /// (crate::proxy); only one whose head is at most [`LINE_PLACE`] waits, counted at that much.
 pub const LINE_WAIT: Duration = Duration::from_secs(2);
@@ -145,6 +150,11 @@ pub const LINE_PLACE: usize = 8 << 10;
 /// An HTTP/1.1 body of unknown length costs this (an HTTP/2 one is counted as it arrives,
 /// crate::h2gate).
 pub const REQUEST_BODY_COST: usize = 256 << 10;
+
+/// What a request costs whose head has `fields` fields, without its body.
+pub fn request_head_cost(fields: usize) -> usize {
+    REQUEST_HEAD_COST + fields.saturating_sub(HEAD_FIELDS) * FIELD_COST
+}
 
 /// What an HTTP/1.1 request's body costs: its length when it is known and smaller than
 /// [`REQUEST_BODY_COST`] (a `POST` of a form or of GraphQL is a few KiB), that otherwise.
