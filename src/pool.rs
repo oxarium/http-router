@@ -140,6 +140,10 @@ impl Drop for AppStream {
 /// client sockets: a small window slows uploads from far away.
 pub const APP_RECEIVE_BUFFER: u32 = 64 << 10;
 
+/// How long an app may leave unread what the router sent it: as long as a stream may be idle. The
+/// router keeps what it still has for the app meanwhile, also when the app has answered.
+const STANDS_STILL: Duration = Duration::from_secs(300);
+
 /// Connects to an app; while memory is tight with [`APP_RECEIVE_BUFFER`], set before `connect`
 /// so that the window scale fits it. In calm the kernel sizes it as it likes.
 async fn connect_app(addr: SocketAddr, tight: bool) -> io::Result<TcpStream> {
@@ -408,6 +412,9 @@ impl Pool {
     pub async fn connect(&self, addr: SocketAddr) -> io::Result<Conn> {
         let stream = reach(addr, self.pressure.tight(), self.connect_timeout).await?;
         let _ = stream.set_nodelay(true);
+        if let Err(error) = socket2::SockRef::from(&stream).set_tcp_user_timeout(Some(STANDS_STILL)) {
+            tracing::warn!(%error, "cannot set the TCP user timeout of an app");
+        }
         let end = Arc::new(AppEnd::default());
         let io = AppStream::new(stream, self.pressure.clone(), end.clone(), self.closer.clone());
         let (sender, conn) = http1::Builder::new()

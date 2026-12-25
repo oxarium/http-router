@@ -228,22 +228,22 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
         // What the client uploads is counted and bounded where it is read (crate::h2gate).
         let shared = Arc::new(H2Shared::default());
         router.register_gate(&shared);
-        let info = ConnInfo::new(peer, listener, Some(shared.clone()));
         let source = source_of(&router, peer);
-        let gate = H2Gate::new(tls, shared.clone(), router.requests.clone(), source, config.h2_max_streams);
+        let info = ConnInfo::new(peer, listener).with_h2(shared.clone(), source);
+        let gate = H2Gate::new(tls, shared, router.requests.clone(), source, config.h2_max_streams);
         let io = TokioIo::new(IdleStream::new(gate, config.idle_stream_timeout));
-        // Ended by the watcher (uploads held without moving while memory was over), the gate
-        // fails its reads and writes and hyper ends the connection.
+        // Ended by the watcher (while memory is over), the gate fails its reads and writes and
+        // hyper ends the connection.
         serve_h2(router.clone(), io, info).await;
     } else {
-        let info = ConnInfo::new(peer, listener, None);
+        let info = ConnInfo::new(peer, listener);
         let io = TokioIo::new(IdleStream::new(tls, config.idle_stream_timeout));
         serve_h1(&router, io, &info, Kind::Https).await;
     }
 }
 
 async fn plain_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAddr, kind: Kind) {
-    let info = ConnInfo::new(peer, Listener::Internal, None);
+    let info = ConnInfo::new(peer, Listener::Internal);
     let io = TokioIo::new(IdleStream::new(stream, router.config.idle_stream_timeout));
     serve_h1(&router, io, &info, kind).await;
 }
@@ -287,7 +287,7 @@ where
             let connection = connection.clone();
             async move {
                 let (router, info) = &*connection;
-                Ok::<_, Infallible>(proxy::handle(router, info, request).await)
+                proxy::handle_h2(router, info, request).await
             }
         })
     };
@@ -393,7 +393,7 @@ mod tests {
     async fn a_connection_hears_of_the_stop_whatever_its_first_poll_found() {
         let (stop, mut shutdown) = watch::channel(false);
         let begun = Arc::new(AtomicBool::new(false));
-        let info = ConnInfo::new("192.0.2.1:1".parse().unwrap(), Listener::Internal, None);
+        let info = ConnInfo::new("192.0.2.1:1".parse().unwrap(), Listener::Internal);
         info.note_request();
         let (many, mut taken) = tokio::sync::mpsc::unbounded_channel();
         (0..1_000).for_each(|n| many.send(n).unwrap());

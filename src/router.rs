@@ -125,7 +125,7 @@ impl Router {
         use crate::pressure::{Hysteresis, Level, STILL_FOR, Sources, TICK, wanted};
         let sources = Sources::discover();
         let mut hysteresis = Hysteresis::default();
-        let mut last_shed: Option<std::time::Instant> = None;
+        let mut last_look: Option<std::time::Instant> = None;
         loop {
             if self.connections.used() == 0 && hysteresis.level() == Level::Calm {
                 self.pressure.woken().await;
@@ -137,11 +137,14 @@ impl Router {
                 tracing::info!(level = level.as_str(), share = reading.ratio(), "memory pressure");
                 self.pressure.set(level);
             }
-            if level == Level::Over && last_shed.is_none_or(|t| t.elapsed() >= STILL_FOR) {
-                last_shed = Some(std::time::Instant::now());
-                let ended = self.shed(&reading);
+            if level == Level::Over {
+                let long_enough = last_look.is_none_or(|t| t.elapsed() >= STILL_FOR);
+                if long_enough {
+                    last_look = Some(std::time::Instant::now());
+                }
+                let ended = self.shed(&reading, long_enough);
                 if ended > 0 {
-                    tracing::warn!(connections = ended, "ended connections that held uploads without moving");
+                    tracing::warn!(connections = ended, "ended HTTP/2 connections that held much memory");
                 }
             }
         }
@@ -157,31 +160,44 @@ impl Router {
         gates.push(Arc::downgrade(gate));
     }
 
-    /// Ends the connections that held uploads without moving, the largest first, until what is
-    /// used would be under half (crate::pressure).
-    fn shed(&self, reading: &crate::pressure::Reading) -> usize {
-        use crate::pressure::{MIN_HOLD, TIGHT_AT};
-        let mut list: Vec<(u64, Arc<crate::h2gate::H2Shared>)> = {
+    /// Ends HTTP/2 connections that hold much memory, the largest first, until what is used would be
+    /// under half: those that wait for no answer, and once per [`crate::pressure::STILL_FOR`]
+    /// (`long_enough`) those that moved nothing since the last time. If it would still be over three
+    /// quarters, the others go for what h2 keeps of the streams that they had.
+    fn shed(&self, reading: &crate::pressure::Reading, long_enough: bool) -> usize {
+        use crate::pressure::{MIN_HOLD, OVER_AT, TIGHT_AT};
+        let gates: Vec<Arc<crate::h2gate::H2Shared>> = {
             let mut gates = self.gates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             gates.retain(|g| g.strong_count() > 0);
-            gates
-                .iter()
-                .filter_map(std::sync::Weak::upgrade)
-                .map(|g| (g.held(), g))
-                // Called at most once per STILL_FOR (run_pressure): still since the last pass.
-                .filter(|(held, g)| *held >= MIN_HOLD && g.still())
-                .collect()
+            gates.iter().filter_map(std::sync::Weak::upgrade).collect()
         };
-        list.sort_by_key(|(held, _)| std::cmp::Reverse(*held));
+        let (mut first, mut last) = (Vec::new(), Vec::new());
+        // What the connections that were told to end still hold.
         let mut freed = 0;
-        let mut ended = 0;
-        for (held, gate) in list {
-            if reading.ratio_without(freed) < TIGHT_AT {
-                break;
+        for gate in gates {
+            let hold = gate.holds();
+            if gate.ending() {
+                freed += hold;
+            } else if hold >= MIN_HOLD {
+                let still = long_enough && gate.still();
+                if still || gate.idle() {
+                    first.push((hold, gate));
+                } else if gate.tables() >= MIN_HOLD {
+                    last.push((hold, gate));
+                }
             }
-            gate.end();
-            freed += held;
-            ended += 1;
+        }
+        let mut ended = 0;
+        for (mut list, until) in [(first, TIGHT_AT), (last, OVER_AT)] {
+            list.sort_by_key(|(hold, _)| std::cmp::Reverse(*hold));
+            for (hold, gate) in list {
+                if reading.ratio_without(freed) < until {
+                    break;
+                }
+                gate.end();
+                freed += hold;
+                ended += 1;
+            }
         }
         ended
     }

@@ -16,7 +16,7 @@ use oxarium_http_router_testkit::client::{self, H1, H2, TlsOptions};
 use oxarium_http_router_testkit::fakecp::FakeCp;
 use oxarium_http_router_testkit::pki::{Leaf, TestPki};
 use oxarium_http_router_testkit::routes::{CertSpec, RoutesSpec, ServiceSpec, UpstreamSpec};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
@@ -214,19 +214,20 @@ impl Stack {
     /// An HTTP/2 connection to `host` with a `POST` open on stream 1 whose body is to be sent by
     /// hand ([`h2_frame`]), for frames that no client library sends.
     pub async fn h2_post(&self, host: &str) -> TlsStream<TcpStream> {
+        let mut stream = self.h2_raw(host, &[]).await;
+        let mut out = Vec::new();
+        h2_request(&mut out, 1, 0, "POST", "/up", host);
+        stream.write_all(&out).await.unwrap();
+        stream
+    }
+
+    /// An HTTP/2 connection to `host` on which the client has said its settings and nothing else.
+    pub async fn h2_raw(&self, host: &str, settings: &[(u16, u32)]) -> TlsStream<TcpStream> {
         let mut stream = client::tls_connect(self.https, host, &self.tls().h2()).await.expect("HTTP/2 connection");
         let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
-        h2_frame(&mut out, H2_SETTINGS, 0, 0, &[]);
-        let mut fields = Vec::new();
-        for (name, value) in [(":method", "POST"), (":scheme", "https"), (":path", "/up"), (":authority", host)] {
-            // HPACK: a literal field without indexing, with a new name (RFC 7541 6.2.2).
-            fields.push(0);
-            for text in [name, value] {
-                fields.push(u8::try_from(text.len()).unwrap());
-                fields.extend_from_slice(text.as_bytes());
-            }
-        }
-        h2_frame(&mut out, H2_HEADERS, H2_END_HEADERS, 1, &fields);
+        let settings: Vec<u8> =
+            settings.iter().flat_map(|(id, value)| [&id.to_be_bytes()[..], &value.to_be_bytes()].concat()).collect();
+        h2_frame(&mut out, H2_SETTINGS, 0, 0, &settings);
         stream.write_all(&out).await.unwrap();
         stream
     }
@@ -245,6 +246,7 @@ impl Stack {
 pub const H2_DATA: u8 = 0x0;
 pub const H2_HEADERS: u8 = 0x1;
 pub const H2_SETTINGS: u8 = 0x4;
+pub const H2_WINDOW_UPDATE: u8 = 0x8;
 pub const H2_END_STREAM: u8 = 0x1;
 pub const H2_END_HEADERS: u8 = 0x4;
 
@@ -254,6 +256,36 @@ pub fn h2_frame(out: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, payload: &[
     out.extend_from_slice(&[kind, flags]);
     out.extend_from_slice(&stream.to_be_bytes());
     out.extend_from_slice(payload);
+}
+
+/// Appends the head of a request without header fields of its own to `out`.
+pub fn h2_request(out: &mut Vec<u8>, stream: u32, flags: u8, method: &str, path: &str, authority: &str) {
+    let mut fields = Vec::new();
+    for (name, value) in [(":method", method), (":scheme", "https"), (":path", path), (":authority", authority)] {
+        // HPACK: a literal field without indexing, with a new name (RFC 7541 6.2.2).
+        fields.push(0);
+        for text in [name, value] {
+            fields.push(u8::try_from(text.len()).unwrap());
+            fields.extend_from_slice(text.as_bytes());
+        }
+    }
+    h2_frame(out, H2_HEADERS, flags | H2_END_HEADERS, stream, &fields);
+}
+
+/// Reads until `count` frames of `kind` have come.
+pub async fn h2_await(stream: &mut TlsStream<TcpStream>, kind: u8, count: usize) {
+    let (mut seen, mut frames) = (Vec::new(), 0);
+    while frames < count {
+        assert!(stream.read_buf(&mut seen).await.unwrap() > 0, "the connection ended after {frames} frames");
+        while seen.len() >= 9 {
+            let end = 9 + usize::try_from(u32::from_be_bytes([0, seen[0], seen[1], seen[2]])).unwrap();
+            if seen.len() < end {
+                break;
+            }
+            frames += usize::from(seen[3] == kind);
+            seen.drain(..end);
+        }
+    }
 }
 
 pub fn app_host(label: &str) -> String {

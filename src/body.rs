@@ -16,6 +16,7 @@ use hyper::body::Incoming;
 use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
 
+use crate::h2gate::{H2Shared, Place, Reader};
 use crate::limits::{Slot, Source};
 use crate::pieces::Shares;
 use crate::pool::Conn;
@@ -134,8 +135,9 @@ pub struct UpBody {
     state: Option<Arc<ServiceState>>,
     counted: u64,
     idle: IdleTimer,
-    /// The HTTP/2 connection's gate, told what was taken out of it (crate::h2gate).
-    h2: Option<Arc<crate::h2gate::H2Shared>>,
+    /// Tells the HTTP/2 connection's gate what was taken out of it (crate::h2gate). After `inner`, so that it is
+    /// dropped after it.
+    h2: Option<Reader>,
 }
 
 impl UpBody {
@@ -160,7 +162,7 @@ impl UpBody {
         limit: u64,
         state: Arc<ServiceState>,
         idle: Duration,
-        h2: Option<Arc<crate::h2gate::H2Shared>>,
+        h2: Option<Arc<H2Shared>>,
     ) -> (Self, Arc<ReqProgress>) {
         let progress = Arc::new(ReqProgress::default());
         let body = Self {
@@ -170,7 +172,7 @@ impl UpBody {
             state: Some(state),
             counted: 0,
             idle: IdleTimer::new(idle),
-            h2,
+            h2: h2.map(Reader::new),
         };
         (body, progress)
     }
@@ -221,7 +223,7 @@ impl Body for UpBody {
                     let Ok(data) = frame.into_data() else { continue };
                     // Counted as delivered once the app's connection has written it.
                     let data = match &this.h2 {
-                        Some(h2) => crate::h2gate::until_written(data, h2.clone()),
+                        Some(h2) => h2.until_written(data),
                         None => data,
                     };
                     let len = data.len() as u64;
@@ -258,28 +260,28 @@ impl Body for UpBody {
 pub struct Track {
     state: Arc<ServiceState>,
     bytes_out: u64,
-    /// The request's place among those in flight (crate::limits).
-    request: Option<Slot>,
+    /// The request's place among those in flight.
+    request: Place,
 }
 
 impl Track {
     /// Counts the request against the service's concurrency, and keeps its place among those in flight until the
     /// last body byte.
-    pub fn start(state: Arc<ServiceState>, request: Slot) -> Self {
+    pub fn start(state: Arc<ServiceState>, request: Place) -> Self {
         state.in_flight.fetch_add(1, Ordering::AcqRel);
-        Self { state, bytes_out: 0, request: Some(request) }
+        Self { state, bytes_out: 0, request }
     }
 
     /// The address the request is counted for.
     pub fn source(&self) -> Option<Source> {
-        self.request.as_ref().and_then(Slot::source)
+        self.request.source()
     }
 
     /// An upgraded connection (a WebSocket) is a connection now, no longer a request in flight:
     /// its share goes over to the tunnel, shrunk to what a tunnel can hold (crate::relay), for
     /// as long as the tunnel lives.
     pub fn release_request(&mut self) -> Option<Slot> {
-        let mut slot = self.request.take()?;
+        let mut slot = self.request.release()?;
         slot.shrink(crate::relay::TUNNEL_COST);
         Some(slot)
     }
