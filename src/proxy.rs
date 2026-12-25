@@ -26,7 +26,7 @@ use crate::pages::{self, Reason};
 use crate::pool::Conn;
 use crate::relay;
 use crate::router::Router;
-use crate::routes::{Service, ServiceStatus, Upstream, UpstreamState};
+use crate::routes::{RouteStore, Service, ServiceStatus, Upstream, UpstreamState};
 use crate::stats::ServiceState;
 use crate::wake::WakeOutcome;
 
@@ -403,9 +403,24 @@ fn choose<'a>(service: &'a Service, attempts: &Attempts, spread: bool, wake_cach
     Choice::None
 }
 
-/// Resolves when new routes arrive, or returns `false` at `deadline`.
-async fn routes_changed(rx: &mut tokio::sync::watch::Receiver<u64>, deadline: Instant) -> bool {
-    matches!(tokio::time::timeout_at(deadline, rx.changed()).await, Ok(Ok(())))
+/// New routes, for a request that waits for them. It subscribes at its first wait, as few requests ever wait and
+/// all threads write to the count of the subscribers.
+#[derive(Default)]
+struct NewRoutes(Option<tokio::sync::watch::Receiver<u64>>);
+
+impl NewRoutes {
+    /// Resolves when routes have arrived since `service` was looked up, or returns `false` at `deadline`.
+    async fn arrive(&mut self, routes: &RouteStore, service: &Arc<Service>, deadline: Instant) -> bool {
+        if self.0.is_none() {
+            self.0 = Some(routes.subscribe());
+            // They may have arrived before the subscription.
+            if !routes.snapshot().services.get(&service.id).is_some_and(|now| Arc::ptr_eq(now, service)) {
+                return true;
+            }
+        }
+        let Some(changed) = &mut self.0 else { return false };
+        matches!(tokio::time::timeout_at(deadline, changed.changed()).await, Ok(Ok(())))
+    }
 }
 
 enum SendError {
@@ -575,7 +590,7 @@ async fn forward(
     let mut unsent = None;
     // The agent's last answer was `404`/`409`: the routes are stale.
     let mut not_wakeable = false;
-    let mut routes = router.routes.subscribe();
+    let mut new_routes = NewRoutes::default();
 
     loop {
         // ---- pick an upstream, waking or holding if there is none ----------
@@ -608,7 +623,8 @@ async fn forward(
                         not_wakeable = true;
                         let pause = wake_retry_pause(wake_tries);
                         wake_tries += 1;
-                        if routes_changed(&mut routes, deadline.min(Instant::now() + pause)).await {
+                        let until = deadline.min(Instant::now() + pause);
+                        if new_routes.arrive(&router.routes, &service, until).await {
                             match router.routes.snapshot().services.get(&service.id) {
                                 Some(s) => service = s.clone(),
                                 None => return refuse(Reason::NoUpstream),
@@ -645,7 +661,7 @@ async fn forward(
                         None => return shed(Reason::TooManyRequests),
                     }
                 }
-                if !routes_changed(&mut routes, started + config.release_hold).await {
+                if !new_routes.arrive(&router.routes, &service, started + config.release_hold).await {
                     return refuse(Reason::NoUpstream);
                 }
                 match router.routes.snapshot().services.get(&service.id) {
@@ -670,7 +686,8 @@ async fn forward(
                     }
                     let pause = refused_pause(refused_tries);
                     refused_tries += 1;
-                    if routes_changed(&mut routes, deadline.min(Instant::now() + pause)).await {
+                    let until = deadline.min(Instant::now() + pause);
+                    if new_routes.arrive(&router.routes, &service, until).await {
                         match router.routes.snapshot().services.get(&service.id) {
                             Some(s) => service = s.clone(),
                             None => return refuse(Reason::NoUpstream),
@@ -958,6 +975,39 @@ mod tests {
         assert!(!a.nothing_sent(), "a failure after sending");
         a.refused.push("x".into());
         assert!(a.nothing_sent(), "refused: nothing sent");
+    }
+
+    /// Routes that arrive between the look-up of a service and the first wait are not waited for.
+    #[tokio::test(start_paused = true)]
+    async fn new_routes_are_heard_of_whenever_they_arrive() {
+        let routes = RouteStore::new();
+        let registry = ServiceRegistry::default();
+        let install = |generation: u64, services: serde_json::Value| {
+            let json = serde_json::json!({ "generation": generation, "services": services }).to_string();
+            let before = routes.snapshot();
+            routes.replace(parse_snapshot(json.as_bytes(), &before, &registry).unwrap().0);
+        };
+        let web = |last: u8| {
+            serde_json::json!([{ "id": "s", "environment_id": "e", "name": "web", "status": "releasing", "port": 80,
+                                 "upstreams": [up("a", last, "running")] }])
+        };
+        let soon = || Instant::now() + Duration::from_secs(1);
+        install(1, web(1));
+        let service = routes.snapshot().services["s"].clone();
+
+        let mut waits = NewRoutes::default();
+        assert!(!waits.arrive(&routes, &service, soon()).await, "nothing new");
+        install(2, web(2));
+        assert!(waits.arrive(&routes, &service, soon()).await, "after the first wait");
+        assert!(!waits.arrive(&routes, &service, soon()).await, "heard of once");
+
+        // Before the first wait: another one, and none any more.
+        assert!(NewRoutes::default().arrive(&routes, &service, soon()).await);
+        let service = routes.snapshot().services["s"].clone();
+        install(3, serde_json::json!([]));
+        let started = Instant::now();
+        assert!(NewRoutes::default().arrive(&routes, &service, soon()).await);
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[test]
