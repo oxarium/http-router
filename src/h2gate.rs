@@ -6,19 +6,25 @@
 //! one layer below, where hyper cannot be asked but can be made to wait: between the TLS stream
 //! and hyper, [`H2Gate`] follows the frames in the plaintext both ways.
 //!
-//! * The payload of every DATA frame the client sends is *received*, and taken from the budget
-//!   of what requests hold (crate::limits, by the client's address) beyond [`FREE`] a
-//!   connection: with no share left, the next `poll_read` answers `Pending` and is woken when a
-//!   share is free or when the router has taken bytes out of the connection. What the router
-//!   does not read stays with the client.
-//! * It is given back when the app's connection has written it and dropped it (*delivered*,
-//!   [`until_written`]; hyper keeps up to 16 pieces queued for an upstream, which stay counted).
+//! * What h2 keeps of a DATA frame until somebody takes it is the whole buffer that the frame was
+//!   read into (8 KiB, or a longer frame's length; frames that came into the same one share it)
+//!   and a line in a list, whatever the frame's own length. [`Kept`] counts the frames and those
+//!   buffers, and what they can come to is taken from the budget of what requests hold
+//!   (crate::limits, by the client's address) beyond [`FREE`] a connection. It is taken before
+//!   it is read: a read brings no more frames than there is room for, and with no share left for
+//!   the frame that has begun, the next `poll_read` answers `Pending` and is woken when a share
+//!   is free or when the router has let go of a frame. What the router does not read stays with
+//!   the client.
+//! * A frame is given back when the app's connection has written it and dropped it
+//!   ([`until_written`]; hyper keeps up to 16 pieces queued for an upstream, which stay counted).
+//!   The list stays as long as it ever was, so that part is given back with the connection.
 //! * What h2 throws away (a stream the client or the app ended early) is given back when the
-//!   connection has no stream open, followed on the wire (opened by the client's HEADERS with a
-//!   new id, closed when both sides have ended them or either has reset one): with none open, h2
-//!   holds nothing of the client's and everything is given back at once. A stream is on the wire
-//!   before its first DATA byte, so no data can be held while none is open; a connection with a
-//!   second upload open stays counted too high until that one ends.
+//!   connection has no stream open that data came for, followed on the wire (opened by the
+//!   client's HEADERS with a new id, closed when both sides have ended them or either has reset
+//!   one), and h2 has handed over what it has (the reading paused): then it holds nothing of
+//!   the client's. A stream is on the wire before its first DATA byte, so no data can be held
+//!   while none is open; a connection with a second upload open stays counted too high until
+//!   that one ends.
 //!
 //! A gated connection does not get its own WINDOW_UPDATE frames read either, so its downloads
 //! may pause too: only while the budget is full, and only for a connection that is itself
@@ -33,22 +39,30 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take};
 
 use crate::limits::{Limit, Slot, Source, Waiting};
 
-/// What one connection may hold of uploads without a share: small forms never wait for anybody
-/// (inside the 40 KiB a connection costs, crate::config::CONNECTION_COST).
-pub const FREE: u64 = 16 << 10;
+/// What one connection may hold of uploads without a share: a frame of the largest size, with its
+/// buffer and its lines, so that small forms never wait for anybody.
+pub const FREE: u64 = 17 << 10;
 /// Shares are taken in pieces of this size.
 pub const CHUNK: u64 = 64 << 10;
+/// A frame's line in h2's list of what was not taken yet (the list never gets shorter).
+const LINE: u64 = 256;
+/// The head of a frame, and with it the shortest frame that h2 keeps: one byte of content.
+const HEAD: usize = 9;
+const SHORTEST: u64 = HEAD as u64 + 1;
 /// What a client sends before its first frame.
 const PREFACE: usize = 24;
 
 /// What a connection's service and the pressure watcher share with its gate.
 #[derive(Default)]
 pub struct H2Shared {
-    delivered: AtomicU64,
+    /// Pieces of request bodies (the content of one DATA frame each) that were taken out of h2,
+    /// and those of them that nobody holds any more.
+    out: AtomicU64,
+    let_go: AtomicU64,
     wait: Arc<Waiting>,
     /// The shares the gate holds now.
     held: AtomicU64,
@@ -63,10 +77,16 @@ pub struct H2Shared {
 }
 
 impl H2Shared {
-    /// `n` bytes of a request body were polled out of `Incoming`.
-    pub fn delivered(&self, n: usize) {
-        self.delivered.fetch_add(n as u64, Ordering::AcqRel);
+    /// A piece of a request body that was polled out of `Incoming` is dropped.
+    fn let_go(&self) {
+        self.let_go.fetch_add(1, Ordering::AcqRel);
         self.wait.wake();
+    }
+
+    /// A piece of a request body was polled out of `Incoming`, copied and dropped.
+    pub fn copied(&self) {
+        self.out.fetch_add(1, Ordering::AcqRel);
+        self.let_go();
     }
 
     fn moved(&self) {
@@ -111,6 +131,8 @@ fn ended() -> io::Error {
 pub struct Counted {
     /// Payload bytes of DATA frames (padding included).
     pub data: u64,
+    /// DATA frames that h2 keeps and that ended here: those with content, for an open stream.
+    pub frames: u64,
     /// The increments of WINDOW_UPDATE frames for the connection (stream 0).
     pub window: u64,
 }
@@ -119,28 +141,53 @@ pub struct Counted {
 #[derive(Debug)]
 pub struct Frames {
     skip: usize,
-    head: [u8; 9],
+    head: [u8; HEAD],
     have: usize,
-    /// Payload bytes of the current frame still to come.
+    /// Payload bytes of the current frame, and those still to come.
+    payload: usize,
     left: usize,
     kind: Kind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    Data,
-    ConnectionWindow { value: u32, have: u8 },
+    /// `content`: what h2 keeps of it, its payload without the padding (0 for a stream that is
+    /// not open); `padded`: the byte that says how long that is is still to come.
+    Data {
+        content: usize,
+        padded: bool,
+    },
+    ConnectionWindow {
+        value: u32,
+        have: u8,
+    },
     Other,
 }
 
 impl Frames {
     /// After `skip` bytes that are not frames (the client's preface).
     pub fn new(skip: usize) -> Self {
-        Self { skip, head: [0; 9], have: 0, left: 0, kind: Kind::Other }
+        Self { skip, head: [0; HEAD], have: 0, payload: 0, left: 0, kind: Kind::Other }
     }
 
-    /// Counts what `bytes` carry; `on_head` gets each frame's type, flags and stream.
-    pub fn feed(&mut self, mut bytes: &[u8], on_head: &mut impl FnMut(u8, u8, u32)) -> Counted {
+    /// Bytes of a frame that has begun and not ended.
+    fn unfinished(&self) -> usize {
+        if self.left > 0 { HEAD + self.payload - self.left } else { self.have }
+    }
+
+    /// Whether the frame that has begun is one that h2 will keep.
+    fn data_coming(&self) -> bool {
+        self.left > 0 && matches!(self.kind, Kind::Data { content, .. } if content > 0)
+    }
+
+    /// Bytes until the next frame's head is whole (in a frame: that of the frame after it).
+    fn next_head(&self) -> usize {
+        self.skip + self.left + HEAD - self.have
+    }
+
+    /// Counts what `bytes` carry; `on_head` gets each frame's type, flags and stream, and says
+    /// whether the stream is open.
+    pub fn feed(&mut self, mut bytes: &[u8], on_head: &mut impl FnMut(u8, u8, u32) -> bool) -> Counted {
         let mut out = Counted::default();
         while !bytes.is_empty() {
             if self.skip > 0 {
@@ -150,7 +197,15 @@ impl Frames {
             } else if self.left > 0 {
                 let n = self.left.min(bytes.len());
                 match &mut self.kind {
-                    Kind::Data => out.data += n as u64,
+                    Kind::Data { content, padded } => {
+                        out.data += n as u64;
+                        if std::mem::take(padded) {
+                            *content = content.saturating_sub(1 + usize::from(bytes[0]));
+                        }
+                        if n == self.left && *content > 0 {
+                            out.frames += 1;
+                        }
+                    }
                     Kind::ConnectionWindow { value, have } => {
                         for &b in &bytes[..n] {
                             if *have < 4 {
@@ -167,18 +222,20 @@ impl Frames {
                 self.left -= n;
                 bytes = &bytes[n..];
             } else {
-                let n = (9 - self.have).min(bytes.len());
+                let n = (HEAD - self.have).min(bytes.len());
                 self.head[self.have..self.have + n].copy_from_slice(&bytes[..n]);
                 self.have += n;
                 bytes = &bytes[n..];
-                if self.have == 9 {
+                if self.have == HEAD {
                     self.have = 0;
                     let h = &self.head;
-                    self.left = (usize::from(h[0]) << 16) | (usize::from(h[1]) << 8) | usize::from(h[2]);
+                    self.payload = (usize::from(h[0]) << 16) | (usize::from(h[1]) << 8) | usize::from(h[2]);
+                    self.left = self.payload;
                     let stream = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff;
-                    on_head(h[3], h[4], stream);
+                    let open = on_head(h[3], h[4], stream);
                     self.kind = match h[3] {
-                        0x0 => Kind::Data,
+                        DATA if open => Kind::Data { content: self.payload, padded: h[4] & PADDED != 0 },
+                        DATA => Kind::Data { content: 0, padded: false },
                         0x8 if stream == 0 => Kind::ConnectionWindow { value: 0, have: 0 },
                         _ => Kind::Other,
                     };
@@ -193,65 +250,166 @@ const DATA: u8 = 0x0;
 const HEADERS: u8 = 0x1;
 const RST_STREAM: u8 = 0x3;
 const END_STREAM: u8 = 0x1;
+const PADDED: u8 = 0x8;
 
 /// The streams of a connection that are open, from the frames on the wire: opened by the
 /// client's HEADERS with a new id, closed once both sides have sent END_STREAM or either has
 /// reset it. A stream is seen before its first DATA byte, and its data stays counted while the
 /// client may still send for it (an app that answered early may still read slowly). With none
-/// open h2 holds nothing of the client's, however late its WINDOW_UPDATE comes.
+/// open that data came for h2 holds nothing of the client's, however late its WINDOW_UPDATE comes.
 #[derive(Debug, Default)]
 struct Streams {
-    /// Id, the client's side ended, the router's side ended. At most the concurrent streams:
-    /// h2 resets one more at once.
-    open: Vec<(u32, bool, bool)>,
+    /// At most the concurrent streams: h2 resets one more at once.
+    open: Vec<Open>,
     highest: u32,
 }
 
+#[derive(Debug)]
+struct Open {
+    id: u32,
+    client_ended: bool,
+    router_ended: bool,
+    /// Whether a DATA frame came for it.
+    data: bool,
+}
+
 impl Streams {
-    fn client_sent(&mut self, kind: u8, flags: u8, id: u32) {
+    /// `false` for a DATA frame whose stream is not open: h2 throws it away.
+    fn client_sent(&mut self, kind: u8, flags: u8, id: u32) -> bool {
         let end = flags & END_STREAM != 0;
         match kind {
             HEADERS if id > self.highest => {
                 self.highest = id;
-                self.open.push((id, end, false));
+                self.open.push(Open { id, client_ended: end, router_ended: false, data: false });
             }
-            HEADERS | DATA if end => self.ended(id, true),
+            DATA => {
+                let Some(stream) = self.open.iter_mut().find(|s| s.id == id) else { return false };
+                stream.data = true;
+                if end {
+                    self.ended(id, true);
+                }
+            }
+            HEADERS if end => self.ended(id, true),
             RST_STREAM => self.close(id),
             _ => {}
         }
+        true
     }
 
-    fn router_sent(&mut self, kind: u8, flags: u8, id: u32) {
+    fn router_sent(&mut self, kind: u8, flags: u8, id: u32) -> bool {
         match kind {
             HEADERS | DATA if flags & END_STREAM != 0 => self.ended(id, false),
             RST_STREAM => self.close(id),
             _ => {}
         }
+        true
     }
 
     fn ended(&mut self, id: u32, client: bool) {
-        if let Some(i) = self.open.iter().position(|s| s.0 == id) {
+        if let Some(i) = self.open.iter().position(|s| s.id == id) {
             let s = &mut self.open[i];
             if client {
-                s.1 = true;
+                s.client_ended = true;
             } else {
-                s.2 = true;
+                s.router_ended = true;
             }
-            if s.1 && s.2 {
+            if s.client_ended && s.router_ended {
                 self.open.swap_remove(i);
             }
         }
     }
 
     fn close(&mut self, id: u32) {
-        if let Some(i) = self.open.iter().position(|s| s.0 == id) {
+        if let Some(i) = self.open.iter().position(|s| s.id == id) {
             self.open.swap_remove(i);
         }
     }
+
+    fn with_data(&self) -> bool {
+        self.open.iter().any(|s| s.data)
+    }
 }
 
-/// A piece of an upload that counts as delivered when it is dropped: once the app's connection
-/// has written it (hyper keeps up to 16 pieces queued for it), not when it left `Incoming`.
+/// What h2 keeps of a connection's uploads, from the DATA frames that came and the buffers it
+/// reads into. A frame keeps the buffer that it ended in until it is let go, together with the
+/// others that came into it. Which buffers are kept cannot be seen from here, so this is the most
+/// that it can be: all buffers since nothing was kept, or the largest of them for each frame.
+#[derive(Debug, Default)]
+struct Kept {
+    /// DATA frames that h2 was given to keep.
+    came: u64,
+    /// Those of them that it threw away.
+    gone: u64,
+    /// Those of them that were taken out of it, and those that nobody holds any more
+    /// ([`H2Shared`]), as they were at the last look.
+    out: u64,
+    let_go: u64,
+    /// The longest that h2's list of frames has been.
+    longest: u64,
+    /// The buffer that is being filled: where it ends, and its size.
+    end: usize,
+    size: u64,
+    /// Since nothing was kept: the size of the largest buffer, and of all together.
+    largest: u64,
+    all: u64,
+}
+
+impl Kept {
+    /// h2 reads into a buffer of `size` bytes that ends at `end`.
+    fn reads_into(&mut self, end: usize, size: u64) {
+        if end != self.end || size > self.size {
+            (self.end, self.size) = (end, size);
+            self.largest = self.largest.max(size);
+            self.all += size;
+            self.start_anew();
+        }
+    }
+
+    /// With nothing kept only the buffer that is being filled can be.
+    fn start_anew(&mut self) {
+        if self.held() == 0 {
+            (self.largest, self.all) = (self.size, self.size);
+        }
+    }
+
+    /// `out` frames were taken out of h2 until now and `let_go` of them dropped; `none_open`: it
+    /// has thrown away all others.
+    fn seen(&mut self, out: u64, let_go: u64, none_open: bool) {
+        (self.out, self.let_go) = (out, let_go);
+        let not_out = self.came.saturating_sub(out);
+        self.gone = if none_open { not_out } else { self.gone.min(not_out) };
+        self.longest = self.longest.max(self.listed());
+        self.start_anew();
+    }
+
+    /// Frames in h2's list.
+    fn listed(&self) -> u64 {
+        self.came.saturating_sub(self.gone + self.out)
+    }
+
+    /// Frames that somebody holds: h2, or a connection to an app that has not written them.
+    fn held(&self) -> u64 {
+        self.came.saturating_sub(self.gone + self.let_go)
+    }
+
+    /// The buffers that are kept once `more` frames have come into the one that is being filled.
+    fn buffers(&self, more: u64) -> u64 {
+        ((self.held() + more) * self.largest).min(self.all)
+    }
+
+    /// What is kept once `more` frames have come into the buffer that is being filled.
+    fn bytes(&self, more: u64) -> u64 {
+        self.buffers(more) + self.longest.max(self.listed() + more) * LINE
+    }
+
+    /// How many more frames may come into the buffer that is being filled until `bytes` are kept.
+    fn room(&self, bytes: u64) -> u64 {
+        if self.bytes(1) > bytes { 0 } else { (bytes - self.buffers(1)) / LINE - self.listed() }
+    }
+}
+
+/// A piece of an upload that counts as held until it is dropped: once the app's connection has
+/// written it (hyper keeps up to 16 pieces queued for it), not when it left `Incoming`.
 struct Held {
     data: Bytes,
     shared: Arc<H2Shared>,
@@ -265,68 +423,85 @@ impl AsRef<[u8]> for Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.shared.delivered(self.data.len());
+        self.shared.let_go();
     }
 }
 
-/// `data`, counted as delivered when it is dropped.
+/// `data`, a piece of a request body that was polled out of `Incoming`: counted as held until it
+/// is dropped.
 pub fn until_written(data: Bytes, shared: Arc<H2Shared>) -> Bytes {
     if data.is_empty() {
         return data;
     }
+    shared.out.fetch_add(1, Ordering::AcqRel);
     Bytes::from_owner(Held { data, shared })
 }
 
 /// A client's HTTP/2 stream with what it sends counted and bounded.
 pub struct H2Gate<S> {
-    inner: S,
+    /// Its limit is set before each read ([`H2Gate::may_read`]).
+    inner: Take<S>,
     reads: Frames,
     writes: Frames,
     streams: Streams,
-    /// What was received when no stream was open: given back, h2 holds none of it.
-    idle_mark: u64,
-    received: u64,
+    kept: Kept,
     shared: Arc<H2Shared>,
     limit: Arc<Limit>,
     source: Option<Source>,
     slots: Vec<Slot>,
     taken: u64,
+    /// The reading paused after the last bytes came: h2 has handed over what it has.
+    paused: bool,
     /// The waker last left in `H2Shared::end_waker` (it is taken only when the connection ends).
     end_parked: Option<std::task::Waker>,
     /// More streams open than this ends the connection (see [`H2Gate::new`]).
     most_open: usize,
 }
 
-impl<S> H2Gate<S> {
+impl<S: AsyncRead> H2Gate<S> {
     /// `max_streams`: the concurrent streams h2 allows. h2 resets the ones over it, but after
     /// our GOAWAY (a replacement's drain) it ignores new HEADERS without a reset, so their ids
     /// would stay in the list: more than twice `max_streams` open ends the connection.
     pub fn new(inner: S, shared: Arc<H2Shared>, limit: Arc<Limit>, source: Option<Source>, max_streams: u32) -> Self {
         Self {
-            inner,
+            inner: inner.take(0),
             reads: Frames::new(PREFACE),
             writes: Frames::new(0),
             streams: Streams::default(),
-            idle_mark: 0,
-            received: 0,
+            kept: Kept::default(),
             shared,
             limit,
             source,
             slots: Vec::new(),
             taken: 0,
+            paused: false,
             end_parked: None,
             most_open: 2 * max_streams as usize,
         }
     }
+}
 
-    /// What the connection holds beyond [`FREE`] now.
-    fn needed(&mut self) -> u64 {
-        if self.streams.open.is_empty() {
-            self.idle_mark = self.received;
-        }
-        let delivered = self.shared.delivered.load(Ordering::Acquire);
-        let given_back = delivered.max(self.idle_mark);
-        self.received.saturating_sub(given_back).saturating_sub(FREE)
+impl<S> H2Gate<S> {
+    /// Asks what was taken out of h2 and let go since.
+    fn look(&mut self) {
+        // In this order: what was let go had been taken out before.
+        let let_go = self.shared.let_go.load(Ordering::Acquire);
+        let out = self.shared.out.load(Ordering::Acquire);
+        self.kept.seen(out, let_go, self.paused && !self.streams.with_data());
+    }
+
+    /// What the connection holds beyond [`FREE`] as of the last look, with the frame that is coming.
+    fn needed(&self) -> u64 {
+        self.kept.bytes(self.reads.data_coming().into()).saturating_sub(FREE)
+    }
+
+    /// How much the next read may bring, so that the shares cover it whatever it is: the rest of
+    /// the frame that has begun, as many of the shortest frames as there is room for, and the head
+    /// of one more (never nothing, which would be the end of the stream).
+    fn may_read(&self) -> u64 {
+        let coming = self.reads.data_coming().into();
+        let more = self.kept.room(FREE + self.taken).saturating_sub(coming);
+        self.reads.next_head() as u64 + more * SHORTEST
     }
 
     /// Gives back the pieces beyond `needed`.
@@ -349,8 +524,8 @@ impl<S> H2Gate<S> {
     /// stream) goes back now, as the client may send nothing more that would wake the reading.
     fn wrote(&mut self) {
         if !self.slots.is_empty() {
-            let needed = self.needed();
-            self.give_back(needed);
+            self.look();
+            self.give_back(self.needed());
         }
         self.shared.moved();
     }
@@ -358,18 +533,14 @@ impl<S> H2Gate<S> {
     /// Gives back shares no longer needed; `false` if more is needed than can be had now (the
     /// task is woken when it may be).
     fn settle(&mut self, cx: &Context<'_>) -> bool {
-        // Nothing held and no more received than is free, whatever was delivered: nothing to
+        // No share taken and no more kept than is free, whatever was let go since: nothing to
         // take or give back (every request without a body).
-        if self.taken == 0 {
-            if self.streams.open.is_empty() {
-                self.idle_mark = self.received;
-            }
-            if self.received.saturating_sub(self.idle_mark) <= FREE {
-                return true;
-            }
+        if self.taken == 0 && self.needed() == 0 {
+            return true;
         }
         let before = self.taken;
         for _ in 0..2 {
+            self.look();
             let needed = self.needed();
             self.give_back(needed);
             // One piece at a time, so that what is no longer needed goes back piece by piece.
@@ -388,7 +559,7 @@ impl<S> H2Gate<S> {
                 }
                 return true;
             }
-            // Delivered meanwhile? The waker is in place now: look once more.
+            // Let go meanwhile? The waker is in place now: look once more.
         }
         if self.taken != before {
             self.shared.held.store(self.taken, Ordering::Release);
@@ -401,6 +572,14 @@ impl<S> H2Gate<S> {
     /// `Pending`, with the task's waker left for [`H2Shared::end`] (only a gate that holds
     /// shares can be ended; once per task), or the end if it came meanwhile.
     fn pending<T>(&mut self, cx: &Context<'_>) -> Poll<io::Result<T>> {
+        if !self.paused {
+            self.paused = true;
+            // Nobody will tell when h2 has thrown away the rest of a stream that is closed: look
+            // again once it has handed over what it has.
+            if self.kept.listed() > 0 && !self.streams.with_data() {
+                cx.waker().wake_by_ref();
+            }
+        }
         if self.taken > 0 && !self.end_parked.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
             let mut slot = self.shared.end_waker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = Some(cx.waker().clone());
@@ -418,17 +597,29 @@ impl<S: AsyncRead + Unpin> AsyncRead for H2Gate<S> {
         if this.shared.ending() {
             return Poll::Ready(Err(ended()));
         }
+        // h2 cuts whole frames out of its buffer before it reads on: what is in it is the frame
+        // that has begun, and the rest of it is room.
+        let (before, room) = (buf.filled().len(), buf.remaining());
+        let end = buf.filled().as_ptr() as usize + before + room;
+        this.kept.reads_into(end, (this.reads.unfinished() + room) as u64);
         if !this.settle(cx) {
             return this.pending(cx);
         }
-        let before = buf.filled().len();
+        this.inner.set_limit(this.may_read());
         let Poll::Ready(read) = Pin::new(&mut this.inner).poll_read(cx, buf) else {
             return this.pending(cx);
         };
         read?;
         let streams = &mut this.streams;
         let read = &buf.filled()[before..];
-        this.received += this.reads.feed(read, &mut |k, f, id| streams.client_sent(k, f, id)).data;
+        let frames = this.reads.feed(read, &mut |k, f, id| streams.client_sent(k, f, id)).frames;
+        if !read.is_empty() {
+            this.paused = false;
+        }
+        if frames > 0 {
+            this.kept.came += frames;
+            this.look();
+        }
         if this.streams.open.len() > this.most_open {
             return Poll::Ready(Err(io::Error::other("more HTTP/2 streams open than allowed")));
         }
@@ -439,13 +630,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for H2Gate<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for H2Gate<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for H2Gate<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = &mut *self;
         if this.shared.ending() {
             return Poll::Ready(Err(ended()));
         }
-        let Poll::Ready(n) = Pin::new(&mut this.inner).poll_write(cx, buf)? else {
+        let Poll::Ready(n) = Pin::new(this.inner.get_mut()).poll_write(cx, buf)? else {
             return this.pending(cx);
         };
         let streams = &mut this.streams;
@@ -465,7 +656,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2Gate<S> {
         if this.shared.ending() {
             return Poll::Ready(Err(ended()));
         }
-        let Poll::Ready(n) = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)? else {
+        let Poll::Ready(n) = Pin::new(this.inner.get_mut()).poll_write_vectored(cx, bufs)? else {
             return this.pending(cx);
         };
         let mut left = n;
@@ -485,7 +676,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2Gate<S> {
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
+        self.inner.get_ref().is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -493,14 +684,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2Gate<S> {
         if this.shared.ending() {
             return Poll::Ready(Err(ended()));
         }
-        match Pin::new(&mut this.inner).poll_flush(cx) {
+        match Pin::new(this.inner.get_mut()).poll_flush(cx) {
             Poll::Pending => this.pending(cx),
             ready => ready,
         }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        Pin::new(self.inner.get_mut()).poll_shutdown(cx)
     }
 }
 
@@ -508,13 +699,35 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2Gate<S> {
 mod tests {
     use super::*;
     use std::time::Duration;
+    use tokio::io::Empty;
 
     fn frame(kind: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+        frame_with(kind, 0, stream, payload)
+    }
+
+    fn frame_with(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
         let len = payload.len();
-        let mut f = vec![(len >> 16) as u8, (len >> 8) as u8, len as u8, kind, 0];
+        let mut f = vec![(len >> 16) as u8, (len >> 8) as u8, len as u8, kind, flags];
         f.extend_from_slice(&stream.to_be_bytes());
         f.extend_from_slice(payload);
         f
+    }
+
+    /// A frame of the largest size, and the buffer that h2 makes for it.
+    const LARGEST: u64 = (16 << 10) + 9;
+
+    /// `frames` DATA frames of an open stream that came, each into a buffer of `size` bytes of its own.
+    fn upload(gate: &mut H2Gate<Empty>, frames: u64, size: u64) {
+        for _ in 0..frames {
+            gate.kept.reads_into(gate.kept.end + 1, size);
+            gate.kept.came += 1;
+            gate.look();
+        }
+    }
+
+    /// Shares taken from `limit`.
+    fn shares(limit: &Limit) -> u64 {
+        limit.used() as u64 / CHUNK
     }
 
     #[test]
@@ -527,15 +740,37 @@ mod tests {
         stream.extend(frame(0x8, 0, &(0x8000_0000u32 | 70_000).to_be_bytes())); // reserved bit set
         stream.extend(frame(0x0, 3, &[])); // empty DATA
         stream.extend(frame(0x0, 3, &[1; 300]));
+        stream.extend(frame_with(DATA, PADDED, 3, &[5, 1, 1, 1, 0, 0, 0, 0, 0])); // 3 bytes, 5 of padding
+        stream.extend(frame_with(DATA, PADDED, 3, &[4, 0, 0, 0, 0])); // nothing but padding
         for cut in [1, 2, 7, 9, 10, 100, stream.len()] {
             let mut frames = Frames::new(PREFACE);
             let mut total = Counted::default();
             for piece in stream.chunks(cut) {
-                let c = frames.feed(piece, &mut |_, _, _| {});
+                let c = frames.feed(piece, &mut |_, _, _| true);
                 total.data += c.data;
+                total.frames += c.frames;
                 total.window += c.window;
             }
-            assert_eq!(total, Counted { data: 1300, window: 70_000 }, "in pieces of {cut}");
+            assert_eq!(total, Counted { data: 1314, frames: 3, window: 70_000 }, "in pieces of {cut}");
+            assert_eq!((frames.unfinished(), frames.data_coming(), frames.next_head()), (0, false, HEAD));
+        }
+    }
+
+    #[test]
+    fn a_frame_that_has_begun_is_known_by_its_head() {
+        let mut frames = Frames::new(0);
+        let data = frame(DATA, 1, &[7; 100]);
+        frames.feed(&data[..5], &mut |_, _, _| true);
+        assert_eq!((frames.unfinished(), frames.data_coming(), frames.next_head()), (5, false, 4));
+        frames.feed(&data[5..60], &mut |_, _, _| true);
+        assert_eq!((frames.unfinished(), frames.data_coming(), frames.next_head()), (60, true, 49 + HEAD));
+        assert_eq!(frames.feed(&data[60..], &mut |_, _, _| true).frames, 1);
+        // h2 keeps nothing of what comes for a stream that is not open, or of other frames.
+        for (kind, open) in [(DATA, false), (HEADERS, true)] {
+            let other = frame(kind, 1, &[7; 100]);
+            assert_eq!(frames.feed(&other[..60], &mut |_, _, _| open).frames, 0);
+            assert!(!frames.data_coming());
+            assert_eq!(frames.feed(&other[60..], &mut |_, _, _| open).frames, 0);
         }
     }
 
@@ -618,7 +853,9 @@ mod tests {
         let shared = Arc::new(H2Shared::default());
         let mut gate = H2Gate::new(Stuck, shared.clone(), limit.clone(), None, 100);
         gate.streams.client_sent(HEADERS, 0, 1);
-        gate.received = FREE + 1;
+        gate.kept.reads_into(1, FREE);
+        gate.kept.came += 1;
+        gate.look();
         assert!(gate.settle(&Context::from_waker(std::task::Waker::noop())));
         let flushing =
             tokio::spawn(async move { std::future::poll_fn(|cx| Pin::new(&mut gate).poll_flush(cx)).await.is_err() });
@@ -629,32 +866,161 @@ mod tests {
 
     #[test]
     fn what_is_held_is_taken_from_the_budget_beyond_the_free_part() {
-        let limit = Limit::new(1 << 20);
+        let limit = Limit::new(4 << 20);
         let shared = Arc::new(H2Shared::default());
-        let mut gate = H2Gate::new((), shared.clone(), limit.clone(), None, 100);
-        let waker = std::task::Waker::noop();
-        let cx = Context::from_waker(waker);
+        let mut gate = H2Gate::new(tokio::io::empty(), shared.clone(), limit.clone(), None, 100);
+        let cx = Context::from_waker(std::task::Waker::noop());
         gate.streams.client_sent(HEADERS, 0, 1);
-        gate.received = FREE;
+        upload(&mut gate, 1, LARGEST);
         assert!(gate.settle(&cx) && limit.used() == 0, "the free part");
-        gate.received = FREE + 1;
+        upload(&mut gate, 1, LARGEST);
         assert!(gate.settle(&cx));
-        assert_eq!(limit.used(), CHUNK as usize, "one piece");
-        // Delivered: given back.
-        shared.delivered(10);
+        assert_eq!(shares(&limit), 1);
+        // One is written: given back.
+        let piece = || until_written(Bytes::from_static(b"piece"), shared.clone());
+        drop(piece());
         assert!(gate.settle(&cx));
-        assert_eq!(limit.used(), 0);
-        // Delivered is what the app's connection has written: what hyper keeps queued for it
-        // stays counted.
-        gate.received = FREE + 3 * CHUNK;
+        assert_eq!(shares(&limit), 0);
+        // What hyper keeps queued for the app stays counted until it is written.
+        upload(&mut gate, 31, LARGEST);
         assert!(gate.settle(&cx));
-        assert_eq!(limit.used(), 3 * CHUNK as usize);
-        let piece = until_written(Bytes::from(vec![0u8; 2 * CHUNK as usize]), shared.clone());
+        assert_eq!(shares(&limit), 8, "32 frames");
+        let queued: Vec<_> = (0..16).map(|_| piece()).collect();
         assert!(gate.settle(&cx));
-        assert_eq!(limit.used(), 3 * CHUNK as usize, "queued, not yet written");
-        drop(piece);
+        assert_eq!(shares(&limit), 8, "queued, not yet written");
+        drop(queued);
         assert!(gate.settle(&cx));
-        assert_eq!(limit.used(), CHUNK as usize);
+        assert_eq!(shares(&limit), 4, "16 frames");
+        // The app takes the rest, and nothing is kept.
+        (0..16).for_each(|_| shared.copied());
+        assert!(gate.settle(&cx));
+        assert_eq!(shares(&limit), 0);
+    }
+
+    /// Whatever the length of a frame, what counts is the buffer it keeps, once for all that share it.
+    #[test]
+    fn frames_count_for_the_buffers_they_keep() {
+        let mut kept = Kept::default();
+        let came = |kept: &mut Kept, frames: u64, out: u64, let_go: u64| {
+            kept.came += frames;
+            kept.seen(out, let_go, false);
+        };
+        kept.reads_into(1, 8 << 10);
+        came(&mut kept, 500, 0, 0);
+        assert_eq!(kept.bytes(0), (8 << 10) + 500 * LINE, "500 frames in one buffer");
+        kept.reads_into(1, 100);
+        came(&mut kept, 1, 0, 0);
+        assert_eq!(kept.bytes(0), (8 << 10) + 501 * LINE, "the rest of the same buffer");
+        for end in 2..100 {
+            kept.reads_into(end, 8 << 10);
+        }
+        assert_eq!(kept.bytes(0), 99 * (8 << 10) + 501 * LINE, "buffers that other frames came in");
+        // One frame is left: one buffer, and that of the next one. The list keeps its length.
+        came(&mut kept, 0, 500, 500);
+        assert_eq!(kept.bytes(0), (8 << 10) + 501 * LINE);
+        assert_eq!(kept.bytes(1), (16 << 10) + 501 * LINE);
+        // Out of the list and not written yet: its buffer is kept.
+        came(&mut kept, 0, 501, 500);
+        assert_eq!((kept.listed(), kept.held()), (0, 1));
+        assert_eq!(kept.bytes(0), (8 << 10) + 501 * LINE);
+        // Nothing is left: the next frame counts for its own buffer, however many there were.
+        came(&mut kept, 0, 501, 501);
+        assert_eq!(kept.bytes(0), 501 * LINE);
+        kept.reads_into(100, LARGEST);
+        assert_eq!(kept.bytes(1), LARGEST + 501 * LINE);
+        assert_eq!(kept.room(LARGEST + 510 * LINE), 510, "the lines that are there are used again");
+        assert_eq!(kept.room(LARGEST + 500 * LINE), 0, "and count when they are not used");
+    }
+
+    /// An h2 that keeps every frame: reads into one buffer for as long as it lasts, then into the
+    /// next, and counts the DATA frames.
+    struct Keeps {
+        buffer: bytes::BytesMut,
+        kept: Vec<Bytes>,
+        frames: Frames,
+        data: u64,
+    }
+
+    impl Keeps {
+        fn new() -> Self {
+            let buffer = bytes::BytesMut::with_capacity(8 << 10);
+            Self { buffer, kept: Vec::new(), frames: Frames::new(PREFACE), data: 0 }
+        }
+
+        /// Reads until the gate waits.
+        async fn read<S: AsyncRead + Unpin>(&mut self, gate: &mut H2Gate<S>) {
+            loop {
+                let left = self.frames.unfinished();
+                self.buffer.reserve(1);
+                let n = match tokio::time::timeout(Duration::from_millis(50), gate.read_buf(&mut self.buffer)).await {
+                    Ok(n) => n.unwrap(),
+                    Err(_) => return,
+                };
+                assert!(n > 0, "a read of nothing is the end of the stream");
+                self.data += self.frames.feed(&self.buffer[left..], &mut |_, _, _| true).frames;
+                let whole = self.buffer.len() - self.frames.unfinished();
+                self.kept.push(self.buffer.split_to(whole).freeze());
+            }
+        }
+    }
+
+    /// With no share free a connection may bring what is free and not a frame more, however
+    /// many a read could take; when they are taken out it goes on.
+    #[tokio::test]
+    async fn a_read_brings_no_more_frames_than_there_is_room_for() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let limit = Limit::new(CHUNK as usize);
+        let all = limit.take(None, CHUNK as usize).unwrap();
+        let shared = Arc::new(H2Shared::default());
+        let mut gate = H2Gate::new(server, shared.clone(), limit.clone(), None, 100);
+        let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        bytes.extend(frame(HEADERS, 1, &[0; 20]));
+        for _ in 0..2_000 {
+            bytes.extend(frame(DATA, 1, &[7]));
+        }
+        client.write_all(&bytes).await.unwrap();
+        let mut h2 = Keeps::new();
+        h2.read(&mut gate).await;
+        assert_eq!(h2.data, (FREE - (8 << 10)) / LINE);
+        for _ in 0..h2.data {
+            shared.copied();
+        }
+        h2.kept.clear();
+        let before = h2.data;
+        h2.read(&mut gate).await;
+        assert!(h2.data > before, "goes on once they are let go");
+        // With shares free it takes them, and brings the rest.
+        drop(all);
+        let limit = Limit::new(4 << 20);
+        gate.limit = limit.clone();
+        h2.read(&mut gate).await;
+        assert_eq!(h2.data, 2_000);
+        assert!(limit.used() as u64 + FREE >= (2_000 - before) * LINE, "{} bytes", limit.used());
+        drop(client);
+    }
+
+    /// One frame of the largest size is free, also on a connection that asks for nothing else.
+    #[tokio::test]
+    async fn a_small_form_needs_no_share() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let limit = Limit::new(CHUNK as usize);
+        let _all = limit.take(None, CHUNK as usize).unwrap();
+        let mut gate = H2Gate::new(server, Arc::default(), limit.clone(), None, 100);
+        let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        bytes.extend(frame(HEADERS, 1, &[0; 200]));
+        client.write_all(&bytes).await.unwrap();
+        let mut h2 = Keeps::new();
+        h2.read(&mut gate).await;
+        h2.kept.clear();
+        let form = frame(DATA, 1, &[7; 16 << 10]);
+        client.write_all(&form).await.unwrap();
+        // As h2 does: the buffer is made as long as the frame once its head is there.
+        h2.buffer = bytes::BytesMut::with_capacity(form.len());
+        h2.read(&mut gate).await;
+        assert_eq!(h2.data, 1);
+        drop(client);
     }
 
     #[test]
@@ -665,7 +1031,9 @@ mod tests {
         s.router_sent(HEADERS, END_STREAM, 1); // answered early: the client may still send
         assert_eq!(s.open.len(), 2);
         s.router_sent(DATA, END_STREAM, 3);
-        assert_eq!(s.open.iter().map(|x| x.0).collect::<Vec<_>>(), [1]);
+        assert_eq!(s.open.iter().map(|x| x.id).collect::<Vec<_>>(), [1]);
+        assert!(!s.with_data());
+        assert!(s.client_sent(DATA, 0, 1) && s.with_data());
         s.client_sent(HEADERS, END_STREAM, 1); // trailers of an old stream do not open one
         assert!(s.open.is_empty());
         s.client_sent(HEADERS, 0, 5);
@@ -676,26 +1044,93 @@ mod tests {
         assert!(s.open.is_empty(), "reset by the client");
         s.client_sent(HEADERS, 0, 5);
         assert!(s.open.is_empty(), "an old id opens nothing");
+        assert!(!s.client_sent(DATA, 0, 7), "h2 throws away what comes for it");
     }
 
     #[test]
     fn a_connection_without_open_streams_holds_nothing() {
         let limit = Limit::new(1 << 20);
         let shared = Arc::new(H2Shared::default());
-        let mut gate = H2Gate::new((), shared, limit.clone(), None, 100);
+        let mut gate = H2Gate::new(tokio::io::empty(), shared.clone(), limit.clone(), None, 100);
         let cx = Context::from_waker(std::task::Waker::noop());
         gate.streams.client_sent(HEADERS, 0, 1);
-        gate.received = FREE + (512 << 10);
+        gate.streams.client_sent(DATA, 0, 1);
+        upload(&mut gate, 32, LARGEST);
         assert!(gate.settle(&cx));
-        assert_eq!(limit.used(), 512 << 10);
+        assert_eq!(shares(&limit), 8);
         // Answered 413 early and reset: h2 throws the data away and gives no credit back yet.
         gate.streams.router_sent(HEADERS, END_STREAM, 1);
         gate.streams.router_sent(RST_STREAM, 0, 1);
         assert!(gate.settle(&cx));
-        assert_eq!(limit.used(), 0);
-        // What arrives for no open stream is not counted either.
-        gate.received += 100 << 10;
+        assert_eq!(shares(&limit), 8, "until it has had the time to");
+        assert!(gate.pending::<()>(&cx).is_pending());
         assert!(gate.settle(&cx));
+        assert_eq!(limit.used(), 0);
+        // The next upload counts for itself, also beside a stream that stays open and sends
+        // nothing: what was thrown away before does not hide what is written of this one.
+        gate.streams.client_sent(HEADERS, END_STREAM, 3);
+        gate.streams.client_sent(HEADERS, 0, 5);
+        gate.streams.client_sent(DATA, 0, 5);
+        for _ in 0..100 {
+            upload(&mut gate, 1, LARGEST);
+            shared.copied();
+            assert!(gate.settle(&cx));
+            assert_eq!(limit.used(), 0);
+        }
+        upload(&mut gate, 32, LARGEST);
+        assert!(gate.settle(&cx));
+        assert_eq!(shares(&limit), 8);
+        gate.streams.client_sent(RST_STREAM, 0, 5);
+        assert!(gate.pending::<()>(&cx).is_pending());
+        assert!(gate.settle(&cx));
+        assert_eq!(limit.used(), 0, "beside an open stream that sends nothing");
+    }
+
+    /// The end of a stream may be the last that the client sends: the gate looks again by itself.
+    #[tokio::test]
+    async fn what_a_reset_stream_held_is_given_back_though_nothing_more_comes() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let limit = Limit::new(4 << 20);
+        let mut gate = H2Gate::new(server, Arc::default(), limit.clone(), None, 100);
+        let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        bytes.extend(frame(HEADERS, 1, &[0; 20]));
+        for _ in 0..40 {
+            bytes.extend(frame(DATA, 1, &[7; 16 << 10]));
+        }
+        client.write_all(&bytes).await.unwrap();
+        let used = limit.clone();
+        let reading = tokio::spawn(async move {
+            let mut buf = vec![0u8; 16 << 10];
+            while gate.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(used.used() > 0);
+        client.write_all(&frame(RST_STREAM, 1, &[0; 4])).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(used.used(), 0);
+        drop(client);
+        reading.await.unwrap();
+    }
+
+    /// h2's list of frames never gets shorter: what it takes stays counted.
+    #[test]
+    fn a_long_list_of_frames_counts_for_as_long_as_the_connection_lives() {
+        let limit = Limit::new(4 << 20);
+        let mut gate = H2Gate::new(tokio::io::empty(), Arc::default(), limit.clone(), None, 100);
+        let cx = Context::from_waker(std::task::Waker::noop());
+        gate.streams.client_sent(HEADERS, 0, 1);
+        gate.streams.client_sent(DATA, 0, 1);
+        gate.kept.reads_into(1, 8 << 10);
+        gate.kept.came += 4_000;
+        gate.look();
+        assert!(gate.settle(&cx));
+        assert_eq!(shares(&limit), 16);
+        gate.streams.client_sent(RST_STREAM, 0, 1);
+        assert!(gate.pending::<()>(&cx).is_pending());
+        assert!(gate.settle(&cx));
+        assert_eq!((gate.kept.held(), shares(&limit)), (0, 16), "4,000 lines");
+        drop(gate);
         assert_eq!(limit.used(), 0);
     }
 
@@ -734,11 +1169,11 @@ mod tests {
         let limit = Limit::new(CHUNK as usize);
         let other = limit.take(None, CHUNK as usize).unwrap();
         let shared = Arc::new(H2Shared::default());
-        let mut gate = H2Gate::new((), shared.clone(), limit.clone(), None, 100);
+        let mut gate = H2Gate::new(tokio::io::empty(), shared.clone(), limit.clone(), None, 100);
         let waker = std::task::Waker::noop();
         let cx = Context::from_waker(waker);
         gate.streams.client_sent(HEADERS, 0, 1);
-        gate.received = FREE + 1;
+        upload(&mut gate, 2, LARGEST);
         assert!(!gate.settle(&cx), "nothing free");
         drop(other);
         assert!(gate.settle(&cx));

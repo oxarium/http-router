@@ -423,6 +423,35 @@ async fn uploads_answered_early_hold_no_budget_on_connections_kept_open() {
     assert_eq!(stack.router.requests.used(), 0, "shares held by {} connections kept open", conns.len());
 }
 
+/// What h2 threw away of uploads that were refused does not stand in the way of a later one on the
+/// same connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_goes_through_after_many_that_were_refused() {
+    // One address gets half of it: 1 MiB.
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_REQUEST_BUDGET_BYTES", "2097152")]).await;
+    let app = Upstream::start(echo("app")).await;
+    let host = app_host("refuses");
+    stack
+        .update(|r| {
+            let mut service =
+                ServiceSpec::new("refuses", "env-a", "refuses").upstream(UpstreamSpec::running("refuses-1", app.addr));
+            service.max_body_bytes = Some(3 << 20);
+            r.service(service);
+            r.host(&host, "refuses", Some("wild"));
+        })
+        .await;
+    let mut conn = stack.h2(&host).await;
+    let upload = |len: u64| H2::request(Method::POST, &host, "/up").body(RepeatBody::new(len).boxed()).unwrap();
+    for _ in 0..100 {
+        let resp = tokio::time::timeout(STEP, conn.start(upload(4 << 20))).await.expect("an answer").unwrap();
+        assert_eq!(resp.status(), 413);
+        let _ = resp.into_body().collect().await;
+    }
+    let len = 5 << 19;
+    let resp = tokio::time::timeout(STEP, conn.send(upload(len))).await.expect("the upload stood still").unwrap();
+    assert_eq!((resp.status, resp.json()["body_len"].as_u64()), (200, Some(len)));
+}
+
 /// The console's host with the registry mounted at `/v2` (self-host.md), its limits as the
 /// control plane sends them, and `head_timeout_s`.
 async fn console_with_registry(stack: &Stack, registry: &Upstream, head_timeout_s: u64) -> String {

@@ -12,10 +12,13 @@ use std::time::{Duration, Instant};
 
 use oxarium_http_router::config::Config;
 use oxarium_http_router::router::Router;
-use oxarium_http_router_testkit::client::{H1, H2, TlsOptions};
+use oxarium_http_router_testkit::client::{self, H1, H2, TlsOptions};
 use oxarium_http_router_testkit::fakecp::FakeCp;
 use oxarium_http_router_testkit::pki::{Leaf, TestPki};
 use oxarium_http_router_testkit::routes::{CertSpec, RoutesSpec, ServiceSpec, UpstreamSpec};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
 
 pub const APPS_DOMAIN: &str = "apps.oxarium.test";
 
@@ -208,6 +211,26 @@ impl Stack {
         H2::tls(self.https, host, &self.tls()).await.expect("HTTP/2 connection to the router")
     }
 
+    /// An HTTP/2 connection to `host` with a `POST` open on stream 1 whose body is to be sent by
+    /// hand ([`h2_frame`]), for frames that no client library sends.
+    pub async fn h2_post(&self, host: &str) -> TlsStream<TcpStream> {
+        let mut stream = client::tls_connect(self.https, host, &self.tls().h2()).await.expect("HTTP/2 connection");
+        let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        h2_frame(&mut out, H2_SETTINGS, 0, 0, &[]);
+        let mut fields = Vec::new();
+        for (name, value) in [(":method", "POST"), (":scheme", "https"), (":path", "/up"), (":authority", host)] {
+            // HPACK: a literal field without indexing, with a new name (RFC 7541 6.2.2).
+            fields.push(0);
+            for text in [name, value] {
+                fields.push(u8::try_from(text.len()).unwrap());
+                fields.extend_from_slice(text.as_bytes());
+            }
+        }
+        h2_frame(&mut out, H2_HEADERS, H2_END_HEADERS, 1, &fields);
+        stream.write_all(&out).await.unwrap();
+        stream
+    }
+
     /// The control plane's reports that mention service `id`, oldest first.
     pub fn reports_for(&self, id: &str) -> Vec<serde_json::Value> {
         self.cp
@@ -217,6 +240,20 @@ impl Stack {
             .filter(|s| s["id"] == id)
             .collect()
     }
+}
+
+pub const H2_DATA: u8 = 0x0;
+pub const H2_HEADERS: u8 = 0x1;
+pub const H2_SETTINGS: u8 = 0x4;
+pub const H2_END_STREAM: u8 = 0x1;
+pub const H2_END_HEADERS: u8 = 0x4;
+
+/// One HTTP/2 frame (RFC 9113 4.1).
+pub fn h2_frame(out: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
+    out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes()[1..]);
+    out.extend_from_slice(&[kind, flags]);
+    out.extend_from_slice(&stream.to_be_bytes());
+    out.extend_from_slice(payload);
 }
 
 pub fn app_host(label: &str) -> String {
