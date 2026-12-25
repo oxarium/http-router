@@ -228,7 +228,7 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
         // What the client uploads is counted and bounded where it is read (crate::h2gate).
         let shared = Arc::new(H2Shared::default());
         router.register_gate(&shared);
-        let info = Arc::new(ConnInfo::new(peer, listener, Some(shared.clone())));
+        let info = ConnInfo::new(peer, listener, Some(shared.clone()));
         let source = source_of(&router, peer);
         let gate = H2Gate::new(tls, shared.clone(), router.requests.clone(), source, config.h2_max_streams);
         let io = TokioIo::new(IdleStream::new(gate, config.idle_stream_timeout));
@@ -236,63 +236,63 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
         // fails its reads and writes and hyper ends the connection.
         serve_h2(router.clone(), io, info).await;
     } else {
-        let info = Arc::new(ConnInfo::new(peer, listener, None));
-        serve_h1(router.clone(), TokioIo::new(IdleStream::new(tls, config.idle_stream_timeout)), info, Kind::Https)
-            .await;
+        let info = ConnInfo::new(peer, listener, None);
+        let io = TokioIo::new(IdleStream::new(tls, config.idle_stream_timeout));
+        serve_h1(&router, io, &info, Kind::Https).await;
     }
 }
 
 async fn plain_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAddr, kind: Kind) {
-    let info = Arc::new(ConnInfo::new(peer, Listener::Internal, None));
+    let info = ConnInfo::new(peer, Listener::Internal, None);
     let io = TokioIo::new(IdleStream::new(stream, router.config.idle_stream_timeout));
-    serve_h1(router, io, info, kind).await;
+    serve_h1(&router, io, &info, kind).await;
 }
 
-async fn serve_h1<S>(router: Arc<Router>, io: TokioIo<IdleStream<S>>, info: Arc<ConnInfo>, kind: Kind)
+async fn serve_h1<S>(router: &Arc<Router>, io: TokioIo<IdleStream<S>>, info: &ConnInfo, kind: Kind)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let service = {
-        let (router, info) = (router.clone(), info.clone());
-        service_fn(move |request| {
-            info.note_request();
-            let router = router.clone();
-            let info = info.clone();
-            async move {
-                let mut response = match kind {
-                    Kind::Http => proxy::handle_http(&router, request).await,
-                    Kind::Https | Kind::Internal => proxy::handle(&router, &info, request).await,
-                };
-                // The client opens its next connection to the router that took over.
-                if router.shutting_down() && response.status() != StatusCode::SWITCHING_PROTOCOLS {
-                    response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
-                }
-                Ok::<_, Infallible>(response)
-            }
-        })
-    };
-    let conn = pin!(h1_builder(&router).serve_connection(io, service).with_upgrades());
+    // The requests of a connection come one after the other, in its own task, so they borrow the router: every clone
+    // of it writes to one count that all threads share.
+    let service = service_fn(move |request| async move {
+        info.note_request();
+        let mut response = match kind {
+            Kind::Http => proxy::handle_http(router, request).await,
+            Kind::Https | Kind::Internal => proxy::handle(router, info, request).await,
+        };
+        // The client opens its next connection to the router that took over.
+        if router.shutting_down() && response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+        }
+        Ok::<_, Infallible>(response)
+    });
+    let conn = pin!(h1_builder(router).serve_connection(io, service).with_upgrades());
     let mut shutdown = router.subscribe_shutdown();
-    let leave = leaving(&mut shutdown, &info, LEAVING);
+    let leave = leaving(&mut shutdown, info, LEAVING);
     if let Err(error) = until_told(conn, || router.shutting_down(), leave, |conn| conn.graceful_shutdown()).await {
         tracing::trace!(%error, "client connection ended");
     }
 }
 
-async fn serve_h2<S>(router: Arc<Router>, io: TokioIo<IdleStream<S>>, info: Arc<ConnInfo>)
+async fn serve_h2<S>(router: Arc<Router>, io: TokioIo<IdleStream<S>>, info: ConnInfo)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let config = &router.config;
+    // Each request has a task of its own, which holds what the connection has.
+    let connection = Arc::new((router, info));
     let service = {
-        let (router, info) = (router.clone(), info.clone());
+        let connection = connection.clone();
         service_fn(move |request| {
-            info.note_request();
-            let router = router.clone();
-            let info = info.clone();
-            async move { Ok::<_, Infallible>(proxy::handle(&router, &info, request).await) }
+            connection.1.note_request();
+            let connection = connection.clone();
+            async move {
+                let (router, info) = &*connection;
+                Ok::<_, Infallible>(proxy::handle(router, info, request).await)
+            }
         })
     };
+    let (router, info) = &*connection;
+    let config = &router.config;
     let mut builder = http2::Builder::new(TokioExecutor::new());
     builder
         .timer(TokioTimer::new())
@@ -308,7 +308,7 @@ where
     let conn = pin!(builder.serve_connection(io, service));
     let mut shutdown = router.subscribe_shutdown();
     // Told to go at once (GOAWAY); what the client sent until it hears that is still answered.
-    let leave = leaving(&mut shutdown, &info, Duration::ZERO);
+    let leave = leaving(&mut shutdown, info, Duration::ZERO);
     if let Err(error) = until_told(conn, || router.shutting_down(), leave, |conn| conn.graceful_shutdown()).await {
         tracing::trace!(%error, "client connection ended");
     }
