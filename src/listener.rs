@@ -232,8 +232,8 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
         let info = ConnInfo::new(peer, listener).with_h2(shared.clone(), source);
         let gate = H2Gate::new(tls, shared, router.requests.clone(), source, config.h2_max_streams);
         let io = TokioIo::new(IdleStream::new(gate, config.idle_stream_timeout));
-        // Ended by the watcher (uploads held without moving while memory was over), the gate
-        // fails its reads and writes and hyper ends the connection.
+        // Ended by the watcher (while memory is over), the gate fails its reads and writes and
+        // hyper ends the connection.
         serve_h2(router.clone(), io, info).await;
     } else {
         let info = ConnInfo::new(peer, listener);

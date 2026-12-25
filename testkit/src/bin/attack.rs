@@ -32,6 +32,7 @@
 //!   in frames of one byte to an app that reads it, and open afterwards;
 //! - `untaken`: as many HTTP/2 connections as four addresses are let in, each with a hundred small requests whose
 //!   answers it does not take but for a byte: half of them the app's, half the router's own;
+//! - `bursts`: as many again, each with a hundred small requests at once; it takes the answers and stays open;
 //! - `websockets`: as many WebSockets as the router lets in, from four addresses: first quiet
 //!   ones (what one costs), then as many to which the app sends without a pause, never read;
 //! - `upload-speed`: how long one 50 MB upload over HTTP/2 takes (no attack; run it under
@@ -156,6 +157,7 @@ fn args() -> Args {
             "events",
             "small-frames",
             "untaken",
+            "bursts",
         ]
         .map(str::to_owned)
         .to_vec(),
@@ -1078,6 +1080,46 @@ async fn untaken(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u6
     format!("{most} HTTP/2 connections, each with a hundred answers that it does not take: {}", tally.line())
 }
 
+/// As many HTTP/2 connections as four addresses are let in, each with a hundred small requests at once. It takes the
+/// answers and stays open; every other one sends a PING twice a second.
+async fn bursts(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64) -> String {
+    let most = usize::try_from((memory_mb << 20) / 2 / CONNECTION_COST).unwrap_or(usize::MAX);
+    let out = a_hundred(&[], HOST);
+    let (tally, sem) = (Tally::default(), Arc::new(tokio::sync::Semaphore::new(16)));
+    let mut tasks = Vec::new();
+    for i in 0..most {
+        let (tls, tally, sem, out) = (tls.clone(), tally.clone(), sem.clone(), out.clone());
+        let from = IpAddr::V4(Ipv4Addr::new(127, 0, 9, (i % 4) as u8 + 1));
+        tasks.push(tokio::spawn(async move {
+            let permit = sem.acquire_owned().await;
+            let Ok(mut s) = client::tls_connect_from(Some(from), https, HOST, &tls).await else {
+                return tally.add("refused");
+            };
+            if s.write_all(&out).await.is_err() {
+                return tally.add("closed by the router");
+            }
+            match tokio::time::timeout(Duration::from_secs(20), frames_with(&mut s, 0x1, 100)).await {
+                Ok(true) => tally.add("answered"),
+                Ok(false) => return tally.add("closed by the router"),
+                Err(_) => return tally.add("not answered in 20 s"),
+            }
+            drop(permit);
+            let mut ping = Vec::new();
+            frame(&mut ping, 0x6, 0, 0, &[0; 8]);
+            while Instant::now() < end {
+                tokio::time::sleep(Duration::from_millis(500).min(left(end))).await;
+                if (i / 4) % 2 == 0 && s.write_all(&ping).await.is_err() {
+                    return tally.add("ended later");
+                }
+            }
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    format!("{most} HTTP/2 connections, each with a hundred requests at once, then open: {}", tally.line())
+}
+
 /// 1 000 HTTP/1.1 uploads of a declared 10 MiB that send a byte a second.
 async fn slow_upload(https: SocketAddr, tls: TlsOptions, end: Instant) -> String {
     let tally = Tally::default();
@@ -1859,6 +1901,7 @@ async fn main() {
             "events" => (events(https, t, end).await, true),
             "small-frames" => (small_frames(https, t.h2(), end, args.memory_mb).await, true),
             "untaken" => (untaken(https, t.h2(), end, args.memory_mb).await, true),
+            "bursts" => (bursts(https, t.h2(), end, args.memory_mb).await, true),
             "upload-speed" | "download-speed" if args.veth.is_some() => {
                 let v = args.veth.as_ref().unwrap();
                 let modes = if name == "upload-speed" { ["h1-up", "h2-up"] } else { ["h1-down", "h2-down"] };

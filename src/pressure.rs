@@ -11,10 +11,12 @@
 //! * [`Level::Tight`], from half of either on: new connections to apps ask for a small receive
 //!   buffer before `connect`, reads from apps take at most 16 KiB, and new client connections get
 //!   a low `TCP_NOTSENT_LOWAT`.
-//! * [`Level::Over`], from three quarters on: as tight, and at most once a second the HTTP/2
-//!   connections that have moved nothing for [`STILL_FOR`] and hold at least [`MIN_HOLD`] of
-//!   uploads are ended, the largest first, until it would be under half (one that waits for a
-//!   share with an app that echoes stands still too; crate::h2gate).
+//! * [`Level::Over`], from three quarters on: as tight, and HTTP/2 connections that hold at least
+//!   [`MIN_HOLD`] (their uploads, answers that the client has not taken, and what h2 keeps for the
+//!   most streams that were open at once) are ended, the largest first, until it would be under
+//!   half: those that wait for no answer, and those that have moved nothing for [`STILL_FOR`]
+//!   (one that waits for a share with an app that echoes stands still too; crate::h2gate). If it
+//!   would still be over three quarters then, the others with that much for streams go too.
 //!
 //! The level goes down only after [`DOWN_AFTER`] under the lower mark, so that it does not
 //! flap.
