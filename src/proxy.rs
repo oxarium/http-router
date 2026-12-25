@@ -252,7 +252,7 @@ async fn serve(
     // What the log line needs, only if there is one: all threads write to the count of a service.
     let logged = tracing::enabled!(tracing::Level::DEBUG).then(|| (service.clone(), parts.method.clone()));
     let response =
-        forward(router, service, parts, body, &forwarding, cookie_domain.as_deref(), started, place, conn.h2.clone())
+        forward(router, service, parts, body, &forwarding, cookie_domain.as_deref(), started, place, conn.h2.as_ref())
             .await;
     if let Some((service, method)) = logged {
         tracing::debug!(
@@ -643,7 +643,7 @@ async fn forward(
     cookie_domain: Option<&str>,
     started: Instant,
     request: Place,
-    h2: Option<Arc<H2Shared>>,
+    h2: Option<&Arc<H2Shared>>,
 ) -> Response<RespBody> {
     let config = &router.config;
     let mut track = Track::start(service.state.clone(), request);
@@ -853,7 +853,7 @@ async fn forward(
             (Some(back), _) => back,
             (None, Some(incoming)) if has_body => {
                 let (idle, place) = (config.idle_stream_timeout, track.place());
-                UpBody::new(incoming, max_body, state.clone(), idle, place, h2.clone())
+                UpBody::new(incoming, max_body, state.clone(), idle, place, h2.cloned())
             }
             (None, Some(_) | None) if !has_body => UpBody::empty(),
             // The body went with an earlier attempt (never retried).
@@ -1161,7 +1161,7 @@ mod future_sizes {
             Option<&'static str>,
             Instant,
             Place,
-            Option<Arc<H2Shared>>,
+            Option<&'static Arc<H2Shared>>,
             _,
         >(super::forward);
         let send = size5::<&'static Router, Conn, Request<Box<UpBody>>, &'static ReqProgress, Duration, _>(super::send);
