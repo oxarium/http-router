@@ -1236,6 +1236,14 @@ const WRK_RESULT: &str = "function done(summary, latency)
 end
 ";
 
+/// A page view as the script of the analytics path sends it.
+const WRK_EVENT: &str = "wrk.method = 'POST'
+wrk.body = '{\"name\":\"pageview\",\"path\":\"/pricing\",\"referrer\":\"t.co\"}'
+wrk.headers['Content-Type'] = 'text/plain;charset=UTF-8'
+wrk.headers['User-Agent'] = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'
+wrk.headers['Origin'] = 'https://events.apps.oxarium.test'
+";
+
 /// Answers a second as a browser or an API client sees them, a line per load:
 /// `speed <load> <clients> <answers/s> <p50 ms> <p95 ms> <p99 ms> <refused> <broken>
 /// <connections opened to the app per 1 000 answers> <router CPU µs per answer>`.
@@ -1248,11 +1256,26 @@ async fn request_speed(
 ) -> (String, bool) {
     let script = router.dir.join("result.lua");
     std::fs::write(&script, WRK_RESULT).unwrap();
+    let event = router.dir.join("event.lua");
+    std::fs::write(&event, format!("{WRK_EVENT}{WRK_RESULT}")).unwrap();
+    let form = |kib: usize| {
+        let file = router.dir.join(format!("form-{kib}"));
+        std::fs::write(&file, vec![b'f'; kib << 10]).unwrap();
+        file
+    };
+    let forms = [("http2-form-1k", form(1)), ("http2-form-16k", form(16)), ("http2-form-64k", form(64))];
+    let posted = |kib: usize| {
+        let file = router.dir.join(format!("form-{kib}.lua"));
+        let post = format!("wrk.method = 'POST'\nwrk.body = string.rep('f', {})\n", kib << 10);
+        std::fs::write(&file, format!("{post}{WRK_RESULT}")).unwrap();
+        file
+    };
+    let scripts = [("event", event), ("form-1k", posted(1)), ("form-16k", posted(16)), ("form-64k", posted(64))];
     let port = router.https.port();
     let cpu = || router.cgroup().map_or(0, |d| cpu_usec(&d));
     let mut clean = true;
     // The warm-up: connections to the app, the router's allocator, its CPU caches.
-    let loads: [(&str, &str, &[u32]); 7] = [
+    let loads: [(&str, &str, &[u32]); 14] = [
         ("small", "/", &[10, 60, 600]),
         ("wait", "/wait", &[10, 60, 600]),
         ("64-kib", "/bytes/65536", &[60]),
@@ -1260,17 +1283,24 @@ async fn request_speed(
         // Each answer ends the app's connection: the router opens one for every request.
         ("app-closes", "/close", &[10, 60, 600]),
         ("http2", "/", &[10, 60, 600]),
+        ("form-1k", "/sink", &[60]),
+        ("form-16k", "/sink", &[60]),
+        ("form-64k", "/sink", &[60]),
+        ("http2-form-1k", "/sink", &[60]),
+        ("http2-form-16k", "/sink", &[60]),
+        ("http2-form-64k", "/sink", &[60]),
+        ("event", "/_oxarium/e", &[60]),
         // Small messages on open tunnels, each answered by the app (a chat, a game).
         ("websocket", "/ws-echo", &[60, 600]),
     ];
     for (load, path, clients) in loads {
-        let url = format!("https://{HOST}:{port}{path}");
+        let url = format!("https://{}:{port}{path}", if load == "event" { EVENTS_HOST } else { HOST });
         for &n in clients {
             if only.is_some_and(|only| !only.iter().any(|o| *o == format!("{load}:{n}"))) {
                 continue;
             }
             let run = |seconds: u64| {
-                let (h2, close) = (load == "http2", load == "new-connections");
+                let (h2, close) = (load.starts_with("http2"), load == "new-connections");
                 let mut c = tokio::process::Command::new(if h2 { "h2load" } else { "wrk" });
                 if h2 {
                     // Ten streams on each connection, as a browser that loads a page.
@@ -1279,9 +1309,12 @@ async fn request_speed(
                     if connections == "1" {
                         c.args(["-t", "1"]);
                     }
+                    if let Some((_, form)) = forms.iter().find(|(name, _)| *name == load) {
+                        c.arg("-d").arg(form);
+                    }
                 } else {
                     c.args(["-t", "2", "-c", &n.to_string(), "-d", &format!("{seconds}s"), "--timeout", "10s"]);
-                    c.arg("-s").arg(&script);
+                    c.arg("-s").arg(scripts.iter().find(|(name, _)| *name == load).map_or(&script, |(_, s)| s));
                     if close {
                         c.args(["-H", "Connection: close"]);
                     }
@@ -1300,7 +1333,7 @@ async fn request_speed(
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
             let (cpu_us, opened, answers) = (cpu() - cpu_before, app.connections() - opened, app.requests() - asked);
             let answers = answers.max(1) as f64;
-            let result: Vec<f64> = if load == "http2" {
+            let result: Vec<f64> = if load.starts_with("http2") {
                 h2load_result(&text)
             } else {
                 let line = text.lines().find_map(|l| l.strip_prefix("RESULT ")).unwrap_or("");
@@ -1318,6 +1351,8 @@ async fn request_speed(
                 continue;
             };
             clean &= refused + broken == 0.0;
+            // An event is answered by the router.
+            let answers = if load == "event" { rate * seconds as f64 } else { answers };
             println!(
                 "speed {load} {n} {rate:.0} {p50:.3} {p95:.3} {p99:.3} {refused:.0} {broken:.0} {:.2} {:.1}",
                 opened as f64 * 1000.0 / answers,
