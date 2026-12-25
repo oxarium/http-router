@@ -221,6 +221,17 @@ impl Conn {
     pub fn router_ends(&self) {
         self.end.0.store(AppEnd::ROUTER_ENDS, Relaxed);
     }
+
+    /// Back to the pool, once its answer was read completely.
+    pub fn put_back(self) {
+        let Self { sender, mut lease, end, .. } = self;
+        if sender.is_closed() || end.get() != AppEnd::OPEN {
+            return;
+        }
+        let since = Instant::now();
+        lease.home.idle().push_back(Idle { sender, since, end });
+        lease.put_back = true;
+    }
 }
 
 /// How long the most connections in use at once counts: from one to two of these.
@@ -415,17 +426,6 @@ impl Pool {
         Ok(Conn { sender, addr, reused: false, lease, end })
     }
 
-    /// Returns a connection whose response was read completely.
-    pub fn put(&self, conn: Conn) {
-        let Conn { sender, mut lease, end, .. } = conn;
-        if sender.is_closed() || end.get() != AppEnd::OPEN {
-            return;
-        }
-        let since = Instant::now();
-        lease.home.idle().push_back(Idle { sender, since, end });
-        lease.put_back = true;
-    }
-
     /// Closes idle connections, the one idle longest first, while more are open than
     /// `max_idle` and than were in use at once lately.
     fn trim(&self) -> usize {
@@ -592,7 +592,7 @@ mod tests {
                 assert_eq!(ask(conn, "/").await.unwrap().status(), 200);
             }
             assert_eq!(counts(&pool), (50, 50, 0));
-            burst.into_iter().for_each(|c| pool.put(c));
+            burst.into_iter().for_each(Conn::put_back);
             assert_eq!(counts(&pool), (50, 0, 50), "more than 4 idle: so many were in use at once");
         }
         assert_eq!(opened.load(Relaxed), 50);
@@ -607,7 +607,7 @@ mod tests {
         for _ in 0..5 {
             used.push(get(&pool, a).await);
         }
-        used.drain(..).for_each(|c| pool.put(c));
+        used.drain(..).for_each(Conn::put_back);
         for n in 1..=5 {
             used.push(get(&pool, b).await);
             assert_eq!(counts(&pool), (5, n, 5 - n), "never more open than were in use at once");
@@ -623,7 +623,7 @@ mod tests {
         for _ in 0..10 {
             used.push(get(&pool, addr).await);
         }
-        used.drain(..).for_each(|c| pool.put(c));
+        used.drain(..).for_each(Conn::put_back);
         assert_eq!((pool.reap(), pool.idle_count()), (0, 10), "it still counts");
         tokio::time::sleep(Duration::from_millis(320)).await;
         assert_eq!((pool.reap(), pool.idle_count()), (0, 10), "as the window before");
@@ -635,14 +635,14 @@ mod tests {
     #[tokio::test]
     async fn one_that_is_not_ready_is_passed_over() {
         let ((addr, opened), pool) = (app().await, pool(100, LONG, LONG));
-        pool.put(pool.connect(addr).await.unwrap());
+        pool.connect(addr).await.unwrap().put_back();
         // More than are asked, all of them busy: the oldest is the one that is ready.
         let mut answers = Vec::new();
         for _ in 0..=ASKED {
             let mut busy = pool.connect(addr).await.unwrap();
             answers.push(ask(&mut busy, "/hang"));
             assert!(!busy.sender.is_ready());
-            pool.put(busy);
+            busy.put_back();
         }
         let started = Instant::now();
         let conn = pool.checkout(addr).await.unwrap();
@@ -658,8 +658,8 @@ mod tests {
     async fn closed_and_expired_ones_are_not_given() {
         let ((addr, _), pool) = (app().await, pool(100, Duration::from_millis(80), LONG));
         let (one, two) = (get(&pool, addr).await, get(&pool, addr).await);
-        pool.put(one);
-        pool.put(two);
+        one.put_back();
+        two.put_back();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(pool.checkout(addr).await.is_none());
         assert_eq!(counts(&pool), (0, 0, 0));

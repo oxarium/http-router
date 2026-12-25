@@ -18,7 +18,7 @@ use tokio::time::{Instant, Sleep};
 
 use crate::limits::{Slot, Source};
 use crate::pieces::Shares;
-use crate::pool::{Conn, Pool};
+use crate::pool::Conn;
 use crate::stats::ServiceState;
 
 pub type BodyError = Box<dyn std::error::Error + Send + Sync>;
@@ -308,8 +308,8 @@ pub struct Streamed {
     /// Kept until the body ends: dropping the sender earlier would close
     /// the connection under the body.
     conn: Option<Conn>,
-    /// Where the connection goes afterwards (`None`: it is closed).
-    pool: Option<Arc<Pool>>,
+    /// Whether the connection goes back to the pool afterwards; otherwise it is closed.
+    reusable: bool,
     request: Arc<ReqProgress>,
     idle: IdleTimer,
     /// What its pieces hold until written (crate::pieces).
@@ -323,10 +323,10 @@ impl Streamed {
     /// request, provided the request body was sent completely too.
     fn finish(&mut self) {
         if let Some(conn) = self.conn.take()
-            && let Some(pool) = &self.pool
+            && self.reusable
             && self.request.is_done()
         {
-            pool.put(conn);
+            conn.put_back();
         }
     }
 }
@@ -376,13 +376,12 @@ impl RespBody {
         Self::Full(Some(bytes.into()))
     }
 
-    /// The body of an upstream response. `conn` is returned to `pool` (if
-    /// any) when the body ends.
+    /// The body of an upstream response. When it ends, `conn` goes back to the pool if it is `reusable`.
     pub fn streamed(
         inner: Incoming,
         track: Track,
         conn: Conn,
-        pool: Option<Arc<Pool>>,
+        reusable: bool,
         request: Arc<ReqProgress>,
         idle: Duration,
         shares: Shares,
@@ -391,7 +390,7 @@ impl RespBody {
             inner,
             track,
             conn: Some(conn),
-            pool,
+            reusable,
             request,
             idle: IdleTimer::new(idle),
             shares,
