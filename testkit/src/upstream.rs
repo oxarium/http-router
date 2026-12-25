@@ -183,6 +183,7 @@ impl Upstream {
                         async move { Ok::<_, Infallible>(handler(req).await) }
                     });
                     let _ = hyper::server::conn::http1::Builder::new()
+                        .max_headers(2000)
                         .serve_connection(TokioIo::new(stream), service)
                         .with_upgrades()
                         .await;
