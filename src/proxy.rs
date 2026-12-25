@@ -852,7 +852,8 @@ async fn forward(
         let (up_body, progress) = match (unsent.take(), body.take()) {
             (Some(back), _) => back,
             (None, Some(incoming)) if has_body => {
-                UpBody::new(incoming, max_body, state.clone(), config.idle_stream_timeout, h2.clone())
+                let (idle, place) = (config.idle_stream_timeout, track.place());
+                UpBody::new(incoming, max_body, state.clone(), idle, place, h2.clone())
             }
             (None, Some(_) | None) if !has_body => UpBody::empty(),
             // The body went with an earlier attempt (never retried).
@@ -948,7 +949,7 @@ async fn forward(
 
 /// Relays an upgraded (WebSocket) connection until either side closes or
 /// nothing has moved for the idle timeout.
-async fn tunnel(client: OnUpgrade, upstream: OnUpgrade, track: Track, idle: Duration, share: Option<Slot>) {
+async fn tunnel(client: OnUpgrade, upstream: OnUpgrade, track: Track, idle: Duration, share: Option<Arc<Slot>>) {
     let (client, upstream) = match tokio::try_join!(client, upstream) {
         Ok(pair) => pair,
         Err(error) => {

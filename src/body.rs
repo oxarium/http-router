@@ -126,6 +126,19 @@ impl ReqProgress {
     }
 }
 
+/// A piece of an upload on its way to the app, with its request's place: the app's connection may have it for longer
+/// than the request is served.
+struct Piece {
+    data: Bytes,
+    _place: Arc<Slot>,
+}
+
+impl AsRef<[u8]> for Piece {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 /// A request body on its way to an upstream.
 pub struct UpBody {
     inner: Option<Incoming>,
@@ -135,6 +148,8 @@ pub struct UpBody {
     state: Option<Arc<ServiceState>>,
     counted: u64,
     idle: IdleTimer,
+    /// Its request's place, for as long as it is not over: the app may have answered before.
+    place: Option<Arc<Slot>>,
     /// Tells the HTTP/2 connection's gate what was taken out of it (crate::h2gate). After `inner`, so that it is
     /// dropped after it.
     h2: Option<Reader>,
@@ -152,6 +167,7 @@ impl UpBody {
             state: None,
             counted: 0,
             idle: IdleTimer::new(Duration::ZERO),
+            place: None,
             h2: None,
         };
         (body, progress)
@@ -162,6 +178,7 @@ impl UpBody {
         limit: u64,
         state: Arc<ServiceState>,
         idle: Duration,
+        place: Option<Arc<Slot>>,
         h2: Option<Arc<H2Shared>>,
     ) -> (Self, Arc<ReqProgress>) {
         let progress = Arc::new(ReqProgress::default());
@@ -172,6 +189,7 @@ impl UpBody {
             state: Some(state),
             counted: 0,
             idle: IdleTimer::new(idle),
+            place,
             h2: h2.map(Reader::new),
         };
         (body, progress)
@@ -222,9 +240,12 @@ impl Body for UpBody {
                     // hop-by-hop and HTTP/1.1 upstreams rarely read them).
                     let Ok(data) = frame.into_data() else { continue };
                     // Counted as delivered once the app's connection has written it.
-                    let data = match &this.h2 {
-                        Some(h2) => h2.until_written(data),
-                        None => data,
+                    let data = match (&this.h2, &this.place) {
+                        (Some(h2), _) => h2.until_written(data),
+                        (None, Some(place)) if !data.is_empty() => {
+                            Bytes::from_owner(Piece { data, _place: place.clone() })
+                        }
+                        (None, _) => data,
                     };
                     let len = data.len() as u64;
                     if len > this.remaining {
@@ -277,12 +298,20 @@ impl Track {
         self.request.source()
     }
 
+    /// The request's place, for its upload.
+    pub fn place(&self) -> Option<Arc<Slot>> {
+        self.request.shared()
+    }
+
     /// An upgraded connection (a WebSocket) is a connection now, no longer a request in flight:
     /// its share goes over to the tunnel, shrunk to what a tunnel can hold (crate::relay), for
     /// as long as the tunnel lives.
-    pub fn release_request(&mut self) -> Option<Slot> {
+    pub fn release_request(&mut self) -> Option<Arc<Slot>> {
         let mut slot = self.request.release()?;
-        slot.shrink(crate::relay::TUNNEL_COST);
+        // The whole of it with an upload that is not over.
+        if let Some(slot) = Arc::get_mut(&mut slot) {
+            slot.shrink(crate::relay::TUNNEL_COST);
+        }
         Some(slot)
     }
 

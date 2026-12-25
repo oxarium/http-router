@@ -17,8 +17,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::harness::{
-    H2_END_STREAM, H2_HEADERS, H2_WINDOW_UPDATE, Stack, app_host, eventually, h2_await, h2_fill, h2_frame, h2_request,
-    rss_without_logs,
+    H2_DATA, H2_END_STREAM, H2_HEADERS, H2_WINDOW_UPDATE, Stack, app_host, eventually, h2_await, h2_fill, h2_frame,
+    h2_request, rss_without_logs,
 };
 
 /// Generous: the tests run on shared, loaded machines.
@@ -495,22 +495,24 @@ async fn an_answer_that_is_not_taken_keeps_its_place() {
     }
 }
 
-/// An app that answers at once and leaves the upload unread makes the router keep it: that counts, although the stream
-/// is long closed, and when the client is gone too, until the app's connection ends.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_upload_that_its_app_leaves_unread_counts_after_the_answer() {
-    let stack = Stack::start(&[]).await;
+/// The host of an app that answers an upload once it has its head and never reads the rest; its connections stay open
+/// until the task ends.
+async fn app_that_answers_first(stack: &Stack) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = tokio::spawn(async move {
-        let (mut conn, _) = listener.accept().await.unwrap();
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            head.push(conn.read_u8().await.unwrap());
+        let mut conns = tokio::task::JoinSet::new();
+        while let Ok((mut conn, _)) = listener.accept().await {
+            conns.spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(conn.read_u8().await.unwrap());
+                }
+                conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await.unwrap();
+                std::future::pending::<()>().await;
+                drop(conn);
+            });
         }
-        conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await.unwrap();
-        std::future::pending::<()>().await;
-        drop(conn);
     });
     let host = app_host("early");
     stack
@@ -519,6 +521,15 @@ async fn an_upload_that_its_app_leaves_unread_counts_after_the_answer() {
             r.host(&host, "early", Some("wild"));
         })
         .await;
+    (host, app)
+}
+
+/// An app that answers at once and leaves the upload unread makes the router keep it: that counts, although the stream
+/// is long closed, and when the client is gone too, until the app's connection ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_that_its_app_leaves_unread_counts_after_the_answer() {
+    let stack = Stack::start(&[]).await;
+    let (host, app) = app_that_answers_first(&stack).await;
     let used = || stack.router.requests.used();
     let mut conn = stack.h2_post(&host).await;
     let sent = tokio::time::timeout(3 * STEP, h2_fill(&mut conn)).await.expect("the upload's end");
@@ -531,6 +542,45 @@ async fn an_upload_that_its_app_leaves_unread_counts_after_the_answer() {
     assert!(used() >= least, "its client is gone: {} bytes of {sent} sent", used());
     app.abort();
     eventually("the shares to be given back", STEP, || async { used() == 0 }).await;
+}
+
+/// A request that was answered before its upload has ended has a connection to its app until then, and its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_has_its_place_until_its_upload_has_ended() {
+    let stack = Stack::start(&[]).await;
+    let (host, _app) = app_that_answers_first(&stack).await;
+    let used = || stack.router.requests.used();
+    let mut conn = stack.h2_post(&host).await;
+    h2_await(&mut conn, H2_DATA, 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(used() > 0, "the upload may still go on");
+    let mut end = Vec::new();
+    h2_frame(&mut end, H2_DATA, H2_END_STREAM, 1, &[]);
+    conn.write_all(&end).await.unwrap();
+    eventually("the place to be given back", STEP, || async { used() == 0 }).await;
+}
+
+/// Over HTTP/1.1 what the app has not read of an upload waits in its connection, also when the client is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_has_its_place_until_its_app_has_taken_the_upload() {
+    let stack = Stack::start(&[]).await;
+    let (host, app) = app_that_answers_first(&stack).await;
+    let used = || stack.router.requests.used();
+    let mut conn = client::tls_connect(stack.https, &host, &stack.tls()).await.unwrap();
+    let head = format!("POST /up HTTP/1.1\r\nhost: {host}\r\ncontent-length: {}\r\n\r\n", 64 << 20);
+    conn.write_all(head.as_bytes()).await.unwrap();
+    // Until nothing more is taken.
+    let data = [0u8; 16 << 10];
+    let mut sent = 0;
+    while tokio::time::timeout(Duration::from_millis(500), conn.write_all(&data)).await.is_ok_and(|w| w.is_ok()) {
+        sent += data.len();
+    }
+    assert!(sent > 0 && used() > 0, "its client is there: {} of {sent} bytes", used());
+    drop(conn);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(used() > 0, "its client is gone after {sent} bytes");
+    app.abort();
+    eventually("the place to be given back", STEP, || async { used() == 0 }).await;
 }
 
 /// The console's host with the registry mounted at `/v2` (self-host.md), its limits as the

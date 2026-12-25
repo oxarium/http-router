@@ -31,7 +31,8 @@
 //!
 //! An answer is taken from the router at once too, its last piece or a head without a body, and
 //! kept by h2 until the client takes it. So a request has its place among those in flight until
-//! the end of its answer is on the wire ([`Place`]), not until the router is done with it.
+//! the end of its answer is on the wire ([`Place`]), not until the router is done with it; and
+//! until its upload is over, which may be later.
 //!
 //! What h2 needed for the most streams that were open at once it keeps as long as the connection
 //! lives. That is in no budget, as a browser that has loaded a page rightly has it: while memory
@@ -89,7 +90,7 @@ pub struct H2Shared {
     served: AtomicUsize,
     /// The places of requests that were served while h2 still has their answers ([`Place`]), and
     /// how many they are.
-    places: Mutex<Vec<Slot>>,
+    places: Mutex<Vec<Arc<Slot>>>,
     kept: AtomicUsize,
     /// What h2 keeps for the most streams that were open at once.
     tables: AtomicU64,
@@ -141,7 +142,7 @@ impl H2Shared {
     }
 
     /// A request was served; its answer is h2's now, with the place that it had.
-    fn handed_over(&self, place: Option<Slot>) {
+    fn handed_over(&self, place: Option<Arc<Slot>>) {
         self.served.fetch_sub(1, Ordering::SeqCst);
         let mut places = lock(&self.places);
         places.extend(place);
@@ -150,7 +151,7 @@ impl H2Shared {
 
     /// Gives back the places of answers that are written: h2 has one for each stream that is open
     /// and not served.
-    fn give_back(&self, places: &mut Vec<Slot>) {
+    fn give_back(&self, places: &mut Vec<Arc<Slot>>) {
         let waiting = self.open.load(Ordering::SeqCst).saturating_sub(self.served.load(Ordering::SeqCst));
         places.truncate(waiting);
         if places.is_empty() && places.capacity() > 8 {
@@ -242,10 +243,11 @@ impl Drop for Reader {
 }
 
 /// A request's place among those in flight (crate::limits). Over HTTP/2 it stays taken when the
-/// request was served, until the end of its answer is on the wire.
+/// request was served, until the end of its answer is on the wire. Its upload has it too
+/// ([`Self::shared`]): an app may answer before that has ended.
 #[derive(Default)]
 pub struct Place {
-    slot: Option<Slot>,
+    slot: Option<Arc<Slot>>,
     h2: Option<Arc<H2Shared>>,
 }
 
@@ -263,7 +265,12 @@ impl Place {
     }
 
     pub fn keep(&mut self, slot: Slot) {
-        self.slot = Some(slot);
+        self.slot = Some(Arc::new(slot));
+    }
+
+    /// The place for something else of the request: it is given back when both are over.
+    pub fn shared(&self) -> Option<Arc<Slot>> {
+        self.slot.clone()
     }
 
     pub fn is_taken(&self) -> bool {
@@ -272,11 +279,11 @@ impl Place {
 
     /// The address that it is counted for.
     pub fn source(&self) -> Option<Source> {
-        self.slot.as_ref().and_then(Slot::source)
+        self.slot.as_ref().and_then(|slot| slot.source())
     }
 
     /// The place itself, for a request that becomes something else.
-    pub fn release(&mut self) -> Option<Slot> {
+    pub fn release(&mut self) -> Option<Arc<Slot>> {
         self.slot.take()
     }
 }
