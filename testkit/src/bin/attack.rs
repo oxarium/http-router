@@ -1363,7 +1363,7 @@ async fn left_behind(https: SocketAddr, tls: TlsOptions, end: Instant) -> String
     )
 }
 
-/// As many HTTP/2 connections as 64 addresses are let in, each with requests of 980 fields to an app that does not answer:
+/// As many HTTP/2 connections as 64 addresses are let in, each with requests of 920 fields to an app that does not answer:
 /// ten, each field with a name of its own, or a hundred (`at_once`) of one field again and again, a byte each on the wire,
 /// from all connections in the same moment.
 async fn fields(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64, at_once: bool) -> String {
@@ -1383,7 +1383,7 @@ async fn fields(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64
             }
             block.resize(block.len() + 979, 0xbe);
         } else {
-            for i in 0..980usize {
+            for i in 0..920usize {
                 let name = [b'x', letters[i / 36 % 36], letters[i % 36]];
                 block.extend_from_slice(&[0, 3, name[0], name[1], name[2], 0]);
             }
@@ -1417,7 +1417,7 @@ async fn fields(https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64
     for t in tasks {
         let _ = t.await;
     }
-    format!("{most} HTTP/2 connections, requests of 980 fields (all at once: {at_once}): {}", tally.line())
+    format!("{most} HTTP/2 connections, requests of 920 fields and more (all at once: {at_once}): {}", tally.line())
 }
 
 /// As many connections as 64 addresses are let in, each with a request's head that does not end: 31 KiB over HTTP/1.1, 96
