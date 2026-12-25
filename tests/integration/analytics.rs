@@ -6,9 +6,13 @@ use std::time::Duration;
 
 use http::Method;
 use oxarium_http_router::analytics::{PER_ADDRESS_PER_MINUTE, SCRIPT};
+use oxarium_http_router::config::REQUEST_HEAD_COST;
 use oxarium_http_router_testkit::client::{self, H1};
 use oxarium_http_router_testkit::routes::{ServiceSpec, UpstreamSpec};
 use oxarium_http_router_testkit::upstream::{Upstream, echo};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
 
 use crate::harness::{Stack, app_host, eventually};
 
@@ -205,5 +209,69 @@ async fn one_address_counts_sixty_events_a_minute() {
     } else {
         // The minute turned while sending: the limit started over once.
         assert!((u64::from(PER_ADDRESS_PER_MINUTE)..=sent).contains(&counted), "counted {counted}");
+    }
+}
+
+/// A connection from 127.0.0.`last` with an event's head sent, and nothing yet of its body.
+async fn begin_event(stack: &Stack, host: &str, last: u8, len: usize) -> TlsStream<TcpStream> {
+    let from = std::net::IpAddr::from([127, 0, 0, last]);
+    let mut conn = client::tls_connect_from(Some(from), stack.https, host, &stack.tls()).await.unwrap();
+    let head = format!(
+        "POST /_oxarium/e HTTP/1.1\r\nhost: {host}\r\norigin: https://{host}\r\nuser-agent: {BROWSER}\r\n\
+         content-length: {len}\r\n\r\n"
+    );
+    conn.write_all(head.as_bytes()).await.unwrap();
+    conn
+}
+
+async fn answer(conn: &mut TlsStream<TcpStream>) -> String {
+    tokio::time::timeout(Duration::from_secs(20), client::read_head(conn)).await.expect("an answer").unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_has_its_place_before_its_body_is_read() {
+    let stack = Stack::start(&[]).await;
+    let app = Upstream::start(echo("app")).await;
+    let host = collecting(&stack, "shop", &app, None).await;
+    let event = r#"{"name":"pageview","path":"/slowly"}"#;
+    let mut conn = begin_event(&stack, &host, 1, event.len()).await;
+    let used = || stack.router.requests.used();
+    let place = REQUEST_HEAD_COST + event.len();
+    eventually("the event's place", Duration::from_secs(10), || async { used() == place }).await;
+    for byte in event.as_bytes() {
+        assert_eq!(used(), place, "while its body arrives");
+        conn.write_all(std::slice::from_ref(byte)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let head = answer(&mut conn).await;
+    assert!(head.starts_with("HTTP/1.1 202 "), "{head}");
+    eventually("the place to be free", Duration::from_secs(10), || async { used() == 0 }).await;
+    eventually("the event", Duration::from_secs(10), || async { !events(&stack, "shop").is_empty() }).await;
+    assert_eq!(events(&stack, "shop")[0]["path"], "/slowly");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_without_a_place_is_refused() {
+    // Room for 8 requests without a body: an address gets less than 4 with one.
+    let budget = (8 * REQUEST_HEAD_COST).to_string();
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_REQUEST_BUDGET_BYTES", &budget)]).await;
+    let app = Upstream::start(echo("app")).await;
+    let host = collecting(&stack, "shop", &app, None).await;
+    let event = r#"{"name":"pageview","path":"/"}"#;
+    let mut waiting = Vec::new();
+    for _ in 0..3 {
+        waiting.push(begin_event(&stack, &host, 1, event.len()).await);
+    }
+    let three = 3 * (REQUEST_HEAD_COST + event.len());
+    eventually("three places", Duration::from_secs(10), || async { stack.router.requests.used() == three }).await;
+    let mut fourth = begin_event(&stack, &host, 1, event.len()).await;
+    let head = answer(&mut fourth).await.to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 503 ") && head.contains("x-oxarium-error: overloaded"), "{head}");
+    // Another client's event is taken meanwhile, and the three are when their bodies come.
+    waiting.push(begin_event(&stack, &host, 2, event.len()).await);
+    for mut conn in waiting {
+        conn.write_all(event.as_bytes()).await.unwrap();
+        let head = answer(&mut conn).await;
+        assert!(head.starts_with("HTTP/1.1 202 "), "{head}");
     }
 }

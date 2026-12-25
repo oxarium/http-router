@@ -12,7 +12,9 @@ use oxarium_http_router_testkit::pki::TestPki;
 use oxarium_http_router_testkit::routes::{ServiceSpec, UpstreamSpec};
 use oxarium_http_router_testkit::upstream::{Reserved, Upstream, echo};
 
-use crate::harness::{Stack, app_host, eventually};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::harness::{H2_DATA, H2_END_STREAM, Stack, app_host, eventually, h2_frame};
 
 /// An app instance that is asleep: its address refuses connections until
 /// the agent "starts the container".
@@ -505,4 +507,60 @@ async fn releasing_holds_requests_for_new_routes() {
     let held = state.counters.held.load(Ordering::Relaxed);
     assert_eq!(conn.get(&host, "/").await.unwrap().status, 503);
     assert_eq!(state.counters.held.load(Ordering::Relaxed), held, "the request was held");
+}
+
+/// While an instance wakes nobody reads what is uploaded. It counts for what it makes the router
+/// hold, however short its frames are and whatever comes between them, and reaches the app whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_uploaded_while_an_instance_wakes_counts_for_what_it_keeps() {
+    const WAIT: Duration = Duration::from_secs(20);
+    let stack = Stack::start(&[]).await;
+    let app = SleepingApp::new();
+    let agent = FakeAgent::start(&stack.fleet, "node-7", app.waker(Duration::from_secs(8))).await;
+    let host = sleeping_service(&stack, "napper", &app, &agent).await;
+    let used = || stack.router.requests.used() as u64;
+    let head = oxarium_http_router::config::REQUEST_HEAD_COST as u64;
+    let free = oxarium_http_router::h2gate::FREE;
+
+    // 4 000 frames of one byte: a few buffers of 8 KiB, and a line of 256 bytes for each frame.
+    let mut short = stack.h2_post(&host).await;
+    let mut out = Vec::new();
+    for _ in 0..4_000 {
+        h2_frame(&mut out, H2_DATA, 0, 1, b"x");
+    }
+    short.write_all(&out).await.unwrap();
+    let least = head + 4_000 * 256 - free;
+    eventually("4 000 frames to count", WAIT, || async { used() >= least }).await;
+
+    // 100 more, each with 8 KiB of a kind of frame nobody knows after it: a buffer for each.
+    let before = used();
+    let mut sparse = stack.h2_post(&host).await;
+    let mut out = Vec::new();
+    for _ in 0..100 {
+        h2_frame(&mut out, H2_DATA, 0, 1, b"x");
+        h2_frame(&mut out, 0xfa, 0, 0, &[0; 8 << 10]);
+    }
+    sparse.write_all(&out).await.unwrap();
+    let least = before + head + 100 * (8 << 10) - free;
+    eventually("100 buffers to count", WAIT, || async { used() >= least }).await;
+    assert_eq!(app.requests(), 0, "the instance was not to wake before");
+
+    // The app gets every byte.
+    for (stream, len) in [(&mut short, 4_000), (&mut sparse, 100)] {
+        let mut end = Vec::new();
+        h2_frame(&mut end, H2_DATA, H2_END_STREAM, 1, &[]);
+        stream.write_all(&end).await.unwrap();
+        let expected = format!("\"body_len\":{len},");
+        let mut answer = Vec::new();
+        tokio::time::timeout(WAIT, async {
+            while !String::from_utf8_lossy(&answer).contains(&expected) {
+                assert!(stream.read_buf(&mut answer).await.unwrap() > 0, "{}", String::from_utf8_lossy(&answer));
+            }
+        })
+        .await
+        .expect("the app's answer");
+    }
+    // h2's list of the 4 000 frames stays until the connection ends.
+    drop((short, sparse));
+    eventually("everything to be given back", WAIT, || async { used() == 0 }).await;
 }
