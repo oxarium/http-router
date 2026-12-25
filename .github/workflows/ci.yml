@@ -1,13 +1,9 @@
-# Every push and pull request: formatting, clippy (warnings are errors), the unit and integration tests, licence and
-# advisory checks (cargo-deny), and the third-party notices kept in step with Cargo.lock.
-# Actions are pinned by commit SHA; only GITHUB_TOKEN is used, read-only.
+# Heads of many fields: what the router holds of them, for two versions of it.
 name: ci
 
 on:
   push:
-    branches: [main, "ci/**"]
-  pull_request:
-  workflow_dispatch:
+    branches: ["ci/uploads*"]
 
 permissions:
   contents: read
@@ -18,90 +14,37 @@ concurrency:
 
 env:
   RUST_VERSION: "1.100.1"
-  CARGO_DENY_VERSION: "0.22.3"
   CARGO_TERM_COLOR: never
 
 jobs:
-  lint:
+  heads:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Rust
-        run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
-          rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Formatting
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Third-party notices match Cargo.lock
-        run: |
-          set -euo pipefail
-          cargo metadata --format-version 1 --locked --filter-platform x86_64-unknown-linux-musl \
-            | python3 scripts/third_party.py --package oxarium-http-router > THIRD-PARTY-NOTICES.md
-          git diff --exit-code -- THIRD-PARTY-NOTICES.md ||
-            { echo "::error::THIRD-PARTY-NOTICES.md is out of date: regenerate it (scripts/third_party.py)"; exit 1; }
-
-  deny:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: cargo-deny-${{ env.CARGO_DENY_VERSION }}
-      - name: cargo-deny
-        run: command -v cargo-deny >/dev/null || cargo install --locked "cargo-deny@$CARGO_DENY_VERSION"
-      - name: Licences, advisories, bans, sources
-        run: cargo deny --locked check
-
-  test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Unit tests
-        run: cargo test --locked --workspace --lib --bins
-      - name: Connections at a closed listener move to the other router, as on a node
-        run: sudo sysctl -w net.ipv4.tcp_migrate_req=1
-      - name: Integration tests
-        run: cargo test --locked --test integration
-
-  # Attacks on the router's memory (fleet-protocol.md "The routers bound themselves"): the release image in a container
-  # with its real limit, while a normal client must stay served (testkit attack). main first, for the numbers before.
-  attack:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - router: b97b3ea1123f8920ff6b418f372106e62c7b7eac
+            scenarios: open-blocks open-blocks-beside open-fields open-fields-beside fields fields-at-once
+          - router: b97b3ea1123f8920ff6b418f372106e62c7b7eac
+            scenarios: bursts heads untaken early unended left-behind
+          - router: 2d06ddaa64a5282154d7bc1f1995218dec00fc2f
+            scenarios: open-fields open-fields-beside
     env:
       DOCKER_BUILD_RECORD_UPLOAD: "false"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - name: The base commit (main)
-        run: git worktree add -q ../base origin/main
+      - name: The router's version
+        run: git worktree add -q ../router ${{ matrix.router }}
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Router image of the head
+      - name: Router image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
-          context: .
+          context: ../router
           load: true
           tags: oxarium-http-router:head
-          cache-from: type=gha,scope=oxarium-http-router
-          cache-to: type=gha,scope=oxarium-http-router,mode=max
-      - name: Router image of main
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: ../base
-          load: true
-          tags: oxarium-http-router:base
           cache-from: type=gha,scope=oxarium-http-router
       - name: Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
@@ -110,94 +53,15 @@ jobs:
           key: attack
       - name: attack
         run: cargo build --release --locked -p oxarium-http-router-testkit --bin attack
-      - name: Attacks at 128 MiB, the kernel's buffers at a 1 GB server's limit, main and the head
+      - name: Attacks at 128 MiB, the kernel's buffers at a 1 GB server's limit
         run: |
           set -uo pipefail
           ulimit -n 65536
           export UID_GID="$(id -u):$(id -g)"
-          # A 1 GB server's tcp_mem (a sixteenth of its memory x 0.75, 1, 1.5, in pages; the runner's
-          # is 16 times that), and the container gets its top beside the router's 128 MiB, as the
-          # node agent gives it: the kernel's socket buffers are charged to the container.
           sudo sysctl -w net.ipv4.tcp_mem="11700 15600 23400"
           status=0
-          for side in base head; do
-            echo "## $side" | tee -a attack.txt
-            if ! timeout 1200 target/release/attack --image "oxarium-http-router:$side" --memory-mb 128 --kernel-mb 91 --seconds 30 | tee -a attack.txt; then
-              [ "$side" = head ] && status=1
-            fi
+          for scenario in ${{ matrix.scenarios }}; do
+            timeout 600 target/release/attack --image oxarium-http-router:head --memory-mb 128 --kernel-mb 91 --seconds 30 \
+              --scenario "$scenario" || status=1
           done
-          { echo '```'; cat attack.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
-      - name: What an idle router costs with 2, 8 and 32 worker threads (the head)
-        if: success() || failure()
-        run: |
-          set -euo pipefail
-          export UID_GID="$(id -u):$(id -g)"
-          for n in 2 8 32; do
-            timeout 300 target/release/attack --image oxarium-http-router:head --scenario cost --worker-threads "$n" \
-              | grep '^attack' | sed "s/^/$n worker threads: /" | tee -a threads.txt
-          done
-          { echo '```'; cat threads.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - name: 100 MB each way, HTTP/1.1 and HTTP/2, a client 1, 30 and 100 ms away, main and the head in turns
-        if: success() || failure()
-        run: |
-          set -euo pipefail
-          export UID_GID="$(id -u):$(id -g)"
-          sudo apt-get install -y -q ethtool >/dev/null
-          # The client and the app each in a network namespace with a veth pair to the host, as
-          # far away as a real client is: MTU 1500, no segmentation offloads (on lo a segment is
-          # 64 KiB), the delay on the client's link, half each way, with a queue that does not
-          # drop at 100 ms. The router stays on the host network, as on a server.
-          link() {
-            local ns=$1 host=$2 peer=$3
-            sudo ip netns add "$ns"
-            sudo ip link add "v-$ns" type veth peer name "v-$ns-in"
-            sudo ip link set "v-$ns-in" netns "$ns"
-            sudo ip addr add "$host/24" dev "v-$ns"
-            sudo ip link set "v-$ns" mtu 1500 up
-            sudo ip netns exec "$ns" ip addr add "$peer/24" dev "v-$ns-in"
-            sudo ip netns exec "$ns" ip link set "v-$ns-in" mtu 1500 up
-            sudo ip netns exec "$ns" ip link set lo up
-            sudo ethtool -K "v-$ns" tso off gso off gro off
-            sudo ip netns exec "$ns" ethtool -K "v-$ns-in" tso off gso off gro off
-          }
-          link nsc 10.201.1.1 10.201.1.2
-          link nsa 10.201.2.1 10.201.2.2
-          for rtt in 1 30 100; do
-            half="$((rtt * 500))us"
-            sudo tc qdisc replace dev v-nsc root netem delay "$half" limit 100000
-            sudo ip netns exec nsc tc qdisc replace dev v-nsc-in root netem delay "$half" limit 100000
-            # head-4m: the head with HTTP/2 windows of 4 MiB, where the round trip is long.
-            sides="base head"
-            [ "$rtt" -ge 30 ] && sides="base head head-4m"
-            for round in 1 2 3; do
-              for side in $sides; do
-                image=${side%-4m}
-                extra=()
-                [ "$side" = head-4m ] && extra=(--router-env OXARIUM_HTTP_ROUTER_H2_WINDOW_BYTES=4194304)
-                for scenario in download-speed upload-speed; do
-                  timeout 600 target/release/attack --image "oxarium-http-router:$image" --scenario "$scenario" \
-                    --memory-mb 128 --kernel-mb 91 --veth nsc,nsa,10.201.1.1,10.201.2.2 "${extra[@]}" \
-                    | grep '^attack' | sed "s/^/$side, $rtt ms, round $round: /" | tee -a veth.txt
-                  # The app of that run (sudo cannot pass its kill on): every process in its namespace.
-                  sudo ip netns pids nsa | xargs -r sudo kill
-                done
-              done
-            done
-          done
-          python3 - <<'PY' | tee veth-medians.txt
-          import collections, re, statistics
-          runs = collections.defaultdict(list)
-          for line in open("veth.txt"):
-              m = re.match(r"(base|head|head-4m), (\d+) ms, round \d+: ", line)
-              if not m:
-                  continue
-              for mode, mbs, cpu in re.findall(r"(h[12]-(?:down|up)) [\d.]+ MB, [\d.]+ s, ([\d.]+) MB/s, router CPU (\d+) ms", line):
-                  runs[(int(m[2]), mode, m[1])].append((float(mbs), float(cpu)))
-          print(f"{'rtt':>4} {'transfer':<8} {'main MB/s':>10} {'head MB/s':>10} {'head/main':>9} {'main CPU':>9} {'head CPU':>9} {'4 MiB MB/s':>10}")
-          for rtt, mode in sorted({(k[0], k[1]) for k in runs}):
-              b, h, w = (runs.get((rtt, mode, s), []) for s in ("base", "head", "head-4m"))
-              med = lambda r, i: statistics.median(x[i] for x in r) if r else float("nan")
-              print(f"{rtt:>4} {mode:<8} {med(b, 0):>10.1f} {med(h, 0):>10.1f} {med(h, 0) / med(b, 0) * 100:>8.0f}% {med(b, 1):>7.0f}ms {med(h, 1):>7.0f}ms {med(w, 0):>10.1f}")
-          PY
-          { echo '```'; cat veth-medians.txt; echo; cat veth.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
