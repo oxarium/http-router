@@ -113,11 +113,16 @@ impl H2Shared {
     fn let_go(&self) {
         let let_go = self.let_go.fetch_add(1, Ordering::SeqCst) + 1;
         self.wait.wake();
-        // The last one, after the whole body was taken: nothing else may come that would make the
-        // gate give its shares back.
-        if self.held() > 0 && self.readers.load(Ordering::SeqCst) == 0 && let_go == self.out.load(Ordering::SeqCst) {
+        // The last one, after the whole body was taken.
+        if self.holds_for_nobody() && let_go == self.out.load(Ordering::SeqCst) {
             self.look_again();
         }
+    }
+
+    /// Whether the gate has shares while no body is on its way and no answer is to come: then
+    /// nothing else may make it give them back.
+    fn holds_for_nobody(&self) -> bool {
+        self.held() > 0 && self.open.load(Ordering::SeqCst) == 0 && self.readers.load(Ordering::SeqCst) == 0
     }
 
     /// Wakes the gate's task.
@@ -137,27 +142,36 @@ impl H2Shared {
     /// `open` streams wait for the end of their answer on the wire.
     fn waiting(&self, open: usize) {
         if open < self.open.swap(open, Ordering::SeqCst) {
-            self.give_back(&mut lock(&self.places));
+            self.keep_places(None);
         }
     }
 
     /// A request was served; its answer is h2's now, with the place that it had.
     fn handed_over(&self, place: Option<Arc<Slot>>) {
         self.served.fetch_sub(1, Ordering::SeqCst);
-        let mut places = lock(&self.places);
-        places.extend(place);
-        self.give_back(&mut places);
+        self.keep_places(place);
     }
 
-    /// Gives back the places of answers that are written: h2 has one for each stream that is open
-    /// and not served.
-    fn give_back(&self, places: &mut Vec<Arc<Slot>>) {
-        let waiting = self.open.load(Ordering::SeqCst).saturating_sub(self.served.load(Ordering::SeqCst));
-        places.truncate(waiting);
-        if places.is_empty() && places.capacity() > 8 {
-            *places = Vec::new();
-        }
+    /// Answers that h2 has: one for each stream that is open and not served.
+    fn answers(&self) -> usize {
+        self.open.load(Ordering::SeqCst).saturating_sub(self.served.load(Ordering::SeqCst))
+    }
+
+    /// Keeps `more` too, and as many places as h2 has answers: the others go back, after the lock.
+    fn keep_places(&self, more: Option<Arc<Slot>>) {
+        let mut places = lock(&self.places);
+        places.extend(more);
+        let answers = self.answers();
+        let written = if answers == 0 {
+            std::mem::take(&mut *places)
+        } else if places.len() > answers {
+            places.split_off(answers)
+        } else {
+            Vec::new()
+        };
         self.kept.store(places.len(), Ordering::Relaxed);
+        drop(places);
+        drop(written);
     }
 
     /// What h2 keeps for the most streams that were open at once.
@@ -234,8 +248,8 @@ impl Reader {
 /// To be dropped after the body itself.
 impl Drop for Reader {
     fn drop(&mut self) {
-        if self.0.readers.fetch_sub(1, Ordering::SeqCst) == 1 && self.0.held() > 0 {
-            // What was not read of it is thrown away.
+        // What was not read of it is thrown away.
+        if self.0.readers.fetch_sub(1, Ordering::SeqCst) == 1 && self.0.holds_for_nobody() {
             self.0.look_again();
         }
         self.0.wait.wake();
@@ -257,8 +271,8 @@ impl Place {
         if let Some(h2) = &h2 {
             h2.served.fetch_add(1, Ordering::SeqCst);
             // Its stream was open before: until now it looked like one more answer that waits.
-            if h2.kept.load(Ordering::Relaxed) > 0 {
-                h2.give_back(&mut lock(&h2.places));
+            if h2.kept.load(Ordering::Relaxed) > h2.answers() {
+                h2.keep_places(None);
             }
         }
         Self { slot: None, h2 }
