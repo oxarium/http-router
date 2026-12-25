@@ -2,6 +2,7 @@
 //! routers bound themselves"): connections and requests in flight, all together and per client
 //! address.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,11 +95,12 @@ impl Limit {
             return None;
         }
         if let Some(source) = source {
-            let mine = used.by_source.get(&source).copied().unwrap_or(0);
-            if !source_may_take(self.total, used.all, mine, amount) {
-                return None;
+            let may_take = |mine| source_may_take(self.total, all - amount, mine, amount);
+            match used.by_source.entry(source) {
+                Entry::Occupied(mut mine) if may_take(*mine.get()) => *mine.get_mut() += amount,
+                Entry::Vacant(none) if may_take(0) => _ = none.insert(amount),
+                _ => return None,
             }
-            *used.by_source.entry(source).or_insert(0) += amount;
         }
         used.all = all;
         Some(Slot { limit: self.clone(), source, amount })
@@ -154,6 +156,26 @@ impl Limit {
 
     pub fn used(&self) -> usize {
         self.used.lock().unwrap_or_else(PoisonError::into_inner).all
+    }
+
+    /// `amount` is free again; who then fits is woken.
+    fn give_back(&self, source: Option<Source>, amount: usize) {
+        let wake = {
+            let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+            used.all -= amount;
+            if let Some(source) = source
+                && let Entry::Occupied(mut mine) = used.by_source.entry(source)
+            {
+                *mine.get_mut() -= amount;
+                if *mine.get() == 0 {
+                    mine.remove();
+                }
+            }
+            next_in_line(self, &mut used)
+        };
+        for w in wake {
+            w.wake();
+        }
     }
 }
 
@@ -231,43 +253,13 @@ impl Slot {
         }
         let less = self.amount - to;
         self.amount = to;
-        let wake = {
-            let mut used = self.limit.used.lock().unwrap_or_else(PoisonError::into_inner);
-            used.all -= less;
-            if let Some(source) = self.source
-                && let Some(n) = used.by_source.get_mut(&source)
-            {
-                *n -= less;
-                if *n == 0 {
-                    used.by_source.remove(&source);
-                }
-            }
-            next_in_line(&self.limit, &mut used)
-        };
-        for w in wake {
-            w.wake();
-        }
+        self.limit.give_back(self.source, less);
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let wake = {
-            let mut used = self.limit.used.lock().unwrap_or_else(PoisonError::into_inner);
-            used.all -= self.amount;
-            if let Some(source) = self.source
-                && let Some(n) = used.by_source.get_mut(&source)
-            {
-                *n -= self.amount;
-                if *n == 0 {
-                    used.by_source.remove(&source);
-                }
-            }
-            next_in_line(&self.limit, &mut used)
-        };
-        for w in wake {
-            w.wake();
-        }
+        self.limit.give_back(self.source, self.amount);
     }
 }
 
