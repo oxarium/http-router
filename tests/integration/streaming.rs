@@ -16,7 +16,10 @@ use oxarium_http_router_testkit::upstream::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::harness::{Stack, app_host, eventually, rss_without_logs};
+use crate::harness::{
+    H2_END_STREAM, H2_HEADERS, H2_WINDOW_UPDATE, Stack, app_host, eventually, h2_await, h2_frame, h2_request,
+    rss_without_logs,
+};
 
 /// Generous: the tests run on shared, loaded machines.
 const STEP: Duration = Duration::from_secs(20);
@@ -450,6 +453,46 @@ async fn an_upload_goes_through_after_many_that_were_refused() {
     let len = 5 << 19;
     let resp = tokio::time::timeout(STEP, conn.send(upload(len))).await.expect("the upload stood still").unwrap();
     assert_eq!((resp.status, resp.json()["body_len"].as_u64()), (200, Some(len)));
+}
+
+/// An answer that its client does not take is kept for it: its request has its place among those in flight until it
+/// is taken, also when the answer is one of the router's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_is_not_taken_keeps_its_place() {
+    const STREAMS: u32 = 40;
+    let stack = Stack::start(&[]).await;
+    let app = Upstream::start(handler(|_| async { upstream::text(200, "a small answer") })).await;
+    let host = app_host("small");
+    stack
+        .update(|r| {
+            r.service(ServiceSpec::new("small", "env-a", "small").upstream(UpstreamSpec::running("small-1", app.addr)));
+            r.host(&host, "small", Some("wild"));
+        })
+        .await;
+    let used = || stack.router.requests.used();
+    let least = STREAMS as usize * oxarium_http_router::config::REQUEST_HEAD_COST;
+    for authority in [host.as_str(), "misdirected.example.test"] {
+        // SETTINGS_INITIAL_WINDOW_SIZE: of each answer's body one byte may come.
+        let mut conn = stack.h2_raw(&host, &[(0x4, 1)]).await;
+        let mut out = Vec::new();
+        for n in 0..STREAMS {
+            h2_request(&mut out, 2 * n + 1, H2_END_STREAM, "GET", "/", authority);
+        }
+        conn.write_all(&out).await.unwrap();
+        tokio::time::timeout(STEP, h2_await(&mut conn, H2_HEADERS, STREAMS as usize))
+            .await
+            .expect("the answers' heads");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(used() >= least, "{authority}: {} of {least} bytes", used());
+
+        let mut out = Vec::new();
+        for n in 0..STREAMS {
+            h2_frame(&mut out, H2_WINDOW_UPDATE, 0, 2 * n + 1, &60_000u32.to_be_bytes());
+        }
+        conn.write_all(&out).await.unwrap();
+        eventually("the places to be given back", STEP, || async { used() == 0 }).await;
+        drop(conn);
+    }
 }
 
 /// The console's host with the registry mounted at `/v2` (self-host.md), its limits as the

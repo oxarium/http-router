@@ -19,6 +19,7 @@ use tokio::time::Instant;
 use crate::analytics::{self, Reserved};
 use crate::body::{ReqProgress, RespBody, Track, UpBody};
 use crate::config::{LINE_PLACE, LINE_WAIT, REQUEST_HEAD_COST, request_body_cost};
+use crate::h2gate::{H2Shared, Place};
 use crate::headers::{self, Forwarding, RequestHost};
 use crate::io::{Counted, EofSignal, IdleStream};
 use crate::limits::{Slot, Source};
@@ -42,15 +43,22 @@ pub enum Listener {
 pub struct ConnInfo {
     pub peer: SocketAddr,
     pub listener: Listener,
-    /// An HTTP/2 connection's gate: told what of the request bodies was taken out of it.
-    pub h2: Option<Arc<crate::h2gate::H2Shared>>,
+    /// Whom an HTTP/2 connection is counted for; `None` for a trusted proxy.
+    pub source: Option<Source>,
+    /// An HTTP/2 connection's gate: told what of the request bodies was taken out of it, and what is served.
+    pub h2: Option<Arc<H2Shared>>,
     /// Whether it brought a request: one that did not was opened for a request that is still to come.
     pub asked: AtomicBool,
 }
 
 impl ConnInfo {
-    pub fn new(peer: SocketAddr, listener: Listener, h2: Option<Arc<crate::h2gate::H2Shared>>) -> Self {
-        Self { peer, listener, h2, asked: AtomicBool::new(false) }
+    pub fn new(peer: SocketAddr, listener: Listener) -> Self {
+        Self { peer, listener, source: None, h2: None, asked: AtomicBool::new(false) }
+    }
+
+    /// Over HTTP/2.
+    pub fn with_h2(self, h2: Arc<H2Shared>, source: Option<Source>) -> Self {
+        Self { source, h2: Some(h2), ..self }
     }
 
     /// A request came. Written once: every request of the connection reads what lies beside it.
@@ -74,14 +82,84 @@ fn wake_retry_pause(tries: u32) -> Duration {
     WAKE_RETRY_FIRST.saturating_mul(1 << tries.min(3)).min(WAKE_RETRY_MAX)
 }
 
-/// Serves one request of the `https` or `internal` listener.
-pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Incoming>) -> Response<RespBody> {
+/// Serves one request of the `https` or `internal` listener over HTTP/1.1.
+pub fn handle(
+    router: &Arc<Router>,
+    conn: &ConnInfo,
+    request: Request<Incoming>,
+) -> impl Future<Output = Response<RespBody>> {
+    let (parts, body) = request.into_parts();
+    serve(router, conn, parts, body, Place::default())
+}
+
+/// There is no room for another request, not even for one that is refused: its stream is reset.
+#[derive(Debug)]
+pub struct NoRoom;
+
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no room for another request")
+    }
+}
+
+impl std::error::Error for NoRoom {}
+
+/// Serves one request of an HTTP/2 connection. Whatever its answer is, h2 keeps it until the client takes it, so each
+/// has its place before anything else, the router's own answers too (crate::h2gate).
+pub async fn handle_h2(
+    router: &Arc<Router>,
+    conn: &ConnInfo,
+    request: Request<Incoming>,
+) -> Result<Response<RespBody>, NoRoom> {
+    let mut place = Place::of(conn.h2.clone());
+    let (parts, body) = request.into_parts();
+    let source = conn.source.or_else(|| counted_for(&parts.headers, conn.peer.ip().to_canonical(), true));
+    let slot = match router.requests.take(source, REQUEST_HEAD_COST) {
+        Some(slot) => slot,
+        // h2 goes on taking the body up to the stream's window while the request waits; it resets a stream that sends
+        // more than its content-length, so a known length bounds it.
+        None => match wait_in_line(router, source, REQUEST_HEAD_COST, &parts, arriving(&body)).await {
+            Ok(slot) => slot,
+            Err(waited) => {
+                return overloaded(router, &parts, waited.or_else(|| router.line.take(source, LINE_PLACE)), place);
+            }
+        },
+    };
+    place.keep(slot);
+    Ok(serve(router, conn, parts, body, place).await)
+}
+
+/// The answer to an HTTP/2 request that found no place. It has the one of the line, as h2 keeps it too.
+fn overloaded(
+    router: &Router,
+    parts: &http::request::Parts,
+    line: Option<Slot>,
+    mut place: Place,
+) -> Result<Response<RespBody>, NoRoom> {
+    let snapshot = router.routes.snapshot();
+    let route = headers::request_host(parts).and_then(|host| snapshot.hosts.get(host.name.as_str()));
+    match route.and_then(|route| route.route(parts.uri.path()).0) {
+        Some(service) => count_overloaded(router, service),
+        None => _ = router.overloaded.fetch_add(1, Ordering::Relaxed),
+    }
+    place.keep(line.ok_or(NoRoom)?);
+    let request_id = HeaderValue::from_bytes(&crate::rand::request_id()).ok();
+    Ok(pages::error(Reason::Overloaded, request_id.as_ref(), router.config.retry_after_s))
+}
+
+/// Serves a request, which over HTTP/2 has its `place` already.
+async fn serve(
+    router: &Arc<Router>,
+    conn: &ConnInfo,
+    parts: http::request::Parts,
+    body: Incoming,
+    mut place: Place,
+) -> Response<RespBody> {
     let started = Instant::now();
     let request_id = HeaderValue::from_bytes(&crate::rand::request_id()).unwrap_or(HeaderValue::from_static("-"));
     let config = &router.config;
     let refuse = |reason: Reason| pages::error(reason, Some(&request_id), config.retry_after_s);
 
-    let (parts, body) = request.into_parts();
     // hyper's own limit is the size of its read buffer, which a head that
     // arrives in few large reads can exceed; this one is exact.
     let head_len = headers::request_head_len(&parts);
@@ -128,7 +206,7 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
                 let (service, salt) = (service.clone(), snapshot.analytics_salt.clone());
                 drop(snapshot);
                 let from = Client { host: &host.name, peer, trusted, h2: conn.h2.as_deref() };
-                let answer = collect(router, &service, salt.as_deref(), kind, parts, body, &from).await;
+                let answer = collect(router, &service, salt.as_deref(), kind, parts, body, &from, place).await;
                 return answer.unwrap_or_else(|| refuse(Reason::Overloaded));
             }
             let prefix = path_route.map(|p| p.header.clone());
@@ -152,32 +230,29 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
     };
     drop(snapshot);
 
-    let source = counted_for(&parts.headers, peer, trusted);
-    // A request costs its send buffer and upstream buffers; with a body, also what of it may
-    // be sent before the app reads.
-    // An HTTP/2 body is counted as it arrives, where the connection is read (crate::h2gate).
-    let body_cost =
-        if conn.h2.is_some() { 0 } else { request_body_cost(body.is_end_stream(), body.size_hint().upper()) };
-    let cost = REQUEST_HEAD_COST + body_cost;
-    let request = match router.requests.take(source, cost) {
-        Some(slot) => slot,
-        // h2 goes on taking an HTTP/2 body up to the stream's window while the request waits;
-        // it resets a stream that sends more than its content-length, so a known length bounds
-        // it. An HTTP/1.1 body is not read meanwhile.
-        None => match wait_in_line(router, source, cost, &parts, arriving(conn.h2.is_some(), &body)).await {
-            Some(slot) => slot,
-            None => {
-                count_overloaded(router, &service);
-                return refuse(Reason::Overloaded);
-            }
-        },
-    };
+    if !place.is_taken() {
+        let source = counted_for(&parts.headers, peer, trusted);
+        // A request costs its send buffer and upstream buffers; with a body, also what of it may
+        // be sent before the app reads (an HTTP/2 body is counted as it arrives, where the
+        // connection is read).
+        let cost = REQUEST_HEAD_COST + request_body_cost(body.is_end_stream(), body.size_hint().upper());
+        let slot = match router.requests.take(source, cost) {
+            Some(slot) => Ok(slot),
+            // The body is not read meanwhile.
+            None => wait_in_line(router, source, cost, &parts, Some(0)).await,
+        };
+        let Ok(slot) = slot else {
+            count_overloaded(router, &service);
+            return refuse(Reason::Overloaded);
+        };
+        place.keep(slot);
+    }
     let forwarding =
         Forwarding { peer, trusted, proto, host: &host.raw, request_id: &request_id, prefix: prefix.as_ref() };
     // What the log line needs, only if there is one: all threads write to the count of a service.
     let logged = tracing::enabled!(tracing::Level::DEBUG).then(|| (service.clone(), parts.method.clone()));
     let response =
-        forward(router, service, parts, body, &forwarding, cookie_domain.as_deref(), started, request, conn.h2.clone())
+        forward(router, service, parts, body, &forwarding, cookie_domain.as_deref(), started, place, conn.h2.clone())
             .await;
     if let Some((service, method)) = logged {
         tracing::debug!(
@@ -214,13 +289,14 @@ struct Client<'a> {
     host: &'a str,
     peer: std::net::IpAddr,
     trusted: bool,
-    h2: Option<&'a crate::h2gate::H2Shared>,
+    h2: Option<&'a H2Shared>,
 }
 
 /// Answers `/_oxarium/a.js` and `/_oxarium/e` for a service that collects
 /// analytics (`contract/insights.md`, "Collection"). An event that is not
 /// kept is still answered `202`; `None` for one that finds no place among the
 /// requests in flight.
+#[allow(clippy::too_many_arguments)]
 async fn collect(
     router: &Router,
     service: &Service,
@@ -229,6 +305,7 @@ async fn collect(
     parts: http::request::Parts,
     body: Incoming,
     from: &Client<'_>,
+    mut place: Place,
 ) -> Option<Response<RespBody>> {
     let Some(collect) = &service.analytics else {
         return Some(analytics::bad_request());
@@ -241,16 +318,19 @@ async fn collect(
     };
     let &Client { host, peer, trusted, h2 } = from;
     // Before its body is read, and until it is answered.
-    let source = counted_for(&parts.headers, peer, trusted);
-    let cost = REQUEST_HEAD_COST + length;
-    let place = match router.requests.take(source, cost) {
-        Some(place) => Some(place),
-        None => wait_in_line(router, source, cost, &parts, arriving(h2.is_some(), &body)).await,
-    };
-    let Some(_place) = place else {
-        count_overloaded(router, service);
-        return None;
-    };
+    if !place.is_taken() {
+        let source = counted_for(&parts.headers, peer, trusted);
+        let cost = REQUEST_HEAD_COST + length;
+        let slot = match router.requests.take(source, cost) {
+            Some(slot) => Ok(slot),
+            None => wait_in_line(router, source, cost, &parts, Some(0)).await,
+        };
+        let Ok(slot) = slot else {
+            count_overloaded(router, service);
+            return None;
+        };
+        place.keep(slot);
+    }
     let copied = || {
         if let Some(h2) = h2 {
             h2.copied();
@@ -470,26 +550,26 @@ enum SendError {
 /// [`LINE_WAIT`]. Only one with a head of at most [`LINE_PLACE`] waits, and the line holds a
 /// thirty-second of the limit at that much each, shared by address as the budget is. Its body
 /// is not read meanwhile (HTTP/1.1); an HTTP/2 one waits when its head and its known length
-/// fit in the place. `None`: refused.
+/// fit in the place. An error is a refusal, with the place in the line of one that waited in vain.
 async fn wait_in_line(
     router: &Router,
     source: Option<Source>,
     cost: usize,
     parts: &http::request::Parts,
     arriving: Option<u64>,
-) -> Option<Slot> {
+) -> Result<Slot, Option<Slot>> {
     let start_line = parts.method.as_str().len() + parts.uri.to_string().len() + 11;
-    if headers::head_len(start_line, &parts.headers).saturating_add(arriving?) > LINE_PLACE as u64 {
-        return None;
+    let head = headers::head_len(start_line, &parts.headers);
+    if arriving.is_none_or(|body| head.saturating_add(body) > LINE_PLACE as u64) {
+        return Err(None);
     }
-    let _place = router.line.take(source, LINE_PLACE)?;
-    tokio::time::timeout(LINE_WAIT, router.requests.take_in_turn(source, cost)).await.ok()
+    let Some(place) = router.line.take(source, LINE_PLACE) else { return Err(None) };
+    tokio::time::timeout(LINE_WAIT, router.requests.take_in_turn(source, cost)).await.map_err(|_| Some(place))
 }
 
-/// What of a request's body may arrive while it waits in line: nothing over HTTP/1.1 (it is not
-/// read), an HTTP/2 body's known length, `None` when that is unknown.
-fn arriving(h2: bool, body: &Incoming) -> Option<u64> {
-    if !h2 || body.is_end_stream() { Some(0) } else { body.size_hint().exact() }
+/// What of an HTTP/2 request's body may arrive while it waits in line: its known length, `None` when that is unknown.
+fn arriving(body: &Incoming) -> Option<u64> {
+    if body.is_end_stream() { Some(0) } else { body.size_hint().exact() }
 }
 
 /// What the upstream request of every attempt is made from. Each makes its headers anew: few requests need a second
@@ -562,8 +642,8 @@ async fn forward(
     forwarding: &Forwarding<'_>,
     cookie_domain: Option<&str>,
     started: Instant,
-    request: Slot,
-    h2: Option<Arc<crate::h2gate::H2Shared>>,
+    request: Place,
+    h2: Option<Arc<H2Shared>>,
 ) -> Response<RespBody> {
     let config = &router.config;
     let mut track = Track::start(service.state.clone(), request);
@@ -1070,6 +1150,7 @@ mod future_sizes {
     #[test]
     fn the_futures_of_a_request() {
         let handle = size3::<&'static Arc<Router>, &'static ConnInfo, Request<Incoming>, _>(super::handle);
+        let handle_h2 = size3::<&'static Arc<Router>, &'static ConnInfo, Request<Incoming>, _>(super::handle_h2);
         let forward = size9::<
             &'static Arc<Router>,
             Arc<Service>,
@@ -1078,14 +1159,17 @@ mod future_sizes {
             &'static Forwarding<'static>,
             Option<&'static str>,
             Instant,
-            Slot,
-            Option<Arc<crate::h2gate::H2Shared>>,
+            Place,
+            Option<Arc<H2Shared>>,
             _,
         >(super::forward);
         let send = size5::<&'static Router, Conn, Request<Box<UpBody>>, &'static ReqProgress, Duration, _>(super::send);
         // Debug build sizes (measured: 4 176, 3 424, 1 808 bytes); a request holds the first, which
         // holds the other two.
-        assert!(handle <= 4608 && forward <= 3840 && send <= 2048, "futures: {handle}, {forward}, {send} bytes");
+        assert!(
+            handle <= 4608 && handle_h2 <= 5120 && forward <= 3840 && send <= 2048,
+            "futures: {handle}, over HTTP/2 {handle_h2}, {forward}, {send} bytes"
+        );
         // hyper's channel to an upstream keeps 32 slots of a request for the connection's life
         // (296 bytes with the body inline).
         let slot = std::mem::size_of::<Request<Box<UpBody>>>();
