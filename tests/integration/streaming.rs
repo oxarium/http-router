@@ -17,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::harness::{
-    H2_END_STREAM, H2_HEADERS, H2_WINDOW_UPDATE, Stack, app_host, eventually, h2_await, h2_frame, h2_request,
+    H2_END_STREAM, H2_HEADERS, H2_WINDOW_UPDATE, Stack, app_host, eventually, h2_await, h2_fill, h2_frame, h2_request,
     rss_without_logs,
 };
 
@@ -493,6 +493,44 @@ async fn an_answer_that_is_not_taken_keeps_its_place() {
         eventually("the places to be given back", STEP, || async { used() == 0 }).await;
         drop(conn);
     }
+}
+
+/// An app that answers at once and leaves the upload unread makes the router keep it: that counts, although the stream
+/// is long closed, and when the client is gone too, until the app's connection ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_that_its_app_leaves_unread_counts_after_the_answer() {
+    let stack = Stack::start(&[]).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(conn.read_u8().await.unwrap());
+        }
+        conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await.unwrap();
+        std::future::pending::<()>().await;
+        drop(conn);
+    });
+    let host = app_host("early");
+    stack
+        .update(|r| {
+            r.service(ServiceSpec::new("early", "env-a", "early").upstream(UpstreamSpec::running("early-1", addr)));
+            r.host(&host, "early", Some("wild"));
+        })
+        .await;
+    let used = || stack.router.requests.used();
+    let mut conn = stack.h2_post(&host).await;
+    let sent = tokio::time::timeout(3 * STEP, h2_fill(&mut conn)).await.expect("the upload's end");
+    // All but what the sockets on the way to the app took: a window of 4 MiB.
+    let least = 3 << 20;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(used() >= least, "its client is there: {} bytes of {sent} sent", used());
+    drop(conn);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(used() >= least, "its client is gone: {} bytes of {sent} sent", used());
+    app.abort();
+    eventually("the shares to be given back", STEP, || async { used() == 0 }).await;
 }
 
 /// The console's host with the registry mounted at `/v2` (self-host.md), its limits as the

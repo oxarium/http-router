@@ -16,7 +16,7 @@
 //!   is free or when the router has let go of a frame. What the router does not read stays with
 //!   the client.
 //! * A frame is given back when the app's connection has written it and dropped it
-//!   ([`until_written`]; hyper keeps up to 16 pieces queued for an upstream, which stay counted).
+//!   ([`Reader`]; hyper keeps up to 16 pieces queued for an upstream, which stay counted).
 //!   The list stays as long as it ever was, so that part is given back with the connection.
 //! * What h2 throws away (a stream the client or the app ended early) is given back when the
 //!   connection has no stream open that data came for, followed on the wire (opened by the
@@ -25,6 +25,9 @@
 //!   the client's. A stream is on the wire before its first DATA byte, so no data can be held
 //!   while none is open; a connection with a second upload open stays counted too high until
 //!   that one ends.
+//! * An app may answer before it has read the upload, and read on or never again: what h2 has for
+//!   it stays counted as long as its body lives ([`Reader`]), also when the stream is closed and
+//!   when the client's connection has ended.
 //!
 //! An answer is taken from the router at once too, its last piece or a head without a body, and
 //! kept by h2 until the client takes it. So a request has its place among those in flight until
@@ -40,7 +43,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take};
@@ -67,9 +70,13 @@ pub struct H2Shared {
     /// and those of them that nobody holds any more.
     out: AtomicU64,
     let_go: AtomicU64,
+    /// Request bodies on their way to an app ([`Reader`]).
+    readers: AtomicUsize,
     wait: Arc<Waiting>,
     /// The shares the gate holds now.
     held: AtomicU64,
+    /// Its shares when it ended: they go with the last piece or body that is still held.
+    left: Mutex<Vec<Slot>>,
     /// Streams that wait for the end of their answer on the wire.
     open: AtomicUsize,
     /// Requests that the router is serving.
@@ -84,8 +91,8 @@ pub struct H2Shared {
     /// Set when the watcher ends the connection (memory over three quarters); the gate then
     /// fails its reads and writes.
     ending: AtomicBool,
-    /// The gate's task while it holds shares and waits to read (only such a gate is ended).
-    end_waker: Mutex<Option<std::task::Waker>>,
+    /// The gate's task.
+    waker: Mutex<Option<Waker>>,
 }
 
 fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -95,13 +102,26 @@ fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
 impl H2Shared {
     /// A piece of a request body that was polled out of `Incoming` is dropped.
     fn let_go(&self) {
-        self.let_go.fetch_add(1, Ordering::AcqRel);
+        let let_go = self.let_go.fetch_add(1, Ordering::SeqCst) + 1;
         self.wait.wake();
+        // The last one, after the whole body was taken: nothing else may come that would make the
+        // gate give its shares back.
+        if self.held() > 0 && self.readers.load(Ordering::SeqCst) == 0 && let_go == self.out.load(Ordering::SeqCst) {
+            self.look_again();
+        }
+    }
+
+    /// Wakes the gate's task.
+    fn look_again(&self) {
+        let waker = lock(&self.waker).clone();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 
     /// A piece of a request body was polled out of `Incoming`, copied and dropped.
     pub fn copied(&self) {
-        self.out.fetch_add(1, Ordering::AcqRel);
+        self.out.fetch_add(1, Ordering::SeqCst);
         self.let_go();
     }
 
@@ -151,10 +171,7 @@ impl H2Shared {
     /// Ends the connection: its gate's next read or write fails.
     pub fn end(&self) {
         self.ending.store(true, Ordering::Release);
-        let waker = lock(&self.end_waker).take();
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        self.look_again();
         // A gate that waits for a share has its waker there.
         self.wait.wake();
     }
@@ -166,6 +183,38 @@ impl H2Shared {
 
 fn ended() -> io::Error {
     io::Error::other("ended: memory over, uploads held without moving")
+}
+
+/// A request body on its way to an app. What h2 has for it counts as long as this lives, also when
+/// the stream has ended on the wire: an app may answer first and read on, or never again.
+pub struct Reader(Arc<H2Shared>);
+
+impl Reader {
+    pub fn new(shared: Arc<H2Shared>) -> Self {
+        shared.readers.fetch_add(1, Ordering::SeqCst);
+        Self(shared)
+    }
+
+    /// `data`, a piece of the body that was polled out of `Incoming`: counted as held until it is
+    /// dropped.
+    pub fn until_written(&self, data: Bytes) -> Bytes {
+        if data.is_empty() {
+            return data;
+        }
+        self.0.out.fetch_add(1, Ordering::SeqCst);
+        Bytes::from_owner(Held { data, shared: self.0.clone() })
+    }
+}
+
+/// To be dropped after the body itself.
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if self.0.readers.fetch_sub(1, Ordering::SeqCst) == 1 && self.0.held() > 0 {
+            // What was not read of it is thrown away.
+            self.0.look_again();
+        }
+        self.0.wait.wake();
+    }
 }
 
 /// A request's place among those in flight (crate::limits). Over HTTP/2 it stays taken when the
@@ -523,16 +572,6 @@ impl Drop for Held {
     }
 }
 
-/// `data`, a piece of a request body that was polled out of `Incoming`: counted as held until it
-/// is dropped.
-pub fn until_written(data: Bytes, shared: Arc<H2Shared>) -> Bytes {
-    if data.is_empty() {
-        return data;
-    }
-    shared.out.fetch_add(1, Ordering::AcqRel);
-    Bytes::from_owner(Held { data, shared })
-}
-
 /// A client's HTTP/2 stream with what it sends counted and bounded.
 pub struct H2Gate<S> {
     /// Its limit is set before each read ([`H2Gate::may_read`]).
@@ -548,8 +587,8 @@ pub struct H2Gate<S> {
     taken: u64,
     /// The reading paused after the last bytes came: h2 has handed over what it has.
     paused: bool,
-    /// The waker last left in `H2Shared::end_waker` (it is taken only when the connection ends).
-    end_parked: Option<std::task::Waker>,
+    /// The waker last left in `H2Shared::waker`.
+    parked: Option<Waker>,
     /// More streams open than this ends the connection (see [`H2Gate::new`]).
     most_open: usize,
     /// How many wait for the end of their answer, as `shared` was told.
@@ -573,7 +612,7 @@ impl<S: AsyncRead> H2Gate<S> {
             slots: Vec::new(),
             taken: 0,
             paused: false,
-            end_parked: None,
+            parked: None,
             most_open: 2 * max_streams as usize,
             told: 0,
         }
@@ -582,18 +621,24 @@ impl<S: AsyncRead> H2Gate<S> {
 
 impl<S> Drop for H2Gate<S> {
     fn drop(&mut self) {
-        // The answers go with the connection.
+        // The answers go with the connection. Of the uploads what apps have not read or their
+        // connections have not written is still there, and those have `shared` too.
         self.shared.waiting(0);
+        lock(&self.shared.left).append(&mut self.slots);
+        self.shared.held.store(0, Ordering::Release);
+        lock(&self.shared.waker).take();
     }
 }
 
 impl<S> H2Gate<S> {
     /// Asks what was taken out of h2 and let go since.
     fn look(&mut self) {
-        // In this order: what was let go had been taken out before.
-        let let_go = self.shared.let_go.load(Ordering::Acquire);
-        let out = self.shared.out.load(Ordering::Acquire);
-        self.kept.seen(out, let_go, self.paused && !self.streams.with_data());
+        // In this order: what was let go had been taken out before, and what a body has not taken
+        // out when it is dropped is thrown away.
+        let read = self.shared.readers.load(Ordering::SeqCst) > 0;
+        let let_go = self.shared.let_go.load(Ordering::SeqCst);
+        let out = self.shared.out.load(Ordering::SeqCst);
+        self.kept.seen(out, let_go, self.paused && !read && !self.streams.with_data());
     }
 
     /// Tells the service how many streams wait for the end of their answer.
@@ -683,8 +728,8 @@ impl<S> H2Gate<S> {
 }
 
 impl<S> H2Gate<S> {
-    /// `Pending`, with the task's waker left for [`H2Shared::end`] (only a gate that holds
-    /// shares can be ended; once per task), or the end if it came meanwhile.
+    /// `Pending`, with the task's waker left for [`H2Shared::look_again`] (once per task), or the end
+    /// if it came meanwhile.
     fn pending<T>(&mut self, cx: &Context<'_>) -> Poll<io::Result<T>> {
         if !self.paused {
             self.paused = true;
@@ -694,9 +739,9 @@ impl<S> H2Gate<S> {
                 cx.waker().wake_by_ref();
             }
         }
-        if self.taken > 0 && !self.end_parked.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-            *lock(&self.shared.end_waker) = Some(cx.waker().clone());
-            self.end_parked = Some(cx.waker().clone());
+        if !self.parked.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            *lock(&self.shared.waker) = Some(cx.waker().clone());
+            self.parked = Some(cx.waker().clone());
         }
         // Ended before the waker was in place: it was not woken.
         if self.shared.ending() { Poll::Ready(Err(ended())) } else { Poll::Pending }
@@ -992,7 +1037,8 @@ mod tests {
         assert!(gate.settle(&cx));
         assert_eq!(shares(&limit), 1);
         // One is written: given back.
-        let piece = || until_written(Bytes::from_static(b"piece"), shared.clone());
+        let reader = Reader::new(shared.clone());
+        let piece = || reader.until_written(Bytes::from_static(b"piece"));
         drop(piece());
         assert!(gate.settle(&cx));
         assert_eq!(shares(&limit), 0);
@@ -1201,6 +1247,33 @@ mod tests {
         assert_eq!(limit.used(), 0, "beside an open stream that sends nothing");
     }
 
+    /// An app may answer first and read on, or never again; its client may be gone by then.
+    #[test]
+    fn an_upload_that_is_still_read_counts_when_its_stream_is_closed() {
+        let limit = Limit::new(1 << 20);
+        let shared = Arc::new(H2Shared::default());
+        let mut gate = H2Gate::new(tokio::io::empty(), shared.clone(), limit.clone(), None, 100);
+        let cx = Context::from_waker(std::task::Waker::noop());
+        gate.streams.client_sent(HEADERS, 0, 1);
+        gate.streams.client_sent(DATA, 0, 1);
+        upload(&mut gate, 32, LARGEST);
+        assert!(gate.settle(&cx));
+        let reader = Reader::new(shared.clone());
+        gate.streams.router_sent(HEADERS, END_STREAM, 1);
+        gate.streams.client_sent(DATA, END_STREAM, 1);
+        assert!(gate.streams.open.is_empty());
+        assert!(gate.pending::<()>(&cx).is_pending());
+        assert!(gate.settle(&cx));
+        assert_eq!(shares(&limit), 8, "the app may still read it");
+        drop((gate, shared));
+        assert_eq!(shares(&limit), 8, "without its client too");
+        let piece = reader.until_written(Bytes::from_static(b"piece"));
+        drop(reader);
+        assert_eq!(shares(&limit), 8, "a piece is not written yet");
+        drop(piece);
+        assert_eq!(limit.used(), 0);
+    }
+
     #[test]
     fn a_place_stays_taken_until_the_end_of_its_answer_is_on_the_wire() {
         let limit = Limit::new(1 << 20);
@@ -1341,7 +1414,7 @@ mod tests {
         drop(other);
         assert!(gate.settle(&cx));
         assert_eq!(limit.used(), CHUNK as usize);
-        drop(gate);
+        drop((gate, shared));
         assert_eq!(limit.used(), 0, "given back with the connection");
     }
 }
