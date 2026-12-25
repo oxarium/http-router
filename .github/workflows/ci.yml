@@ -25,9 +25,25 @@ jobs:
       matrix:
         include:
           - router: 9ae9b5bcf753066dc5c2da2bc48017653f34b148
-            scenarios: bursts heads untaken early unended left-behind
+            memory: 128
+            kernel: 91
+            scenarios: drip fields-at-once
           - router: 9ae9b5bcf753066dc5c2da2bc48017653f34b148
-            scenarios: open-blocks open-blocks-beside open-fields open-fields-beside fields open-heads open-heads-beside
+            memory: 256
+            kernel: 182
+            scenarios: fields-at-once fields-at-once drip
+          - router: 6a4387fc39ab63a23fd49a3c8940f1789bc90a2d
+            memory: 128
+            kernel: 91
+            scenarios: fields-at-once fields-at-once fields-at-once fields untaken heads
+          - router: 6a4387fc39ab63a23fd49a3c8940f1789bc90a2d
+            memory: 128
+            kernel: 91
+            scenarios: open-heads open-heads-beside open-blocks-beside idle h2 bursts
+          - router: 6a4387fc39ab63a23fd49a3c8940f1789bc90a2d
+            memory: 256
+            kernel: 182
+            scenarios: fields-at-once fields-at-once fields untaken
     env:
       DOCKER_BUILD_RECORD_UPLOAD: "false"
     steps:
@@ -51,15 +67,16 @@ jobs:
           key: attack
       - name: attack
         run: cargo build --release --locked -p oxarium-http-router-testkit --bin attack
-      - name: Attacks at 128 MiB, the kernel's buffers at a 1 GB server's limit
+      - name: Attacks, the kernel's buffers at the limit of a server with that memory
         run: |
           set -uo pipefail
           ulimit -n 65536
           export UID_GID="$(id -u):$(id -g)"
-          sudo sysctl -w net.ipv4.tcp_mem="11700 15600 23400"
+          top=$(( ${{ matrix.kernel }} * 256 ))
+          sudo sysctl -w net.ipv4.tcp_mem="$(( top / 2 )) $(( top * 2 / 3 )) $top"
           status=0
           for scenario in ${{ matrix.scenarios }}; do
-            timeout 600 target/release/attack --image oxarium-http-router:head --memory-mb 128 --kernel-mb 91 --seconds 30 \
+            timeout 600 target/release/attack --image oxarium-http-router:head --memory-mb ${{ matrix.memory }} --kernel-mb ${{ matrix.kernel }} --seconds 30 \
               --scenario "$scenario" || status=1
           done
           exit $status
