@@ -9,8 +9,9 @@
 //! service's [`Buffer`] for the next report.
 //!
 //! Costs: a request to any other path pays one length-and-prefix check.
-//! An event costs its body (≤ 4 KiB) and the event itself. Memory is
-//! bounded: a buffer holds at most [`MAX_EVENTS`] events (beyond that every
+//! An event costs its body (≤ 4 KiB) and the event itself, and has its place
+//! among the requests in flight (`router.requests`) before its body is read.
+//! Memory is bounded: a buffer holds at most [`MAX_EVENTS`] events (beyond that every
 //! n-th event is kept with a weight), and the per-address limit table holds
 //! at most [`LIMIT_TABLE_CAP`] entries.
 
@@ -24,8 +25,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderValue};
 use http::{Method, Response, StatusCode};
+use http_body::Body;
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
 use serde::{Deserialize, Serialize, Serializer};
 use zeroize::Zeroizing;
 
@@ -890,23 +891,41 @@ pub fn script(method: &Method) -> Response<RespBody> {
     response
 }
 
-/// The body of `POST /_oxarium/e`: `None` (answer `400`) for another
-/// method, a body over [`MAX_EVENT_BYTES`] or one that does not arrive in
-/// time.
-pub async fn read_event(method: &Method, headers: &HeaderMap, body: Incoming) -> Option<Bytes> {
+/// How long the body of `POST /_oxarium/e` may be: its declared length, or [`MAX_EVENT_BYTES`]
+/// when it declares none. `None` (answer `400`) for another method and for a longer one.
+pub fn event_length(method: &Method, headers: &HeaderMap) -> Option<usize> {
     if method != Method::POST {
         return None;
     }
-    let declared =
-        headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-    if declared.is_some_and(|n| n > MAX_EVENT_BYTES as u64) {
-        return None;
-    }
-    let limited = http_body_util::Limited::new(body, MAX_EVENT_BYTES);
-    match tokio::time::timeout(BODY_TIMEOUT, limited.collect()).await {
-        Ok(Ok(collected)) => Some(collected.to_bytes()),
-        _ => None,
-    }
+    let declared = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+    declared.or(Some(MAX_EVENT_BYTES)).filter(|n| *n <= MAX_EVENT_BYTES)
+}
+
+/// The body of an event, whole and in one buffer of `length` bytes: a piece of it, however small,
+/// keeps the whole buffer that the connection read it into, so each is copied and dropped before
+/// the next one is waited for (`copied` hears of it). `None` (answer `400`) for a longer body and
+/// for one that does not arrive in time.
+pub async fn read_event<B>(mut body: B, length: usize, copied: impl Fn()) -> Option<Vec<u8>>
+where
+    B: Body<Data = Bytes> + Unpin,
+{
+    let whole = async {
+        let mut event = Vec::with_capacity(length);
+        while let Some(frame) = body.frame().await {
+            // Trailers say nothing here.
+            let Ok(piece) = frame.ok()?.into_data() else { continue };
+            if event.len() + piece.len() > length {
+                return None;
+            }
+            if !piece.is_empty() {
+                event.extend_from_slice(&piece);
+                drop(piece);
+                copied();
+            }
+        }
+        Some(event)
+    };
+    tokio::time::timeout(BODY_TIMEOUT, whole).await.ok().flatten()
 }
 
 /// The answer to an event, whether it was kept or dropped.
@@ -950,6 +969,61 @@ mod tests {
         assert!(SCRIPT.len() <= 3072, "the script is {} bytes; the contract allows 3 KiB", SCRIPT.len());
         let text = std::str::from_utf8(SCRIPT).unwrap();
         assert!(text.contains(EVENT_PATH));
+    }
+
+    /// A body of single bytes, each a piece that knows whether it is still kept.
+    struct ByteByByte {
+        left: usize,
+        kept: std::sync::Arc<()>,
+        most: usize,
+    }
+
+    struct Piece(#[allow(dead_code)] std::sync::Arc<()>);
+
+    impl AsRef<[u8]> for Piece {
+        fn as_ref(&self) -> &[u8] {
+            b"x"
+        }
+    }
+
+    impl Body for ByteByByte {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            self.most = self.most.max(std::sync::Arc::strong_count(&self.kept) - 1);
+            if self.left == 0 {
+                return std::task::Poll::Ready(None);
+            }
+            self.left -= 1;
+            let piece = Bytes::from_owner(Piece(self.kept.clone()));
+            std::task::Poll::Ready(Some(Ok(http_body::Frame::data(piece))))
+        }
+    }
+
+    #[tokio::test]
+    async fn no_piece_of_an_event_is_kept_while_the_next_is_waited_for() {
+        let mut body = ByteByByte { left: MAX_EVENT_BYTES, kept: Default::default(), most: 0 };
+        let copied = std::cell::Cell::new(0);
+        let event = read_event(&mut body, MAX_EVENT_BYTES, || copied.set(copied.get() + 1)).await.unwrap();
+        assert_eq!((event.len(), event.capacity(), copied.get()), (MAX_EVENT_BYTES, MAX_EVENT_BYTES, MAX_EVENT_BYTES));
+        assert_eq!(body.most, 0, "pieces kept while the body goes on");
+        let mut longer = ByteByByte { left: MAX_EVENT_BYTES + 1, ..body };
+        assert!(read_event(&mut longer, MAX_EVENT_BYTES, || {}).await.is_none());
+    }
+
+    #[test]
+    fn an_events_length_is_known_before_it_is_read() {
+        let with =
+            |length: &'static str| HeaderMap::from_iter([(header::CONTENT_LENGTH, HeaderValue::from_static(length))]);
+        assert_eq!(event_length(&Method::POST, &with("200")), Some(200));
+        assert_eq!(event_length(&Method::POST, &with("4096")), Some(MAX_EVENT_BYTES));
+        assert_eq!(event_length(&Method::POST, &with("4097")), None);
+        assert_eq!(event_length(&Method::POST, &HeaderMap::new()), Some(MAX_EVENT_BYTES));
+        assert_eq!(event_length(&Method::PUT, &with("200")), None);
     }
 
     #[test]

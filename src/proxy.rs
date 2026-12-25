@@ -127,7 +127,9 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
             {
                 let (service, salt) = (service.clone(), snapshot.analytics_salt.clone());
                 drop(snapshot);
-                return collect(router, &service, salt.as_deref(), kind, parts, body, &host.name, peer, trusted).await;
+                let from = Client { host: &host.name, peer, trusted, h2: conn.h2.as_deref() };
+                let answer = collect(router, &service, salt.as_deref(), kind, parts, body, &from).await;
+                return answer.unwrap_or_else(|| refuse(Reason::Overloaded));
             }
             let prefix = path_route.map(|p| p.header.clone());
             (service.clone(), "https", trusted, prefix, route.apps_domain.clone())
@@ -150,14 +152,7 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
     };
     drop(snapshot);
 
-    // Counted by the client's address; a trusted proxy's clients by the address it names, and
-    // when it names none, only in the total.
-    let source = if trusted {
-        let address = analytics::client_address(&parts.headers, peer, true);
-        (address != peer).then(|| Source::of(address))
-    } else {
-        Some(Source::of(peer))
-    };
+    let source = counted_for(&parts.headers, peer, trusted);
     // A request costs its send buffer and upstream buffers; with a body, also what of it may
     // be sent before the app reads.
     // An HTTP/2 body is counted as it arrives, where the connection is read (crate::h2gate).
@@ -172,8 +167,7 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
         None => match wait_in_line(router, source, cost, &parts, arriving(conn.h2.is_some(), &body)).await {
             Some(slot) => slot,
             None => {
-                service.state.counters.shed.fetch_add(1, Ordering::Relaxed);
-                router.overloaded.fetch_add(1, Ordering::Relaxed);
+                count_overloaded(router, &service);
                 return refuse(Reason::Overloaded);
             }
         },
@@ -199,10 +193,34 @@ pub async fn handle(router: &Arc<Router>, conn: &ConnInfo, request: Request<Inco
     response
 }
 
+/// Whom a request is counted for: the client's address; for a trusted proxy the address that it names, and when it
+/// names none, only the total.
+fn counted_for(headers: &http::HeaderMap, peer: std::net::IpAddr, trusted: bool) -> Option<Source> {
+    if !trusted {
+        return Some(Source::of(peer));
+    }
+    let address = analytics::client_address(headers, peer, true);
+    (address != peer).then(|| Source::of(address))
+}
+
+/// Counts a request that found no place among those in flight.
+fn count_overloaded(router: &Router, service: &Service) {
+    service.state.counters.shed.fetch_add(1, Ordering::Relaxed);
+    router.overloaded.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Who sends an event, and to which host.
+struct Client<'a> {
+    host: &'a str,
+    peer: std::net::IpAddr,
+    trusted: bool,
+    h2: Option<&'a crate::h2gate::H2Shared>,
+}
+
 /// Answers `/_oxarium/a.js` and `/_oxarium/e` for a service that collects
 /// analytics (`contract/insights.md`, "Collection"). An event that is not
-/// kept is still answered `202`.
-#[allow(clippy::too_many_arguments)]
+/// kept is still answered `202`; `None` for one that finds no place among the
+/// requests in flight.
 async fn collect(
     router: &Router,
     service: &Service,
@@ -210,18 +228,36 @@ async fn collect(
     kind: Reserved,
     parts: http::request::Parts,
     body: Incoming,
-    host: &str,
-    peer: std::net::IpAddr,
-    trusted: bool,
-) -> Response<RespBody> {
+    from: &Client<'_>,
+) -> Option<Response<RespBody>> {
     let Some(collect) = &service.analytics else {
-        return analytics::bad_request();
+        return Some(analytics::bad_request());
     };
     if kind == Reserved::Script {
-        return analytics::script(&parts.method);
+        return Some(analytics::script(&parts.method));
     }
-    let Some(bytes) = analytics::read_event(&parts.method, &parts.headers, body).await else {
-        return analytics::bad_request();
+    let Some(length) = analytics::event_length(&parts.method, &parts.headers) else {
+        return Some(analytics::bad_request());
+    };
+    let &Client { host, peer, trusted, h2 } = from;
+    // Before its body is read, and until it is answered.
+    let source = counted_for(&parts.headers, peer, trusted);
+    let cost = REQUEST_HEAD_COST + length;
+    let place = match router.requests.take(source, cost) {
+        Some(place) => Some(place),
+        None => wait_in_line(router, source, cost, &parts, arriving(h2.is_some(), &body)).await,
+    };
+    let Some(_place) = place else {
+        count_overloaded(router, service);
+        return None;
+    };
+    let copied = || {
+        if let Some(h2) = h2 {
+            h2.copied();
+        }
+    };
+    let Some(bytes) = analytics::read_event(body, length, copied).await else {
+        return Some(analytics::bad_request());
     };
     let user_agent = parts.headers.get(http::header::USER_AGENT).map_or(&b""[..], HeaderValue::as_bytes);
     let address = analytics::client_address(&parts.headers, peer, trusted);
@@ -244,7 +280,7 @@ async fn collect(
     if let Some(reason) = dropped {
         tracing::trace!(service = %service.id, ?reason, "analytics event dropped");
     }
-    analytics::accepted()
+    Some(analytics::accepted())
 }
 
 fn host_for_log(host: &RequestHost) -> &str {
