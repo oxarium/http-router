@@ -78,6 +78,8 @@ const AHEAD: u64 = 16;
 /// The longest trailers of a request on the wire, in one frame. They are not forwarded, and h2 keeps them for as long as
 /// the app does not read the body; each byte may stand for a whole field of 100.
 const TRAILERS: usize = 96;
+/// A list of places longer than this (1.5 KiB) is not kept once it is empty.
+const SHORT: usize = 32;
 
 /// What a connection's service and the pressure watcher share with its gate.
 #[derive(Default)]
@@ -93,16 +95,17 @@ pub struct H2Shared {
     held: AtomicU64,
     /// Its shares when it ended: they go with the last piece or body that is still held.
     left: Mutex<Vec<Slot>>,
-    /// Streams that wait for the end of their answer on the wire.
+    /// Streams that wait for the end of their answer on the wire, and how many requests h2 has handed over in all:
+    /// written in the connection's own task alone.
     open: AtomicUsize,
-    /// Requests that the router is serving, and how many h2 has handed over in all.
-    served: AtomicUsize,
     entered: AtomicU64,
+    /// Those requests that the router is done with: written under the lock of `places`.
+    over: AtomicU64,
     /// Requests that were refused and whose answers h2 does not have yet ([`Refused`]).
     refused: AtomicUsize,
     /// The places of requests that were served while h2 still has their answers ([`Place`]), and
     /// how many they are.
-    places: Mutex<Vec<Arc<Slot>>>,
+    places: Mutex<Vec<Taken>>,
     kept: AtomicUsize,
     /// What h2 keeps for the most streams that were open at once.
     tables: AtomicU64,
@@ -124,7 +127,7 @@ impl H2Shared {
     /// A piece of a request body that was polled out of `Incoming` is dropped.
     fn let_go(&self) {
         let let_go = self.let_go.fetch_add(1, Ordering::SeqCst) + 1;
-        self.wait.wake();
+        self.wait.wake_if_parked();
         // The last one, after the whole body was taken.
         if self.holds_for_nobody() && let_go == self.out.load(Ordering::SeqCst) {
             self.look_again();
@@ -151,39 +154,53 @@ impl H2Shared {
         self.let_go();
     }
 
-    /// `open` streams wait for the end of their answer on the wire.
+    /// `open` streams wait for the end of their answer on the wire. In the connection's own task alone.
     fn waiting(&self, open: usize) {
-        if open < self.open.swap(open, Ordering::SeqCst) {
-            self.keep_places(None);
+        let before = self.open.load(Ordering::Relaxed);
+        // While there are shares, others ask for it after what they let go ([`Self::holds_for_nobody`]).
+        let order = if self.held.load(Ordering::Relaxed) > 0 { Ordering::SeqCst } else { Ordering::Release };
+        self.open.store(open, order);
+        if open < before {
+            self.keep_places(lock(&self.places));
         }
     }
 
     /// A request was served; its answer is h2's now, with the place that it had.
-    fn handed_over(&self, place: Option<Arc<Slot>>) {
-        self.served.fetch_sub(1, Ordering::SeqCst);
-        self.keep_places(place);
-    }
-
-    /// Answers that h2 has: one for each stream that is open and not served.
-    fn answers(&self) -> usize {
-        self.open.load(Ordering::SeqCst).saturating_sub(self.served.load(Ordering::SeqCst))
-    }
-
-    /// Keeps `more` too, and as many places as h2 has answers: the others go back, after the lock.
-    fn keep_places(&self, more: Option<Arc<Slot>>) {
+    fn handed_over(&self, place: Option<Taken>) {
         let mut places = lock(&self.places);
-        places.extend(more);
+        self.over.store(self.over.load(Ordering::Relaxed) + 1, Ordering::Release);
+        places.extend(place);
+        self.keep_places(places);
+    }
+
+    /// Answers that h2 has: one for each stream that is open and not served. Asked in this order it is never one too
+    /// few for a request that comes meanwhile.
+    fn answers(&self) -> usize {
+        let entered = self.entered.load(Ordering::Acquire);
+        let served = entered.saturating_sub(self.over.load(Ordering::Acquire));
+        self.open.load(Ordering::SeqCst).saturating_sub(served as usize)
+    }
+
+    /// Keeps as many places as h2 has answers: the others go back, after the lock.
+    fn keep_places(&self, mut places: MutexGuard<'_, Vec<Taken>>) {
         let answers = self.answers();
-        let written = if answers == 0 {
-            std::mem::take(&mut *places)
-        } else if places.len() > answers {
-            places.split_off(answers)
-        } else {
-            Vec::new()
-        };
+        let (mut back, mut others) = (None::<Slot>, Vec::new());
+        while places.len() > answers
+            && let Some(place) = places.pop()
+        {
+            let Some(slot) = place.last() else { continue };
+            // All of one client go back at once.
+            if let Some(back) = &mut back {
+                others.extend(back.join(slot));
+            } else {
+                back = Some(slot);
+            }
+        }
+        if places.is_empty() && places.capacity() > SHORT {
+            *places = Vec::new();
+        }
         self.kept.store(places.len(), Ordering::Relaxed);
         drop(places);
-        drop(written);
     }
 
     /// What h2 keeps for the most streams that were open at once.
@@ -264,7 +281,37 @@ impl Drop for Reader {
         if self.0.readers.fetch_sub(1, Ordering::SeqCst) == 1 && self.0.holds_for_nobody() {
             self.0.look_again();
         }
-        self.0.wait.wake();
+        self.0.wait.wake_if_parked();
+    }
+}
+
+/// A request's share, or what it has of it with its upload.
+enum Taken {
+    Own(Slot),
+    Shared(Arc<Slot>),
+}
+
+impl Taken {
+    fn slot(&self) -> &Slot {
+        match self {
+            Self::Own(slot) => slot,
+            Self::Shared(slot) => slot,
+        }
+    }
+
+    /// The share itself, unless the upload still has it.
+    fn last(self) -> Option<Slot> {
+        match self {
+            Self::Own(slot) => Some(slot),
+            Self::Shared(slot) => Arc::into_inner(slot),
+        }
+    }
+
+    fn shared(self) -> Arc<Slot> {
+        match self {
+            Self::Own(slot) => Arc::new(slot),
+            Self::Shared(slot) => slot,
+        }
     }
 }
 
@@ -273,31 +320,32 @@ impl Drop for Reader {
 /// ([`Self::shared`]): an app may answer before that has ended.
 #[derive(Default)]
 pub struct Place {
-    slot: Option<Arc<Slot>>,
+    slot: Option<Taken>,
     h2: Option<Arc<H2Shared>>,
 }
 
 impl Place {
-    /// For a request of the HTTP/2 connection with `h2`, which begins to be served.
+    /// For a request of the HTTP/2 connection with `h2`, which begins to be served. In that connection's own task.
     pub fn of(h2: Option<Arc<H2Shared>>) -> Self {
         if let Some(h2) = &h2 {
-            h2.served.fetch_add(1, Ordering::SeqCst);
-            h2.entered.fetch_add(1, Ordering::Relaxed);
+            h2.entered.store(h2.entered.load(Ordering::Relaxed) + 1, Ordering::Release);
             // Its stream was open before: until now it looked like one more answer that waits.
             if h2.kept.load(Ordering::Relaxed) > h2.answers() {
-                h2.keep_places(None);
+                h2.keep_places(lock(&h2.places));
             }
         }
         Self { slot: None, h2 }
     }
 
     pub fn keep(&mut self, slot: Slot) {
-        self.slot = Some(Arc::new(slot));
+        self.slot = Some(Taken::Own(slot));
     }
 
     /// The place for something else of the request: it is given back when both are over.
-    pub fn shared(&self) -> Option<Arc<Slot>> {
-        self.slot.clone()
+    pub fn shared(&mut self) -> Option<Arc<Slot>> {
+        let slot = self.slot.take()?.shared();
+        self.slot = Some(Taken::Shared(slot.clone()));
+        Some(slot)
     }
 
     pub fn is_taken(&self) -> bool {
@@ -306,12 +354,12 @@ impl Place {
 
     /// The address that it is counted for.
     pub fn source(&self) -> Option<Source> {
-        self.slot.as_ref().and_then(|slot| slot.source())
+        self.slot.as_ref()?.slot().source()
     }
 
     /// The place itself, for a request that becomes something else.
     pub fn release(&mut self) -> Option<Arc<Slot>> {
-        self.slot.take()
+        self.slot.take().map(Taken::shared)
     }
 }
 
@@ -1654,6 +1702,44 @@ mod tests {
         assert_eq!(limit.used(), 0);
         drop(serve());
         assert_eq!(limit.used(), 0);
+    }
+
+    /// Many answers may end in one write: their places go back together, each to whom it is counted for.
+    #[test]
+    fn places_go_back_to_whom_they_are_counted_for() {
+        let limit = Limit::new(1 << 20);
+        let shared = Arc::new(H2Shared::default());
+        let mut gate = H2Gate::new(tokio::io::empty(), shared.clone(), limit.clone(), None, 100);
+        let source = |i: u8| Some(Source::of(std::net::IpAddr::from([192, 0, 2, i])));
+        let ids: Vec<u32> = (0..60).map(|n| 2 * n + 1).collect();
+        for id in &ids {
+            gate.streams.client_sent(HEADERS, END_STREAM, *id);
+        }
+        gate.tell();
+        let mut uploads = Vec::new();
+        for n in 0..60 {
+            let mut place = Place::of(Some(shared.clone()));
+            place.keep(limit.take(source(n % 3), 100 + usize::from(n)).unwrap());
+            assert_eq!(place.source(), source(n % 3));
+            // Every tenth has an upload that goes on.
+            if n % 10 == 0 {
+                uploads.extend(place.shared());
+            }
+        }
+        let all: usize = (100..160).sum();
+        assert_eq!((limit.used(), shared.kept.load(Ordering::Relaxed)), (all, 60));
+        for id in &ids {
+            gate.streams.router_sent(DATA, END_STREAM, *id);
+        }
+        gate.tell();
+        let left: usize = uploads.iter().map(|slot| slot.amount()).sum();
+        assert_eq!((limit.used(), shared.kept.load(Ordering::Relaxed)), (left, 0));
+        assert_eq!(lock(&shared.places).capacity(), 0, "a long list is not kept");
+        drop(uploads);
+        assert_eq!(limit.used(), 0);
+        for n in 0..3 {
+            assert!(limit.take(source(n), 1 << 19).is_some(), "nothing is left for address {n}");
+        }
     }
 
     /// The end of a stream may be the last that the client sends: the gate looks again by itself.

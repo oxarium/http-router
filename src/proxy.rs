@@ -686,10 +686,13 @@ async fn forward(
     forwarding: &Forwarding<'_>,
     cookie_domain: Option<&str>,
     started: Instant,
-    request: Place,
+    mut request: Place,
     h2: Option<&Arc<H2Shared>>,
 ) -> Response<RespBody> {
     let config = &router.config;
+    let has_body = !body.is_end_stream();
+    // An upload has the place too: the app may answer before it is over.
+    let mut upload = if has_body { request.shared() } else { None };
     let mut track = Track::start(service.state.clone(), request);
     let state = track.state();
     let counters = &state.counters;
@@ -728,7 +731,6 @@ async fn forward(
     let mut client_upgrade =
         if headers::wants_websocket(&parts) { parts.extensions.remove::<OnUpgrade>() } else { None };
     let websocket = client_upgrade.is_some();
-    let has_body = !body.is_end_stream();
     let mut body = Some(body);
     // Only requests that are safe to send twice are retried.
     let retryable = !has_body && (parts.method == Method::GET || parts.method == Method::HEAD);
@@ -896,8 +898,8 @@ async fn forward(
         let (up_body, progress) = match (unsent.take(), body.take()) {
             (Some(back), _) => back,
             (None, Some(incoming)) if has_body => {
-                let (idle, place) = (config.idle_stream_timeout, track.place());
-                UpBody::new(incoming, max_body, state.clone(), idle, place, h2.cloned())
+                let idle = config.idle_stream_timeout;
+                UpBody::new(incoming, max_body, state.clone(), idle, upload.take(), h2.cloned())
             }
             (None, Some(_) | None) if !has_body => UpBody::empty(),
             // The body went with an earlier attempt (never retried).

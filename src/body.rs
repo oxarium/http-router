@@ -298,11 +298,6 @@ impl Track {
         self.request.source()
     }
 
-    /// The request's place, for its upload.
-    pub fn place(&self) -> Option<Arc<Slot>> {
-        self.request.shared()
-    }
-
     /// An upgraded connection (a WebSocket) is a connection now, no longer a request in flight:
     /// its share goes over to the tunnel, shrunk to what a tunnel can hold (crate::relay), for
     /// as long as the tunnel lives.
