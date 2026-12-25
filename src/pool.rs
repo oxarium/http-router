@@ -62,16 +62,33 @@ struct AppStream {
     end: Arc<AppEnd>,
     /// A read found the app's end of stream.
     eof: bool,
+    /// A write has waited for the app once: [`STANDS_STILL`] holds since then.
+    waited: bool,
     closer: Arc<Closer>,
 }
 
 impl AppStream {
     fn new(stream: TcpStream, pressure: Arc<Pressure>, end: Arc<AppEnd>, closer: Arc<Closer>) -> Self {
-        Self { io: Some(stream.take(u64::MAX)), pressure, end, eof: false, closer }
+        Self { io: Some(stream.take(u64::MAX)), pressure, end, eof: false, waited: false, closer }
     }
 
     fn socket(&mut self) -> io::Result<&mut TcpStream> {
         self.io.as_mut().map(tokio::io::Take::get_mut).ok_or_else(|| io::ErrorKind::NotConnected.into())
+    }
+
+    /// What a write to the socket said. The first time that it has no room, the kernel hears how
+    /// long the app may leave it so. Most apps never let a write wait, and a connection to them
+    /// needs no call for it.
+    fn written(&mut self, write: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        if write.is_pending() && !self.waited {
+            self.waited = true;
+            if let Some(io) = &self.io
+                && let Err(error) = socket2::SockRef::from(io.get_ref()).set_tcp_user_timeout(Some(STANDS_STILL))
+            {
+                tracing::warn!(%error, "cannot set the TCP user timeout of an app");
+            }
+        }
+        write
     }
 }
 
@@ -92,7 +109,8 @@ impl AsyncRead for AppStream {
 
 impl AsyncWrite for AppStream {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(self.socket()?).poll_write(cx, buf)
+        let write = Pin::new(self.socket()?).poll_write(cx, buf);
+        self.written(write)
     }
 
     fn poll_write_vectored(
@@ -100,7 +118,8 @@ impl AsyncWrite for AppStream {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(self.socket()?).poll_write_vectored(cx, bufs)
+        let write = Pin::new(self.socket()?).poll_write_vectored(cx, bufs);
+        self.written(write)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -412,9 +431,6 @@ impl Pool {
     pub async fn connect(&self, addr: SocketAddr) -> io::Result<Conn> {
         let stream = reach(addr, self.pressure.tight(), self.connect_timeout).await?;
         let _ = stream.set_nodelay(true);
-        if let Err(error) = socket2::SockRef::from(&stream).set_tcp_user_timeout(Some(STANDS_STILL)) {
-            tracing::warn!(%error, "cannot set the TCP user timeout of an app");
-        }
         let end = Arc::new(AppEnd::default());
         let io = AppStream::new(stream, self.pressure.clone(), end.clone(), self.closer.clone());
         let (sender, conn) = http1::Builder::new()
@@ -538,6 +554,23 @@ mod tests {
 
     fn counts(pool: &Pool) -> (usize, usize, usize) {
         (pool.counts.open.load(Relaxed), pool.counts.in_use.load(Relaxed), pool.idle_count())
+    }
+
+    #[tokio::test]
+    async fn an_app_that_lets_a_write_wait_gets_a_time_to_take_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (_unread, _) = listener.accept().await.unwrap();
+        let mut io = AppStream::new(stream, Arc::default(), Arc::default(), Arc::new(Closer::new(1)));
+        let limit = |io: &AppStream| {
+            let socket = socket2::SockRef::from(io.io.as_ref().unwrap().get_ref());
+            socket.tcp_user_timeout().unwrap()
+        };
+        io.write_all(&[0; 1000]).await.unwrap();
+        assert_eq!(limit(&io), None, "there was room");
+        let more = vec![0; 256 << 10];
+        while tokio::time::timeout(Duration::from_millis(200), io.write_all(&more)).await.is_ok() {}
+        assert_eq!(limit(&io), Some(STANDS_STILL));
     }
 
     /// The app's queue of new connections is full: its kernel drops the next one without a word.
