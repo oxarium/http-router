@@ -25,32 +25,33 @@ jobs:
   bench:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2, 3]
+    env:
+      VERSIONS: 2d06dda 8a6baf7 95f534f 44b8ca2 56de24c 9ae9b5b bc3fd52
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - name: The base commit
-        env:
-          WANTED: ${{ inputs.base || 'main' }}
+      - name: The versions
+        run: for v in $VERSIONS; do git worktree add -q "../$v" "$v"; done
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: The first image, whose layers the others use
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ../2d06dda
+          load: true
+          tags: oxarium-http-router:2d06dda
+          cache-from: type=gha,scope=oxarium-http-router
+      - name: An image of each version
         run: |
           set -euo pipefail
-          git worktree add -q ../base "origin/$WANTED"
-          { echo "BASE=$(git -C ../base rev-parse --short HEAD)"; echo "HEAD_SHA=$(git rev-parse --short HEAD)"; } >> "$GITHUB_ENV"
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Router image of the head
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          load: true
-          tags: oxarium-http-router:head
-          cache-from: type=gha,scope=oxarium-http-router
-      - name: Router image of the base
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: ../base
-          load: true
-          tags: oxarium-http-router:base
-          cache-from: type=gha,scope=oxarium-http-router
+          for v in $VERSIONS; do
+            docker image inspect "oxarium-http-router:$v" >/dev/null 2>&1 ||
+              docker buildx build -q --load -t "oxarium-http-router:$v" "../$v"
+          done
       - name: Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -58,145 +59,32 @@ jobs:
           key: attack
       - name: attack
         run: cargo build --release --locked -p oxarium-http-router-testkit --bin attack
-      - name: Base and head in turns, four rounds
+      - name: All versions in turns, ten rounds
         run: |
           set -uo pipefail
           ulimit -n 65536
           export UID_GID="$(id -u):$(id -g)"
           sudo apt-get update -q >/dev/null
           sudo apt-get install -y -q --no-install-recommends wrk nghttp2-client >/dev/null
-          echo "127.0.0.1 attack.apps.oxarium.test" | sudo tee -a /etc/hosts >/dev/null
+          echo "127.0.0.1 attack.apps.oxarium.test events.apps.oxarium.test" | sudo tee -a /etc/hosts >/dev/null
           lscpu | grep "Model name"
           status=0
-          for round in 1 2 3 4; do
-            # Who goes first changes: a machine that gets faster or slower favours neither.
-            if [ $((round % 2)) = 1 ]; then sides="base head"; else sides="head base"; fi
-            for side in $sides; do
-              taskset -c 2,3 target/release/attack --image "oxarium-http-router:$side" --memory-mb 256 --kernel-mb 91 \
-                --cpus 0,1 --seconds 5 --scenario request-speed | sed "s/^/$side $round /" | tee -a speed.txt || status=1
-              # A 1 GB server's router: 600 at once must pass there too.
-              taskset -c 2,3 target/release/attack --image "oxarium-http-router:$side" --memory-mb 128 --kernel-mb 91 \
-                --cpus 0,1 --seconds 5 --scenario request-speed --only small:600,wait:600 \
-                | sed "s/^/$side $round /; s/ speed \(small\|wait\) / speed \1-128MiB /" | tee -a speed.txt || status=1
+          read -ra all <<< "$VERSIONS"
+          for round in 1 2 3 4 5 6 7 8 9 10; do
+            for k in "${!all[@]}"; do
+              # Another one begins in every round, and every other round goes backwards.
+              i=$(( round % 2 ? (k + round) % ${#all[@]} : (${#all[@]} * 2 - k + round) % ${#all[@]} ))
+              v=${all[$i]}
+              taskset -c 2,3 target/release/attack --image "oxarium-http-router:$v" --memory-mb 128 --kernel-mb 91 \
+                --cpus 0,1 --seconds 5 --scenario request-speed --only http2:600,small:60 \
+                | sed "s/^/$v $round /; s/ speed \([a-z0-9-]*\) / speed \1-128MiB /" | tee -a speed.txt || status=1
             done
           done
           exit $status
-      - name: Medians
-        if: success() || failure()
-        run: |
-          set -o pipefail
-          python3 -I - <<'PY' | tee medians.md >> "$GITHUB_STEP_SUMMARY"
-          import collections, os, statistics
-          runs = collections.defaultdict(lambda: collections.defaultdict(list))
-          for line in open("speed.txt"):
-              f = line.split()
-              if len(f) == 13 and f[2] == "speed":
-                  runs[(f[3], int(f[4]))][f[0]].append([float(x) for x in f[5:]])
-          print(f"Base `{os.environ['BASE']}`, head `{os.environ['HEAD_SHA']}`: medians of the rounds, base → head. "
-                "For `http2` p50 is the mean and p99 the maximum.\n")
-          print("| Load | clients | answers/s | | p50 ms | p99 ms | CPU µs per answer | refused, broken | connections to the app per 1 000 |")
-          print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-          for (load, clients), sides in runs.items():
-              m = {side: [statistics.median(c) for c in zip(*rows)] for side, rows in sides.items()}
-              b, h = m.get("base"), m.get("head")
-              if not b or not h:
-                  print(f"| {load} | {clients} | only {', '.join(m)} | | | | | | |")
-                  continue
-              both = lambda i, digits: f"{b[i]:.{digits}f} → {h[i]:.{digits}f}"
-              print(f"| {load} | {clients} | {both(0, 0)} | {(h[0] / b[0] - 1) * 100:+.0f} % | {both(1, 2)} | {both(3, 2)} | "
-                    f"{both(7, 1)} | {b[4] + b[5]:.0f} → {h[4] + h[5]:.0f} | {both(6, 1)} |")
-          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: success() || failure()
         with:
-          name: speed
-          path: |
-            speed.txt
-            medians.md
+          name: speed-${{ matrix.runner }}
+          path: speed.txt
           retention-days: 30
 
-  # Where the router's CPU goes, base and head: the same images with their symbols and frame
-  # pointers, `perf` on the router's two CPUs while one load runs. Beside the bench, not in it.
-  perf:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-      - name: The base commit, and a Dockerfile that keeps the symbols
-        env:
-          WANTED: ${{ inputs.base || 'main' }}
-        run: |
-          set -euo pipefail
-          git worktree add -q ../base "origin/$WANTED"
-          sed '/^FROM chef AS builder/a ENV CARGO_PROFILE_RELEASE_STRIP=false RUSTFLAGS="-C force-frame-pointers=yes"' \
-            Dockerfile > ../perf.Dockerfile
-          grep -q CARGO_PROFILE_RELEASE_STRIP ../perf.Dockerfile
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Router image of the head, with symbols
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: ../perf.Dockerfile
-          load: true
-          tags: oxarium-http-router:head
-          cache-from: type=gha,scope=oxarium-http-router-perf
-          cache-to: type=gha,scope=oxarium-http-router-perf,mode=max
-      - name: Router image of the base, with symbols
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: ../base
-          file: ../perf.Dockerfile
-          load: true
-          tags: oxarium-http-router:base
-          cache-from: type=gha,scope=oxarium-http-router-perf
-      - name: Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: attack
-      - name: attack
-        run: cargo build --release --locked -p oxarium-http-router-testkit --bin attack
-      - name: perf, base and head
-        run: |
-          set -uo pipefail
-          ulimit -n 65536
-          export UID_GID="$(id -u):$(id -g)"
-          sudo apt-get update -q >/dev/null
-          sudo apt-get install -y -q --no-install-recommends wrk nghttp2-client linux-tools-common \
-            "linux-tools-$(uname -r)" >/dev/null || sudo apt-get install -y -q linux-tools-azure >/dev/null
-          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          echo "127.0.0.1 attack.apps.oxarium.test" | sudo tee -a /etc/hosts >/dev/null
-          # perf cannot open a binary inside the container's file system: a copy of each, for --symfs.
-          for side in base head; do
-            id=$(docker create "oxarium-http-router:$side")
-            mkdir -p "sym-$side"
-            docker cp "$id:/oxarium-http-router" "sym-$side/oxarium-http-router"
-            docker rm -f "$id" >/dev/null
-          done
-          for load in http2:10 small:60 websocket:60; do
-            for side in base head; do
-              out="perf-${load%%:*}-$side"
-              taskset -c 2,3 target/release/attack --image "oxarium-http-router:$side" --memory-mb 256 --kernel-mb 91 \
-                --cpus 0,1 --seconds 25 --scenario request-speed --only "$load" > "$out.speed" &
-              sleep 12
-              sudo perf record -q -F 2999 -g -C 0,1 -o "$out.data" -- sleep 10
-              wait
-              sudo perf report -i "$out.data" --symfs "sym-$side" --stdio --no-children -g none --sort dso,symbol \
-                --percent-limit 0.4 2>/dev/null | grep -v '^#' | grep -v '^$' > "$out.txt"
-              sudo perf report -i "$out.data" --symfs "sym-$side" --stdio --children -g none --sort symbol --percent-limit 2 \
-                2>/dev/null | grep -v '^#' | grep -v '^$' > "$out.children.txt"
-              echo "== $load $side: $(grep -h '^speed' "$out.speed")"
-              echo "samples: $(sudo perf report -i "$out.data" --stdio 2>/dev/null | grep -m1 'Samples' )"
-              head -45 "$out.txt"
-              echo "-- with callees (children), over 2 %"
-              head -40 "$out.children.txt"
-            done
-          done
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: success() || failure()
-        with:
-          name: perf
-          path: perf-*.txt
-          retention-days: 30
