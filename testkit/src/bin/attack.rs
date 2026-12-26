@@ -77,6 +77,8 @@ const PROBE_EVERY: Duration = Duration::from_millis(250);
 const MIB: f64 = 1_048_576.0;
 /// The router's `config::CONNECTION_COST`.
 const CONNECTION_COST: u64 = 40 << 10;
+/// What a WebSocket takes of the budget, a quarter of the limit (oxarium_http_router::relay::TUNNEL_COST).
+const TUNNEL_COST: u64 = 17 << 10;
 /// The router's `config::REQUEST_HEAD_COST` (the testkit does not depend on the router).
 const REQUEST_HEAD_COST: u64 = 26 << 10;
 
@@ -414,6 +416,101 @@ async fn websockets(router: &Router, tls: TlsOptions, end: Instant, memory_mb: u
     format!(
         "{n} WebSockets from four addresses: {quiet_line}; {opened} sent to without a pause, never read ({})",
         flood_tally.line()
+    )
+}
+
+/// One TLS record of 16 KiB but for its last byte.
+async fn part_of_a_record(s: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let (tcp, session) = s.get_mut();
+    let mut record = Vec::new();
+    session.writer().write_all(&[0u8; 16 << 10])?;
+    while session.wants_write() {
+        session.write_tls(&mut record)?;
+    }
+    record.pop();
+    AsyncWriteExt::write_all(tcp, &record).await
+}
+
+/// As many WebSockets as the budget holds, from 64 addresses. Then all in one moment send: to an app that reads and says
+/// nothing (`/ws-quiet`) a TLS record but for its last byte, to one that sends without a pause and never reads (`/ws`) as
+/// much as is taken. Nothing is read. `beside`: before that moment 64 other addresses open as many connections as they
+/// are let in, each with a request's head that does not end.
+async fn tunnels(
+    router: &Router,
+    tls: TlsOptions,
+    end: Instant,
+    memory_mb: u64,
+    path: &'static str,
+    beside: bool,
+) -> String {
+    let most = usize::try_from((memory_mb << 20) / 4 / TUNNEL_COST).unwrap_or(usize::MAX);
+    let memory = || router.cgroup().and_then(|d| Memory::of(&d)).unwrap_or_default();
+    let mib = |m: Memory| {
+        format!("{:.1} MiB ({:.1} anon, {:.1} sock)", m.current as f64 / MIB, m.anon as f64 / MIB, m.sock as f64 / MIB)
+    };
+    let (tally, sem) = (Tally::default(), Arc::new(tokio::sync::Semaphore::new(64)));
+    let (now, tried) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(AtomicU64::new(0)));
+    let before = memory();
+    let mut tasks = Vec::new();
+    for i in 0..most {
+        let (tls, tally, sem, https) = (tls.clone(), tally.clone(), sem.clone(), router.https);
+        let (now, tried) = (now.clone(), tried.clone());
+        let from = IpAddr::V4(Ipv4Addr::new(127, 0, 18, (i % 64) as u8 + 1));
+        tasks.push(tokio::spawn(async move {
+            let permit = sem.acquire_owned().await;
+            let opened = ws_open(from, https, &tls, path).await;
+            tried.fetch_add(1, Ordering::Relaxed);
+            drop(permit);
+            let mut s = match opened {
+                Ok(s) => s,
+                Err(e) => return tally.add(e),
+            };
+            tally.add("open");
+            // Closed when all are there.
+            let _all = now.acquire().await;
+            if path == "/ws-quiet" {
+                tally.add(if part_of_a_record(&mut s).await.is_ok() { "sent" } else { "closed by the router" });
+            } else {
+                let data = [0u8; 16 << 10];
+                while Instant::now() < end
+                    && matches!(tokio::time::timeout(Duration::from_secs(3), s.write_all(&data)).await, Ok(Ok(())))
+                {
+                }
+                tally.add("sent all that is taken");
+            }
+            tokio::time::sleep(left(end)).await;
+        }));
+    }
+    let opening = Instant::now();
+    while tried.load(Ordering::Relaxed) < most as u64 && opening.elapsed() < Duration::from_secs(30) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let took = opening.elapsed().as_secs_f64();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let with_all = memory();
+    let others = beside.then(|| tokio::spawn(open_heads(router.https, tls, end, memory_mb, false, false, false)));
+    if beside {
+        tokio::time::sleep(Duration::from_secs(8)).await;
+    }
+    let with_others = memory();
+    now.close();
+    tokio::time::sleep(left(end).saturating_sub(Duration::from_secs(1))).await;
+    let at_the_end = memory();
+    for t in tasks {
+        let _ = t.await;
+    }
+    let others = match others {
+        Some(t) => format!("; beside: {}", t.await.unwrap_or_default()),
+        None => String::new(),
+    };
+    format!(
+        "{most} WebSockets to {path} from 64 addresses, tried in {took:.1} s: {}; {} before, {} with them, {} with the others, {} at the end{others}",
+        tally.line(),
+        mib(before),
+        mib(with_all),
+        mib(with_others),
+        mib(at_the_end),
     )
 }
 
@@ -2397,6 +2494,10 @@ async fn main() {
             "oha" => oha(https, t, end).await,
             "stalled" => (stalled(https, t, end).await, true),
             "websockets" => (websockets(&router, t, end, args.memory_mb).await, true),
+            "tunnels" => (tunnels(&router, t, end, args.memory_mb, "/ws-quiet", false).await, true),
+            "tunnels-beside" => (tunnels(&router, t, end, args.memory_mb, "/ws-quiet", true).await, true),
+            "tunnels-unread" => (tunnels(&router, t, end, args.memory_mb, "/ws", false).await, true),
+            "tunnels-unread-beside" => (tunnels(&router, t, end, args.memory_mb, "/ws", true).await, true),
             "stalled-budget" => (stalled_budget(&router, t, end, args.memory_mb).await, true),
             "windows" => (windows(https, t.h2(), end, args.memory_mb).await, true),
             "beside" => beside(https, t.h2(), end, args.memory_mb, false).await,

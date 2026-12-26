@@ -24,26 +24,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - router: 9ae9b5bcf753066dc5c2da2bc48017653f34b148
+          - router: 0756e688a7b5205a17ee7cf2c22b95506085724d
             memory: 128
             kernel: 91
-            scenarios: drip fields-at-once
-          - router: 9ae9b5bcf753066dc5c2da2bc48017653f34b148
+            scenarios: tunnels tunnels-unread drip
+          - router: 0756e688a7b5205a17ee7cf2c22b95506085724d
+            memory: 128
+            kernel: 91
+            scenarios: tunnels-beside tunnels-unread-beside
+          - router: 0756e688a7b5205a17ee7cf2c22b95506085724d
             memory: 256
             kernel: 182
-            scenarios: fields-at-once fields-at-once drip
-          - router: 6a4387fc39ab63a23fd49a3c8940f1789bc90a2d
-            memory: 128
-            kernel: 91
-            scenarios: fields-at-once fields-at-once fields-at-once fields untaken heads
-          - router: 6a4387fc39ab63a23fd49a3c8940f1789bc90a2d
-            memory: 128
-            kernel: 91
-            scenarios: open-heads open-heads-beside open-blocks-beside idle h2 bursts
-          - router: 6a4387fc39ab63a23fd49a3c8940f1789bc90a2d
+            scenarios: tunnels tunnels-unread drip
+          - router: 0756e688a7b5205a17ee7cf2c22b95506085724d
             memory: 256
             kernel: 182
-            scenarios: fields-at-once fields-at-once fields untaken
+            scenarios: tunnels-beside tunnels-unread-beside
+          - router: 2d06dda
+            memory: 128
+            kernel: 91
+            scenarios: tunnels tunnels-unread
     env:
       DOCKER_BUILD_RECORD_UPLOAD: "false"
     steps:
@@ -76,7 +76,7 @@ jobs:
           sudo sysctl -w net.ipv4.tcp_mem="$(( top / 2 )) $(( top * 2 / 3 )) $top"
           status=0
           for scenario in ${{ matrix.scenarios }}; do
-            timeout 600 target/release/attack --image oxarium-http-router:head --memory-mb ${{ matrix.memory }} --kernel-mb ${{ matrix.kernel }} --seconds 30 \
+            timeout 600 target/release/attack --image oxarium-http-router:head --memory-mb ${{ matrix.memory }} --kernel-mb ${{ matrix.kernel }} --seconds 75 \
               --scenario "$scenario" || status=1
           done
           exit $status
