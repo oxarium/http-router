@@ -25,21 +25,21 @@ jobs:
       matrix:
         include:
           - router: 48e1bb2883573ec9bfac0dad6aa91770f0d7f0ca
-            memory: 128
+            memory: 256
             kernel: 91
-            scenarios: tunnels tunnels-unread tunnels-echo
-          - router: 48e1bb2883573ec9bfac0dad6aa91770f0d7f0ca
-            memory: 128
-            kernel: 91
-            scenarios: tunnels-beside tunnels-unread-beside
+            scenarios: tunnels-unread tunnels-echo
           - router: 48e1bb2883573ec9bfac0dad6aa91770f0d7f0ca
             memory: 256
-            kernel: 182
-            scenarios: tunnels tunnels-unread tunnels-echo
+            kernel: 91
+            scenarios: tunnels-unread-beside tunnels-beside
           - router: 48e1bb2883573ec9bfac0dad6aa91770f0d7f0ca
-            memory: 256
+            memory: 512
             kernel: 182
-            scenarios: tunnels-beside tunnels-unread-beside
+            scenarios: tunnels-unread tunnels-echo
+          - router: 48e1bb2883573ec9bfac0dad6aa91770f0d7f0ca
+            memory: 512
+            kernel: 182
+            scenarios: tunnels-unread-beside tunnels-beside
     env:
       DOCKER_BUILD_RECORD_UPLOAD: "false"
     steps:
