@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -25,12 +25,27 @@ pub struct IdleStream<S> {
     idle: Duration,
     last: Instant,
     sleep: Pin<Box<Sleep>>,
+    unsent: Option<Arc<Unsent>>,
 }
 
 impl<S> IdleStream<S> {
     pub fn new(inner: S, idle: Duration) -> Self {
         let now = Instant::now();
-        Self { inner, idle, last: now, sleep: Box::pin(tokio::time::sleep_until(now + idle)) }
+        Self { inner, idle, last: now, sleep: Box::pin(tokio::time::sleep_until(now + idle)), unsent: None }
+    }
+
+    /// Notes in `unsent` whether what was written has left.
+    pub fn noting(self, unsent: Arc<Unsent>) -> Self {
+        Self { unsent: Some(unsent), ..self }
+    }
+
+    /// `written` of `given` bytes were taken.
+    fn note_write(&self, given: usize, written: &Poll<io::Result<usize>>) {
+        if let Some(unsent) = &self.unsent
+            && !matches!(written, Poll::Ready(Ok(taken)) if *taken == given)
+        {
+            unsent.waits.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn get_ref(&self) -> &S {
@@ -67,7 +82,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for IdleStream<S> {
 impl<S: AsyncWrite + Unpin> AsyncWrite for IdleStream<S> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+        let written = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.note_write(buf.len(), &written);
+        match written {
             Poll::Ready(r) => {
                 this.last = Instant::now();
                 Poll::Ready(r)
@@ -82,7 +99,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleStream<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        match Pin::new(&mut this.inner).poll_write_vectored(cx, bufs) {
+        let written = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        this.note_write(bufs.iter().map(|buf| buf.len()).sum(), &written);
+        match written {
             Poll::Ready(r) => {
                 this.last = Instant::now();
                 Poll::Ready(r)
@@ -96,11 +115,41 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleStream<S> {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        let flushed = Pin::new(&mut this.inner).poll_flush(cx);
+        if let Some(unsent) = &this.unsent {
+            unsent.flushed(flushed.is_ready());
+        }
+        flushed
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Whether what was written to a stream has left ([`IdleStream::noting`]).
+#[derive(Default)]
+pub struct Unsent {
+    waits: AtomicBool,
+    left: Notify,
+}
+
+impl Unsent {
+    /// Resolves when all of it has left. For the task that writes: nothing is written between its look and its wait.
+    pub async fn left(&self) {
+        while self.waits.load(Ordering::Relaxed) {
+            self.left.notified().await;
+        }
+    }
+
+    fn flushed(&self, all: bool) {
+        if self.waits.load(Ordering::Relaxed) == all {
+            self.waits.store(!all, Ordering::Relaxed);
+            if all {
+                self.left.notify_waiters();
+            }
+        }
     }
 }
 

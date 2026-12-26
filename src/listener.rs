@@ -10,8 +10,9 @@ use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::Duration;
 
-use http::StatusCode;
 use http::header::{CONNECTION, HeaderValue};
+use http::{Request, Response, StatusCode};
+use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -20,11 +21,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
+use crate::body::RespBody;
 use crate::config::CLIENT_NOTSENT_LOWAT;
 
 use crate::config::H2_SEND_BUFFER;
 use crate::h2gate::{H2Gate, H2Shared};
-use crate::io::{IdleStream, TightTls};
+use crate::io::{IdleStream, TightTls, Unsent};
 use crate::limits::{Slot, Source};
 use crate::proxy::{self, ConnInfo, Listener};
 use crate::router::Router;
@@ -239,29 +241,45 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
         serve_h2(router.clone(), io, info).await;
     } else {
         let info = ConnInfo::new(peer, listener).with_place(place.clone());
-        let io = TokioIo::new(IdleStream::new(tls, config.idle_stream_timeout));
-        serve_h1(&router, io, &info, Kind::Https).await;
+        let stream = IdleStream::new(tls, config.idle_stream_timeout);
+        serve_h1(&router, stream, &info, |request| proxy::handle(&router, &info, request)).await;
     }
 }
 
 async fn plain_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAddr, kind: Kind, place: &Arc<Slot>) {
     let info = ConnInfo::new(peer, Listener::Internal).with_place(place.clone());
-    let io = TokioIo::new(IdleStream::new(stream, router.config.idle_stream_timeout));
-    serve_h1(&router, io, &info, kind).await;
-}
-
-async fn serve_h1<S>(router: &Arc<Router>, io: TokioIo<IdleStream<S>>, info: &ConnInfo, kind: Kind)
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    // The requests of a connection come one after the other, in its own task, so they borrow the router: every clone
-    // of it writes to one count that all threads share.
-    let service = service_fn(move |request| async move {
-        info.note_request();
-        let mut response = match kind {
+    let stream = IdleStream::new(stream, router.config.idle_stream_timeout);
+    let (router, info) = (&router, &info);
+    let answer = move |request| async move {
+        match kind {
             Kind::Http => proxy::handle_http(router, request).await,
             Kind::Https | Kind::Internal => proxy::handle(router, info, request).await,
-        };
+        }
+    };
+    serve_h1(router, stream, info, answer).await;
+}
+
+/// Serves a client's connection over HTTP/1.1: its requests one after the other, each when the answers before it have
+/// left.
+///
+/// They are served in the connection's own task, so `answer` borrows the router: every clone of it writes to one count
+/// that all threads share.
+async fn serve_h1<S, A>(
+    router: &Router,
+    stream: IdleStream<S>,
+    info: &ConnInfo,
+    answer: impl Fn(Request<Incoming>) -> A,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    A: Future<Output = Response<RespBody>>,
+{
+    let answers = Arc::new(Unsent::default());
+    let io = TokioIo::new(stream.noting(answers.clone()));
+    let (answer, answers) = (&answer, &*answers);
+    let service = service_fn(move |request| async move {
+        info.note_request();
+        answers.left().await;
+        let mut response = answer(request).await;
         // The client opens its next connection to the router that took over.
         if router.shutting_down() && response.status() != StatusCode::SWITCHING_PROTOCOLS {
             response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
@@ -383,7 +401,64 @@ pub async fn healthcheck(addr: SocketAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    use http_body_util::BodyExt;
+
+    use crate::config::Config;
+    use crate::pages;
+
+    /// Whatever the two requests and the answer are like, and whether the body of a request is read.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_sent_ahead_is_served_when_the_answer_before_it_has_left() {
+        // What is on its way in one direction at most: both requests, and not the whole of an answer.
+        const ROOM: usize = 256;
+        let env = [
+            ("OXARIUM_CONTROL_PLANE_URL", "https://cp.internal:8443"),
+            ("OXARIUM_OVERLAY_ADDRESS", "10.90.0.7"),
+            ("OXARIUM_ADVERTISE_ADDRESS", "203.0.113.5"),
+        ];
+        let router = Router::new(Config::from_env(&env).unwrap()).unwrap();
+        let info = ConnInfo::new("192.0.2.1:1".parse().unwrap(), Listener::Internal);
+        let bodies =
+            ["\r\n", "content-length: 4\r\n\r\nbody", "transfer-encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n"];
+        for body in bodies {
+            for (method, text) in [("POST", false), ("POST", true), ("HEAD", true)] {
+                for reads in [false, true] {
+                    let case = format!("{method}, {body:?}, an answer with text: {text}, the body is read: {reads}");
+                    let served = &AtomicUsize::new(0);
+                    let answer = |request: Request<Incoming>| async move {
+                        served.fetch_add(1, Ordering::Relaxed);
+                        let path = HeaderValue::from_str(request.uri().path()).unwrap();
+                        if reads {
+                            request.into_body().collect().await.unwrap();
+                        }
+                        let mut answer = if text { pages::text(StatusCode::OK, "text") } else { pages::redirect("/") };
+                        answer.headers_mut().insert("path", path);
+                        answer.headers_mut().insert("long", HeaderValue::from_bytes(&[b'x'; ROOM]).unwrap());
+                        answer
+                    };
+                    let (mut client, server) = tokio::io::duplex(ROOM);
+                    let requests = format!(
+                        "{method} /1 HTTP/1.1\r\nhost: a\r\n{body}\
+                         {method} /2 HTTP/1.1\r\nhost: a\r\nconnection: close\r\n{body}"
+                    );
+                    client.write_all(requests.as_bytes()).await.unwrap();
+                    let takes = async {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        assert_eq!(served.load(Ordering::Relaxed), 1, "nobody took the first answer yet: {case}");
+                        let mut answers = String::new();
+                        client.read_to_string(&mut answers).await.unwrap();
+                        answers
+                    };
+                    let stream = IdleStream::new(server, Duration::from_secs(300));
+                    let (answers, ()) = tokio::join!(takes, serve_h1(&router, stream, &info, answer));
+                    let paths: Vec<&str> = answers.lines().filter_map(|line| line.strip_prefix("path: ")).collect();
+                    assert_eq!(paths, ["/1", "/2"], "{case}: {answers}");
+                }
+            }
+        }
+    }
 
     /// A connection hears of the stop although its task's budget was used up when it first asked, and is then asked
     /// for nothing more than its end.

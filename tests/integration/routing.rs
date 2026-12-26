@@ -157,6 +157,39 @@ async fn upstream_connections_are_reused_and_closed_when_idle() {
     assert_eq!(a.connections(), 2);
 }
 
+/// Over HTTP/1.1, to the app and to the router's own answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_sent_ahead_are_answered_in_their_order() {
+    let stack = Stack::start(&[]).await;
+    let a = Upstream::start(echo("a")).await;
+    let host = stack.app("ahead", a.addr).await;
+    let requests: String = (1..=30)
+        .map(|n| {
+            let last = if n == 30 { "connection: close\r\n" } else { "" };
+            let (method, body) = match n % 3 {
+                0 => ("GET", "\r\n"),
+                1 => ("POST", "content-length: 4\r\n\r\nbody"),
+                _ => ("POST", "transfer-encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n"),
+            };
+            format!("{method} /{n} HTTP/1.1\r\nhost: {host}\r\n{last}{body}")
+        })
+        .collect();
+    // The numbers that follow `before` in the answers.
+    let numbers = |answers: &[u8], before: &str| -> Vec<u32> {
+        let answers = String::from_utf8_lossy(answers).into_owned();
+        let after = answers.split(before).skip(1);
+        after.map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()).collect()
+    };
+    let all: Vec<u32> = (1..=30).collect();
+    let mut stream = client::tls_connect(stack.https, &host, &stack.tls()).await.unwrap();
+    let answers = client::raw_exchange(&mut stream, requests.as_bytes(), Duration::from_secs(10)).await;
+    assert_eq!(numbers(&answers, "\"path\":\"/"), all, "{}", String::from_utf8_lossy(&answers));
+    assert_eq!(a.requests(), 30);
+    let mut stream = client::tcp_connect(stack.http, None).await.unwrap();
+    let answers = client::raw_exchange(&mut stream, requests.as_bytes(), Duration::from_secs(10)).await;
+    assert_eq!(numbers(&answers, &format!("location: https://{host}/")), all, "{}", String::from_utf8_lossy(&answers));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redirect_to_another_domain_of_the_service() {
     let stack = Stack::start(&[]).await;
