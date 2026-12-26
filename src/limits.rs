@@ -24,13 +24,12 @@ impl Source {
 }
 
 /// Whether one client address that holds `mine` of a cap may take `cost` more while `used` of
-/// it is in use (fleet-protocol.md "The routers bound themselves"): up to half of the cap while
-/// less than half of it is in use, and above that at most a quarter of what is still free. The
-/// first comer gets half, the next ones 10, 8, 6.4 %: four addresses that take all they can
+/// it is in use (fleet-protocol.md "The routers bound themselves"): up to `alone` while less than
+/// that is in use, and above that at most a quarter of what is still free. Where `alone` is half,
+/// the first comer gets half, the next ones 10, 8, 6.4 %: four addresses that take all they can
 /// get leave a quarter of the cap to everybody else. The cap itself is checked apart.
-pub fn source_may_take(cap: usize, used: usize, mine: usize, cost: usize) -> bool {
-    let half = cap.div_ceil(2);
-    let allowed = if used < half { half } else { (cap - used.min(cap)) / 4 };
+pub fn source_may_take(cap: usize, alone: usize, used: usize, mine: usize, cost: usize) -> bool {
+    let allowed = if used < alone { alone } else { (cap - used.min(cap)) / 4 };
     mine + cost <= allowed
 }
 
@@ -38,6 +37,8 @@ pub fn source_may_take(cap: usize, used: usize, mine: usize, cost: usize) -> boo
 /// [`Source`] ([`source_may_take`]).
 pub struct Limit {
     total: usize,
+    /// What one address may have while less than that is in use.
+    alone: usize,
     used: Mutex<Used>,
     tight: Tight,
 }
@@ -98,14 +99,22 @@ impl Waiting {
     }
 }
 
-fn fits(total: usize, used: &Used, all: usize, source: Option<Source>, amount: usize) -> bool {
-    all + amount <= total
-        && source.is_none_or(|s| source_may_take(total, all, used.by_source.get(&s).copied().unwrap_or(0), amount))
-}
-
 impl Limit {
+    /// One address alone gets half of it.
     pub fn new(total: usize) -> Arc<Self> {
-        Arc::new(Self { total, used: Mutex::new(Used::default()), tight: Tight::default() })
+        Self::with_alone(total, total.div_ceil(2))
+    }
+
+    /// One address alone gets `alone` of it.
+    pub fn with_alone(total: usize, alone: usize) -> Arc<Self> {
+        Arc::new(Self { total, alone, used: Mutex::new(Used::default()), tight: Tight::default() })
+    }
+
+    /// Whether `amount` more fits for `source` while `all` is in use.
+    fn fits(&self, used: &Used, all: usize, source: Option<Source>, amount: usize) -> bool {
+        let mine = |s: Source| used.by_source.get(&s).copied().unwrap_or(0);
+        all + amount <= self.total
+            && source.is_none_or(|s| source_may_take(self.total, self.alone, all, mine(s), amount))
     }
 
     /// `amount` more, or `None` over a cap. `source: None` (a trusted proxy, whose clients are
@@ -117,7 +126,7 @@ impl Limit {
             return None;
         }
         if let Some(source) = source {
-            let may_take = |mine| source_may_take(self.total, all - amount, mine, amount);
+            let may_take = |mine| source_may_take(self.total, self.alone, all - amount, mine, amount);
             match used.by_source.entry(source) {
                 Entry::Occupied(mut mine) if may_take(*mine.get()) => *mine.get_mut() += amount,
                 Entry::Vacant(none) if may_take(0) => _ = none.insert(amount),
@@ -148,7 +157,7 @@ impl Limit {
             used.waiting.push_back(waiting.clone());
         }
         // Given back between the try and the queue: look again.
-        let fits_now = fits(self.total, &used, used.all, source, amount);
+        let fits_now = self.fits(&used, used.all, source, amount);
         drop(used);
         if fits_now {
             waiting.wake();
@@ -249,7 +258,7 @@ fn next_in_line(limit: &Limit, used: &mut Used) -> Vec<Arc<Waiting>> {
             continue;
         }
         let (source, amount) = *w.ask.lock().unwrap_or_else(PoisonError::into_inner);
-        if fits(limit.total, used, all, source, amount) {
+        if limit.fits(used, all, source, amount) {
             used.waiting.remove(i);
             w.queued.store(false, Ordering::Release);
             all += amount;
@@ -345,6 +354,23 @@ mod tests {
         assert_eq!(limit.used(), 0);
         // Alone, more than a quarter at once fits in half.
         assert!(Limit::new(100).take(addr(1), 40).is_some());
+    }
+
+    #[test]
+    fn a_limit_may_give_more_than_half_to_an_address_alone() {
+        let limit = Limit::with_alone(90, 60);
+        let addr = |i: u8| Some(Source::of(IpAddr::from([203, 0, 113, i])));
+        let alone = limit.take(addr(1), 60).unwrap();
+        assert!(limit.take(addr(1), 1).is_none(), "more than its share");
+        // Others then get a quarter of what is still free.
+        assert!(limit.take(addr(2), 8).is_none());
+        let second = limit.take(addr(2), 7).unwrap();
+        drop((alone, second));
+        // Several addresses together get as much as one alone, and only then less.
+        let four: Vec<Slot> = (1..=4).map(|i| limit.take(addr(i), 15).unwrap()).collect();
+        assert!(limit.take(addr(1), 1).is_none());
+        assert!(limit.take(addr(5), 7).is_some(), "one that has nothing yet");
+        drop(four);
     }
 
     struct Count(std::sync::atomic::AtomicUsize);
@@ -454,14 +480,14 @@ mod tests {
 
     #[test]
     fn the_rule_in_numbers() {
-        assert!(source_may_take(100, 0, 0, 50));
-        assert!(!source_may_take(100, 0, 0, 51));
-        assert!(source_may_take(100, 49, 49, 1));
-        assert!(!source_may_take(100, 50, 50, 1));
+        assert!(source_may_take(100, 50, 0, 0, 50));
+        assert!(!source_may_take(100, 50, 0, 0, 51));
+        assert!(source_may_take(100, 50, 49, 49, 1));
+        assert!(!source_may_take(100, 50, 50, 50, 1));
         // Above half: a quarter of what is free.
-        assert!(source_may_take(100, 60, 0, 10));
-        assert!(!source_may_take(100, 60, 0, 11));
-        assert!(!source_may_take(100, 100, 0, 1));
+        assert!(source_may_take(100, 50, 60, 0, 10));
+        assert!(!source_may_take(100, 50, 60, 0, 11));
+        assert!(!source_may_take(100, 50, 100, 0, 1));
     }
 
     #[test]

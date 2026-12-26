@@ -71,7 +71,10 @@ impl Router {
             services: ServiceRegistry::default(),
             analytics_limit: Limiter::default(),
             tls: Arc::new(tls),
-            connections: Limit::new(config.max_client_connections),
+            connections: Limit::with_alone(
+                config.max_client_connections,
+                crate::config::connections_of_one(config.max_client_connections),
+            ),
             requests: Limit::new(config.request_budget_bytes),
             line: Limit::new(config.memory_bytes / 32),
             pressure,

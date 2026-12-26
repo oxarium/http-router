@@ -439,18 +439,18 @@ fn local(last: u8) -> std::net::IpAddr {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_connections_are_capped_per_address_and_in_all() {
-    // 20 in all: an address gets half alone, then each a quarter of what is still free: 2, 1, 1
+    // 30 in all: an address gets two thirds alone, then each a quarter of what is still free: 2, 1, 1
     // (fleet-protocol.md "The routers bound themselves").
-    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MAX_CLIENT_CONNECTIONS", "20")]).await;
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MAX_CLIENT_CONNECTIONS", "30")]).await;
     let a = Upstream::start(echo("a")).await;
     let host = stack.app("alpha", a.addr).await;
     let mut open = Vec::new();
-    for _ in 0..10 {
+    for _ in 0..20 {
         let mut conn = H1::tls_from(local(1), stack.https, &host, &stack.tls()).await.unwrap();
         assert_eq!(conn.get(&host, "/").await.unwrap().status, 200);
         open.push(conn);
     }
-    // An eleventh of the same address: closed at once, on any listener.
+    // One more of the same address: closed at once, on any listener.
     assert!(H1::tls_from(local(1), stack.https, &host, &stack.tls()).await.is_err());
     let mut plain = H1::plain(stack.http, Some(local(1))).await.unwrap();
     assert!(plain.get(&host, "/").await.is_err());

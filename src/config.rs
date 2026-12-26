@@ -38,14 +38,15 @@ pub struct Config {
     /// the workload's `resources.memory_bytes`); the caps below follow from it
     /// (fleet-protocol.md "The routers bound themselves").
     pub memory_bytes: usize,
-    /// Client connections on all listeners together: half of the limit at [`CONNECTION_COST`].
+    /// Client connections on all listeners together: half of the limit at [`CONNECTION_COST`]. One client address
+    /// gets [`connections_of_one`] of them.
     pub max_client_connections: usize,
     /// What requests in flight may make the router hold together, in bytes: a quarter of the
     /// limit ([`REQUEST_HEAD_COST`] each, the bytes of their answers while they wait to be
     /// written (crate::pieces), what HTTP/2 clients upload until it is read (crate::h2gate),
     /// and [`REQUEST_BODY_COST`] more with an HTTP/1.1 body). One
     /// client address gets half while less than half is in use, a quarter of what is free
-    /// after that (crate::limits::source_may_take; also for connections). Over it a request
+    /// after that (crate::limits::source_may_take). Over it a request
     /// waits in line for [`LINE_WAIT`] at most (crate::proxy), then `503 overloaded`.
     pub request_budget_bytes: usize,
     /// Upstream connections that may stay open however few were in use at once lately, to all
@@ -116,6 +117,13 @@ pub const MAX_CONNECTIONS: usize = 20_000;
 /// middle of a TLS record holds up to 34 KiB more, the record and its text. So the larger of the
 /// two with that.
 pub const CONNECTION_COST: usize = 72 << 10;
+
+/// What one client address gets of `all` connections while less than that is in use, a quarter of what is free after
+/// that: two thirds, rounded, so that 600 clients of one address (an office, a proxy that nobody declared, a load
+/// test) fit into a router of 128 MiB with a connection each, as their requests do.
+pub fn connections_of_one(all: usize) -> usize {
+    (all * 2 + 1) / 3
+}
 /// Response bytes buffered per HTTP/2 stream for a client that does not read (as before); what
 /// they hold is counted where they are (crate::pieces).
 pub const H2_SEND_BUFFER: usize = 64 << 10;
@@ -478,12 +486,14 @@ mod tests {
         };
         // 128 MiB (the installer's choice under 2 GiB).
         let c = with(&[("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", "134217728")]).unwrap();
-        assert_eq!(c.max_client_connections, (64 << 20) / CONNECTION_COST);
+        assert_eq!(c.max_client_connections, 910);
         assert_eq!(c.request_budget_bytes, 32 << 20);
         // A head of as many fields as h2 lets through costs what the map takes that it is read into.
         assert_eq!(request_head_cost(HEAD_FIELDS), REQUEST_HEAD_COST);
         assert!(request_head_cost(992) >= 992 * 104 + REQUEST_HEAD_COST);
-        // 600 requests at once of one address fit (it may have half), without the line.
+        // 600 clients of one address fit, each with a connection of its own, and their requests (it may have half)
+        // without the line.
+        assert_eq!(connections_of_one(c.max_client_connections), 607);
         assert!(c.request_budget_bytes / REQUEST_HEAD_COST / 2 >= 600);
         assert_eq!(c.max_upstream_idle, (8 << 20) / UPSTREAM_IDLE_COST);
         // A cap set by hand above what the limit allows is lowered, with a warning; one below it is kept.
@@ -520,7 +530,8 @@ mod tests {
         assert_eq!(c.idle_stream_timeout, Duration::from_secs(300));
         // 256 MiB: half for connections, a quarter for what requests hold.
         assert_eq!(c.memory_bytes, 256 << 20);
-        assert_eq!(c.max_client_connections, ((128 << 20) / CONNECTION_COST).min(MAX_CONNECTIONS));
+        assert_eq!(c.max_client_connections, 1_820);
+        assert_eq!(connections_of_one(c.max_client_connections), 1_213);
         assert_eq!(c.request_budget_bytes, 64 << 20);
         assert!(c.warnings.is_empty());
         assert_eq!(c.upstream_idle_timeout, Duration::from_secs(30));
