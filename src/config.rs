@@ -38,8 +38,8 @@ pub struct Config {
     /// the workload's `resources.memory_bytes`); the caps below follow from it
     /// (fleet-protocol.md "The routers bound themselves").
     pub memory_bytes: usize,
-    /// Client connections on all listeners together: half of the limit at [`CONNECTION_COST`]. One client address
-    /// gets [`connections_of_one`] of them.
+    /// Client connections on all listeners together, WebSockets among them: half of the limit at
+    /// [`CONNECTION_COST`]. One client address gets [`connections_of_one`] of them.
     pub max_client_connections: usize,
     /// What requests in flight may make the router hold together, in bytes: a quarter of the
     /// limit ([`REQUEST_HEAD_COST`] each, the bytes of their answers while they wait to be

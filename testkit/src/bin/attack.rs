@@ -33,8 +33,9 @@
 //! - `untaken`: as many HTTP/2 connections as four addresses are let in, each with a hundred small requests whose
 //!   answers it does not take but for a byte: half of them the app's, half the router's own;
 //! - `bursts`: as many again, each with a hundred small requests at once; it takes the answers and stays open;
-//! - `websockets`: as many WebSockets as the router lets in, from four addresses: first quiet
-//!   ones (what one costs), then as many to which the app sends without a pause, never read;
+//! - `websockets`: as many WebSockets as the router lets in: first quiet ones from four addresses
+//!   (what one costs), then from 64, to an app that sends without a pause as the client does,
+//!   while neither reads;
 //! - `upload-speed`: how long one 50 MB upload over HTTP/2 takes (no attack; run it under
 //!   `tc netem` for the round-trip times);
 //! - `download-speed`: how long one 100 MB download over HTTP/1.1 takes, and the router's CPU
@@ -330,9 +331,10 @@ async fn ws_open(
     Ok(s)
 }
 
-/// Opens up to `n` WebSockets to `path` from four addresses, 64 at a time.
+/// Opens up to `n` WebSockets to `path`, 64 at a time, the i-th one from the address `from(i)`.
 async fn ws_many(
     n: usize,
+    from: impl Fn(usize) -> Ipv4Addr,
     https: SocketAddr,
     tls: &TlsOptions,
     path: &'static str,
@@ -342,7 +344,7 @@ async fn ws_many(
     let mut tasks = Vec::new();
     for i in 0..n {
         let (tls, tally, sem) = (tls.clone(), tally.clone(), sem.clone());
-        let from = IpAddr::V4(Ipv4Addr::new(127, 0, 0, [1, 3, 4, 5][i % 4]));
+        let from = IpAddr::V4(from(i));
         tasks.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.ok()?;
             match ws_open(from, https, &tls, path).await {
@@ -361,15 +363,16 @@ async fn ws_many(
     open
 }
 
-/// As many quiet WebSockets as the router lets in (what one costs), then as many to which the
-/// app sends without a pause, never read.
+/// As many quiet WebSockets as the router lets in (what one costs), then as many, of more
+/// addresses, on which the app and the client send all that is taken and neither reads.
 async fn websockets(router: &Router, tls: TlsOptions, end: Instant, memory_mb: u64) -> String {
     let n = ((memory_mb << 20) / 2 / CONNECTION_COST) as usize;
     let memory = || router.cgroup().and_then(|d| Memory::of(&d)).unwrap_or_default();
     tokio::time::sleep(Duration::from_secs(2)).await;
     let before = memory();
     let quiet_tally = Tally::default();
-    let quiet = ws_many(n, router.https, &tls, "/ws-quiet", &quiet_tally).await;
+    let four = |i: usize| Ipv4Addr::new(127, 0, 0, [1, 3, 4, 5][i % 4]);
+    let quiet = ws_many(n, four, router.https, &tls, "/ws-quiet", &quiet_tally).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     let with_quiet = memory();
     let per = |a: u64, b: u64, k: usize| b.saturating_sub(a) as f64 / 1024.0 / k.max(1) as f64;
@@ -384,12 +387,26 @@ async fn websockets(router: &Router, tls: TlsOptions, end: Instant, memory_mb: u
     drop(quiet);
     tokio::time::sleep(Duration::from_secs(3)).await;
     let flood_tally = Tally::default();
-    let flooding = ws_many(n, router.https, &tls, "/ws", &flood_tally).await;
+    let many = |i: usize| Ipv4Addr::new(127, 0, 18, (i % 64) as u8 + 1);
+    let flooding = ws_many(2 * n, many, router.https, &tls, "/ws", &flood_tally).await;
     let opened = flooding.len();
-    tokio::time::sleep(end.saturating_duration_since(Instant::now())).await;
-    drop(flooding);
+    let sending: Vec<_> = flooding
+        .into_iter()
+        .map(|mut s| {
+            tokio::spawn(async move {
+                let data = [0u8; 16 << 10];
+                let taken = async { while s.write_all(&data).await.is_ok() {} };
+                let _ = tokio::time::timeout(left(end), taken).await;
+                tokio::time::sleep(left(end)).await;
+            })
+        })
+        .collect();
+    for s in sending {
+        let _ = s.await;
+    }
     format!(
-        "{n} WebSockets from four addresses: {quiet_line}; {opened} sent to without a pause, never read ({})",
+        "{n} WebSockets from four addresses: {quiet_line}; {opened} of {} from 64, both sides send and neither reads ({})",
+        2 * n,
         flood_tally.line()
     )
 }

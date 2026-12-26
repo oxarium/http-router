@@ -7,9 +7,10 @@ use http::Method;
 use http_body_util::BodyExt;
 use oxarium_http_router_testkit::client::{self, H1, Resp};
 use oxarium_http_router_testkit::routes::{ServiceSpec, UpstreamSpec};
-use oxarium_http_router_testkit::upstream::{self, ChannelBody, Reserved, Resetting, Upstream, echo, handler};
+use oxarium_http_router_testkit::upstream::{self, ChannelBody, Reserved, Resetting, Upstream, echo, handler, ws_echo};
 
 use crate::harness::{Stack, app_host, eventually};
+use crate::streaming::{ws_handshake, ws_roundtrip};
 
 async fn post(conn: &mut H1, host: &str, path: &str) -> Resp {
     let req = client::request(Method::POST, host, path).body(client::body("x=1")).unwrap();
@@ -477,6 +478,37 @@ async fn client_connections_are_capped_per_address_and_in_all() {
         }
     })
     .await;
+}
+
+/// A WebSocket is a client's connection like any other, until it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websockets_have_their_place_among_the_connections() {
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MAX_CLIENT_CONNECTIONS", "30")]).await;
+    let app = Upstream::start(ws_echo("ws")).await;
+    let host = stack.app("chat", app.addr).await;
+    let open = async |last: u8| {
+        let mut tls = client::tls_connect_from(Some(local(last)), stack.https, &host, &stack.tls()).await.ok()?;
+        ws_handshake(&mut tls, &host).await;
+        Some(tls)
+    };
+    let mut websockets = Vec::new();
+    for _ in 0..20 {
+        websockets.push(open(1).await.expect("two thirds of the connections for one address"));
+    }
+    ws_roundtrip(&mut websockets[0], b"hello").await;
+    assert_eq!(stack.router.connections.used(), 20);
+    // One more of the same address is closed at once, whatever it is to become. Others have their room.
+    assert!(open(1).await.is_none());
+    assert!(H1::tls_from(local(1), stack.https, &host, &stack.tls()).await.is_err());
+    websockets.push(open(2).await.expect("room for another address"));
+    // One that ends gives its place back.
+    drop(websockets.swap_remove(0));
+    eventually("the place of a WebSocket that ended", Duration::from_secs(20), || async {
+        stack.router.connections.used() == 20
+    })
+    .await;
+    websockets.push(open(1).await.expect("the place is free again"));
+    ws_roundtrip(websockets.last_mut().unwrap(), b"hello again").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

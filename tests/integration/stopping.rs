@@ -96,6 +96,20 @@ async fn a_websocket_opened_at_the_stop_is_one() {
     ws_roundtrip(&mut tls, b"hello").await;
 }
 
+/// An open WebSocket has its place among the connections, but a stop does not wait for its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_does_not_wait_for_a_websocket() {
+    let stack = Stack::start(&[GRACE]).await;
+    let app = Upstream::start(ws_echo("ws")).await;
+    let host = stack.app("chat", app.addr).await;
+    let mut tls = client::tls_connect(stack.https, &host, &stack.tls()).await.unwrap();
+    ws_handshake(&mut tls, &host).await;
+    ws_roundtrip(&mut tls, b"hello").await;
+    let took = stop(&stack).await.await.unwrap();
+    assert!(took < Duration::from_secs(2), "the stop took {took:?}");
+    assert_eq!(stack.router.connections.used(), 1);
+}
+
 /// The process ends when the stop returns. By then its ports are closed and the connections they accepted are
 /// counted. On one thread, so that nothing else runs between the two.
 #[tokio::test]

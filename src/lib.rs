@@ -187,7 +187,7 @@ pub async fn shutdown(router: &Arc<Router>) {
     for accept_loop in accepting {
         let _ = tokio::time::timeout_at(deadline, accept_loop).await;
     }
-    while router.connections.used() > 0 && tokio::time::Instant::now() < deadline {
+    while Arc::strong_count(&router.serving) > 1 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     router.pool.close_all();

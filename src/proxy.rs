@@ -51,11 +51,18 @@ pub struct ConnInfo {
     pub h2: Option<Arc<H2Shared>>,
     /// Whether it brought a request: one that did not was opened for a request that is still to come.
     pub asked: AtomicBool,
+    /// An HTTP/1.1 connection's place among all client connections: the WebSocket that it becomes keeps it.
+    pub place: Option<Arc<Slot>>,
 }
 
 impl ConnInfo {
     pub fn new(peer: SocketAddr, listener: Listener) -> Self {
-        Self { peer, listener, source: None, h2: None, asked: AtomicBool::new(false) }
+        Self { peer, listener, source: None, h2: None, asked: AtomicBool::new(false), place: None }
+    }
+
+    /// Over HTTP/1.1.
+    pub fn with_place(self, place: Arc<Slot>) -> Self {
+        Self { place: Some(place), ..self }
     }
 
     /// Over HTTP/2.
@@ -292,8 +299,7 @@ async fn serve(
     // What the log line needs, only if there is one: all threads write to the count of a service.
     let logged = tracing::enabled!(tracing::Level::DEBUG).then(|| (service.clone(), parts.method.clone()));
     let response =
-        forward(router, service, parts, body, &forwarding, cookie_domain.as_deref(), started, place, conn.h2.as_ref())
-            .await;
+        forward(router, service, parts, body, &forwarding, cookie_domain.as_deref(), started, place, conn).await;
     if let Some((service, method)) = logged {
         tracing::debug!(
             service = %service.id,
@@ -687,7 +693,7 @@ async fn forward(
     cookie_domain: Option<&str>,
     started: Instant,
     mut request: Place,
-    h2: Option<&Arc<H2Shared>>,
+    client: &ConnInfo,
 ) -> Response<RespBody> {
     let config = &router.config;
     let has_body = !body.is_end_stream();
@@ -899,7 +905,7 @@ async fn forward(
             (Some(back), _) => back,
             (None, Some(incoming)) if has_body => {
                 let idle = config.idle_stream_timeout;
-                UpBody::new(incoming, max_body, state.clone(), idle, upload.take(), h2.cloned())
+                UpBody::new(incoming, max_body, state.clone(), idle, upload.take(), client.h2.clone())
             }
             (None, Some(_) | None) if !has_body => UpBody::empty(),
             // The body went with an earlier attempt (never retried).
@@ -975,8 +981,8 @@ async fn forward(
 
         let body = match (upstream_upgrade, client_upgrade.take()) {
             (Some(upstream_side), Some(client_side)) => {
-                let share = track.release_request();
-                tokio::spawn(tunnel(client_side, upstream_side, track, config.idle_stream_timeout, share));
+                let held = [client.place.clone(), track.release_request()];
+                tokio::spawn(tunnel(client_side, upstream_side, track, config.idle_stream_timeout, held));
                 RespBody::Empty
             }
             _ => {
@@ -994,8 +1000,9 @@ async fn forward(
 }
 
 /// Relays an upgraded (WebSocket) connection until either side closes or
-/// nothing has moved for the idle timeout.
-async fn tunnel(client: OnUpgrade, upstream: OnUpgrade, track: Track, idle: Duration, share: Option<Arc<Slot>>) {
+/// nothing has moved for the idle timeout. It is still a client's connection and has that one's
+/// place until it ends, beside the share of its request (both `held`).
+async fn tunnel(client: OnUpgrade, upstream: OnUpgrade, track: Track, idle: Duration, held: [Option<Arc<Slot>>; 2]) {
     let (client, upstream) = match tokio::try_join!(client, upstream) {
         Ok(pair) => pair,
         Err(error) => {
@@ -1019,7 +1026,7 @@ async fn tunnel(client: OnUpgrade, upstream: OnUpgrade, track: Track, idle: Dura
         _ = relay::relay(&mut client, &mut upstream) => {}
         () = linger => {}
     }
-    drop((track, share));
+    drop((track, held));
 }
 
 #[cfg(test)]
@@ -1209,7 +1216,7 @@ mod future_sizes {
             Option<&'static str>,
             Instant,
             Place,
-            Option<&'static Arc<H2Shared>>,
+            &'static ConnInfo,
             _,
         >(super::forward);
         let send = size5::<&'static Router, Conn, Request<Box<UpBody>>, &'static ReqProgress, Duration, _>(super::send);
