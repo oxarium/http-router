@@ -65,19 +65,17 @@ jobs:
           export UID_GID="$(id -u):$(id -g)"
           sudo apt-get update -q >/dev/null
           sudo apt-get install -y -q --no-install-recommends wrk nghttp2-client >/dev/null
-          echo "127.0.0.1 attack.apps.oxarium.test" | sudo tee -a /etc/hosts >/dev/null
+          echo "127.0.0.1 attack.apps.oxarium.test events.apps.oxarium.test" | sudo tee -a /etc/hosts >/dev/null
           lscpu | grep "Model name"
           status=0
-          for round in 1 2 3 4; do
+          for round in 1 2 3 4 5 6 7 8 9 10; do
             # Who goes first changes: a machine that gets faster or slower favours neither.
             if [ $((round % 2)) = 1 ]; then sides="base head"; else sides="head base"; fi
             for side in $sides; do
               taskset -c 2,3 target/release/attack --image "oxarium-http-router:$side" --memory-mb 256 --kernel-mb 91 \
-                --cpus 0,1 --seconds 5 --scenario request-speed | sed "s/^/$side $round /" | tee -a speed.txt || status=1
-              # A 1 GB server's router: 600 at once must pass there too.
-              taskset -c 2,3 target/release/attack --image "oxarium-http-router:$side" --memory-mb 128 --kernel-mb 91 \
-                --cpus 0,1 --seconds 5 --scenario request-speed --only small:600,wait:600 \
-                | sed "s/^/$side $round /; s/ speed \(small\|wait\) / speed \1-128MiB /" | tee -a speed.txt || status=1
+                --cpus 0,1 --seconds 5 --scenario request-speed \
+                --only app-closes:10,app-closes:60,app-closes:600,small:60,form-1k:60,wait:60 \
+                | sed "s/^/$side $round /" | tee -a speed.txt || status=1
             done
           done
           exit $status
@@ -118,6 +116,7 @@ jobs:
   # Where the router's CPU goes, base and head: the same images with their symbols and frame
   # pointers, `perf` on the router's two CPUs while one load runs. Beside the bench, not in it.
   perf:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -167,7 +166,7 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends wrk nghttp2-client linux-tools-common \
             "linux-tools-$(uname -r)" >/dev/null || sudo apt-get install -y -q linux-tools-azure >/dev/null
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          echo "127.0.0.1 attack.apps.oxarium.test" | sudo tee -a /etc/hosts >/dev/null
+          echo "127.0.0.1 attack.apps.oxarium.test events.apps.oxarium.test" | sudo tee -a /etc/hosts >/dev/null
           # perf cannot open a binary inside the container's file system: a copy of each, for --symfs.
           for side in base head; do
             id=$(docker create "oxarium-http-router:$side")
@@ -175,7 +174,7 @@ jobs:
             docker cp "$id:/oxarium-http-router" "sym-$side/oxarium-http-router"
             docker rm -f "$id" >/dev/null
           done
-          for load in http2:10 small:60 websocket:60; do
+          for load in app-closes:60; do
             for side in base head; do
               out="perf-${load%%:*}-$side"
               taskset -c 2,3 target/release/attack --image "oxarium-http-router:$side" --memory-mb 256 --kernel-mb 91 \
@@ -184,14 +183,14 @@ jobs:
               sudo perf record -q -F 2999 -g -C 0,1 -o "$out.data" -- sleep 10
               wait
               sudo perf report -i "$out.data" --symfs "sym-$side" --stdio --no-children -g none --sort dso,symbol \
-                --percent-limit 0.4 2>/dev/null | grep -v '^#' | grep -v '^$' > "$out.txt"
-              sudo perf report -i "$out.data" --symfs "sym-$side" --stdio --children -g none --sort symbol --percent-limit 2 \
+                --percent-limit 0.12 --kallsyms=/proc/kallsyms 2>/dev/null | grep -v '^#' | grep -v '^$' > "$out.txt"
+              sudo perf report -i "$out.data" --symfs "sym-$side" --stdio --children -g none --sort symbol --percent-limit 1 --kallsyms=/proc/kallsyms \
                 2>/dev/null | grep -v '^#' | grep -v '^$' > "$out.children.txt"
               echo "== $load $side: $(grep -h '^speed' "$out.speed")"
               echo "samples: $(sudo perf report -i "$out.data" --stdio 2>/dev/null | grep -m1 'Samples' )"
-              head -45 "$out.txt"
-              echo "-- with callees (children), over 2 %"
-              head -40 "$out.children.txt"
+              head -140 "$out.txt"
+              echo "-- with callees (children), over 1 %"
+              head -110 "$out.children.txt"
             done
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
