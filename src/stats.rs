@@ -253,6 +253,18 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// On cache lines of its own: what one processor writes here takes nothing beside it from the others.
+#[repr(align(64))]
+pub struct Apart<T>(T);
+
+impl<T> std::ops::Deref for Apart<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// An instance the agent woke while the routes still call it `sleeping`.
 struct Awake {
     instance_id: Box<str>,
@@ -270,7 +282,7 @@ pub struct ServiceState {
     pub holding: AtomicUsize,
     pub counters: Counters,
     /// Analytics events waiting for the next report.
-    pub analytics: Mutex<Buffer>,
+    pub analytics: Apart<Mutex<Buffer>>,
     awake: Mutex<Vec<Awake>>,
     /// A platform service (`services[].platform`): counted, never reported
     /// as a tenant service.
@@ -285,7 +297,7 @@ impl ServiceState {
             in_flight: AtomicUsize::new(0),
             holding: AtomicUsize::new(0),
             counters: Counters::default(),
-            analytics: Mutex::new(Buffer::new(events)),
+            analytics: Apart(Mutex::new(Buffer::new(events))),
             awake: Mutex::new(Vec::new()),
             platform: AtomicBool::new(false),
         }
