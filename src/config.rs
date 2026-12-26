@@ -39,7 +39,7 @@ pub struct Config {
     /// (fleet-protocol.md "The routers bound themselves").
     pub memory_bytes: usize,
     /// Client connections on all listeners together: half of the limit at [`CONNECTION_COST`]. One client address
-    /// gets [`connections_of_one`] of them.
+    /// gets [`connections_of_one`] of them, and WebSockets [`websockets_of`].
     pub max_client_connections: usize,
     /// What requests in flight may make the router hold together, in bytes: a quarter of the
     /// limit ([`REQUEST_HEAD_COST`] each, the bytes of their answers while they wait to be
@@ -123,6 +123,11 @@ pub const CONNECTION_COST: usize = 72 << 10;
 /// test) fit into a router of 128 MiB with a connection each, as their requests do.
 pub fn connections_of_one(all: usize) -> usize {
     (all * 2 + 1) / 3
+}
+/// How many of `all` client connections may be WebSockets: three quarters. One may stay for days, and so that a busy
+/// app leaves room for every other one of the server, the rest is for those that come and go.
+pub fn websockets_of(all: usize) -> usize {
+    all * 3 / 4
 }
 /// Response bytes buffered per HTTP/2 stream for a client that does not read (as before); what
 /// they hold is counted where they are (crate::pieces).
@@ -494,6 +499,7 @@ mod tests {
         // 600 clients of one address fit, each with a connection of its own, and their requests (it may have half)
         // without the line.
         assert_eq!(connections_of_one(c.max_client_connections), 607);
+        assert_eq!(websockets_of(c.max_client_connections), 682);
         assert!(c.request_budget_bytes / REQUEST_HEAD_COST / 2 >= 600);
         assert_eq!(c.max_upstream_idle, (8 << 20) / UPSTREAM_IDLE_COST);
         // A cap set by hand above what the limit allows is lowered, with a warning; one below it is kept.
@@ -532,6 +538,7 @@ mod tests {
         assert_eq!(c.memory_bytes, 256 << 20);
         assert_eq!(c.max_client_connections, 1_820);
         assert_eq!(connections_of_one(c.max_client_connections), 1_213);
+        assert_eq!(websockets_of(c.max_client_connections), 1_365);
         assert_eq!(c.request_budget_bytes, 64 << 20);
         assert!(c.warnings.is_empty());
         assert_eq!(c.upstream_idle_timeout, Duration::from_secs(30));

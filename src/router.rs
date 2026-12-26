@@ -28,8 +28,13 @@ pub struct Router {
     /// TLS configuration of the `https` listener; certificates come from
     /// the current snapshot at every handshake.
     pub tls: Arc<ServerConfig>,
-    /// Client connections on all listeners (crate::limits).
+    /// Client connections on all listeners, WebSockets among them (crate::limits).
     pub connections: Arc<Limit>,
+    /// Those of them that are WebSockets, or ask to be one ([`crate::config::websockets_of`]).
+    pub websockets: Arc<Limit>,
+    /// A clone for every client connection until it ends or is a WebSocket: a stop waits for those, and not for
+    /// WebSockets, which may go on for days (crate::shutdown).
+    pub serving: Arc<()>,
     /// What requests in flight may hold, in bytes, from routing to the last body byte.
     pub requests: Arc<Limit>,
     /// Requests that wait for their share of [`Self::requests`], counted at
@@ -75,6 +80,8 @@ impl Router {
                 config.max_client_connections,
                 crate::config::connections_of_one(config.max_client_connections),
             ),
+            websockets: Limit::new(crate::config::websockets_of(config.max_client_connections)),
+            serving: Arc::default(),
             requests: Limit::new(config.request_budget_bytes),
             line: Limit::new(config.memory_bytes / 32),
             pressure,

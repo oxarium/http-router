@@ -7,9 +7,10 @@ use http::Method;
 use http_body_util::BodyExt;
 use oxarium_http_router_testkit::client::{self, H1, Resp};
 use oxarium_http_router_testkit::routes::{ServiceSpec, UpstreamSpec};
-use oxarium_http_router_testkit::upstream::{self, ChannelBody, Reserved, Resetting, Upstream, echo, handler};
+use oxarium_http_router_testkit::upstream::{self, ChannelBody, Reserved, Resetting, Upstream, echo, handler, ws_echo};
 
 use crate::harness::{Stack, app_host, eventually};
+use crate::streaming::{ws_handshake, ws_roundtrip};
 
 async fn post(conn: &mut H1, host: &str, path: &str) -> Resp {
     let req = client::request(Method::POST, host, path).body(client::body("x=1")).unwrap();
@@ -477,6 +478,53 @@ async fn client_connections_are_capped_per_address_and_in_all() {
         }
     })
     .await;
+}
+
+/// A WebSocket is a client's connection like any other, until it ends. Three quarters of the connections may be
+/// WebSockets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websockets_have_their_place_among_the_connections() {
+    use tokio::io::AsyncWriteExt as _;
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MAX_CLIENT_CONNECTIONS", "30")]).await;
+    let (chat, site) = (Upstream::start(ws_echo("ws")).await, Upstream::start(echo("a")).await);
+    let (chat, site) = (stack.app("chat", chat.addr).await, stack.app("alpha", site.addr).await);
+    let connect = async |last: u8| client::tls_connect_from(Some(local(last)), stack.https, &chat, &stack.tls()).await;
+    let mut websockets = Vec::new();
+    // Two thirds of the connections for an address alone, then a quarter of what is free.
+    for (last, fits) in [(1, 20), (2, 2)] {
+        for _ in 0..fits {
+            let mut tls = connect(last).await.unwrap();
+            ws_handshake(&mut tls, &chat).await;
+            websockets.push(tls);
+        }
+        // One more of the same address is closed at once, whatever it is to become.
+        assert!(connect(last).await.is_err(), "address {last}");
+    }
+    assert_eq!(stack.router.connections.used(), 22);
+    ws_roundtrip(&mut websockets[0], b"hello").await;
+
+    // Another address has its connection, but the router no room for one more WebSocket. The other site goes on.
+    let mut third = connect(3).await.unwrap();
+    let handshake = format!(
+        "GET /socket HTTP/1.1\r\nHost: {chat}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    third.write_all(handshake.as_bytes()).await.unwrap();
+    let head = client::read_head(&mut third).await.unwrap().to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 503 ") && head.contains("x-oxarium-error: overloaded"), "{head}");
+    let mut visitor = H1::tls_from(local(4), stack.https, &site, &stack.tls()).await.unwrap();
+    assert_eq!(visitor.get(&site, "/").await.unwrap().status, 200);
+    drop((third, visitor));
+
+    // One that ends gives both of its places back.
+    drop(websockets.pop());
+    eventually("the places of a WebSocket that ended", Duration::from_secs(20), || async {
+        (stack.router.connections.used(), stack.router.websockets.used()) == (21, 21)
+    })
+    .await;
+    let mut third = connect(3).await.unwrap();
+    ws_handshake(&mut third, &chat).await;
+    ws_roundtrip(&mut third, b"hello").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
