@@ -917,6 +917,7 @@ impl Buffer {
 // ---- the per-address limit ----------------------------------------------------
 
 /// Events per client address and service in the current minute.
+#[repr(align(64))]
 pub struct Limiter {
     inner: Mutex<LimiterState>,
     hasher: RandomState,
