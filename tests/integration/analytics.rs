@@ -185,6 +185,29 @@ async fn a_refused_report_is_kept_and_sent_with_the_next() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_have_a_part_of_the_routers_memory() {
+    // 32 MiB: 1 MiB for the events, half of it for each of two services that collect.
+    let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MEMORY_BYTES", "33554432")]).await;
+    let room = &stack.router.services.events;
+    let app = Upstream::start(echo("app")).await;
+    let shop = collecting(&stack, "shop", &app, None).await;
+    assert_eq!(room.part(), 1 << 20);
+    let blog = collecting(&stack, "blog", &app, None).await;
+    assert_eq!(room.part(), 1 << 19);
+    let path = format!("/{}", "\u{1F600}".repeat(199));
+    for (host, id) in [(&shop, "shop"), (&blog, "blog")] {
+        let mut conn = stack.h1(host).await;
+        for _ in 0..500 {
+            assert_eq!(pageview(&mut conn, host, &path, BROWSER).await, 202);
+            assert!(room.used() <= 2 << 20);
+        }
+        eventually("the events", Duration::from_secs(10), || async { weight(&events(&stack, id)) >= 500 }).await;
+        assert_eq!(weight(&events(&stack, id)), 500, "totals stay exact");
+    }
+    assert_eq!(room.used(), 0, "nothing waits any more");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_address_counts_sixty_events_a_minute() {
     let stack = Stack::start(&[]).await;
     let app = Upstream::start(echo("app")).await;

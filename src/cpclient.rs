@@ -187,36 +187,52 @@ pub async fn run_routes(router: Arc<Router>) {
     }
 }
 
-/// Report bodies for `entries`: `{"router_version", "services": [...]}`,
-/// each at most `max_body` bytes (one entry alone may exceed it; the
-/// contract's caps keep a real one far below 4 MiB). Each body comes with
-/// how many entries it carries, in order. No entries: one report with no
-/// services.
-pub fn report_bodies(entries: &[Collected], version: &str, max_body: usize) -> Vec<(Vec<u8>, usize)> {
-    let head = format!(r#"{{"router_version":{},"services":["#, serde_json::Value::from(version));
-    let tail = b"]}";
-    let mut bodies = Vec::new();
-    let mut body = head.clone().into_bytes();
-    let mut count = 0;
-    for entry in entries {
-        let Ok(json) = serde_json::to_vec(&entry.report) else { continue };
-        let separator = usize::from(count > 0);
-        if count > 0 && body.len() + separator + json.len() + tail.len() > max_body {
-            body.extend_from_slice(tail);
-            bodies.push((std::mem::replace(&mut body, head.clone().into_bytes()), count));
-            count = 0;
-        }
-        if count > 0 {
-            body.push(b',');
-        }
-        body.extend_from_slice(&json);
-        count += 1;
+/// The reports of `entries`, each `{"router_version", "services": [...]}` and at most `max_body` bytes (one entry
+/// alone may exceed it; the contract's caps keep a real one far below 4 MiB). One is built when it is asked for, so
+/// that only one is held at a time.
+struct Reports<I> {
+    entries: I,
+    /// An entry that did not fit into the last report.
+    left: Option<Collected>,
+    head: String,
+    max_body: usize,
+    first: bool,
+}
+
+impl<I: Iterator<Item = Collected>> Reports<I> {
+    fn new(entries: I, version: &str, max_body: usize) -> Self {
+        let head = format!(r#"{{"router_version":{},"services":["#, serde_json::Value::from(version));
+        Self { entries, left: None, head, max_body, first: true }
     }
-    if count > 0 || bodies.is_empty() {
-        body.extend_from_slice(tail);
-        bodies.push((body, count));
+
+    /// The next report's body and the entries in it. Without entries there is still one report, with no services.
+    fn next_report(&mut self) -> Option<(Vec<u8>, Vec<Collected>)> {
+        const TAIL: &[u8] = b"]}";
+        let mut body = self.head.clone().into_bytes();
+        let mut carried = Vec::new();
+        while let Some(entry) = self.left.take().or_else(|| self.entries.next()) {
+            let before = body.len();
+            if !carried.is_empty() {
+                body.push(b',');
+            }
+            if serde_json::to_writer(&mut body, &entry.report).is_err() {
+                body.truncate(before);
+                continue;
+            }
+            if !carried.is_empty() && body.len() + TAIL.len() > self.max_body {
+                body.truncate(before);
+                self.left = Some(entry);
+                break;
+            }
+            carried.push(entry);
+        }
+        if carried.is_empty() && !self.first {
+            return None;
+        }
+        self.first = false;
+        body.extend_from_slice(TAIL);
+        Some((body, carried))
     }
-    bodies
 }
 
 /// Posts the per-service counters and analytics events every
@@ -228,18 +244,9 @@ pub async fn run_reports(router: Arc<Router>) {
     interval.tick().await;
     loop {
         interval.tick().await;
-        let snapshot = router.routes.snapshot();
-        let entries = router.services.collect(|id| snapshot.services.contains_key(id));
-        drop(snapshot);
-        let bodies = report_bodies(&entries, env!("CARGO_PKG_VERSION"), MAX_REPORT_BODY);
-        let mut entries = entries.into_iter();
-        let mut failed = false;
-        for (body, count) in bodies {
-            let sent: Vec<Collected> = entries.by_ref().take(count).collect();
-            if failed {
-                sent.into_iter().for_each(Collected::restore);
-                continue;
-            }
+        let entries = router.services.collect(|id| router.routes.snapshot().services.contains_key(id));
+        let mut reports = Reports::new(entries, env!("CARGO_PKG_VERSION"), MAX_REPORT_BODY);
+        while let Some((body, entries)) = reports.next_report() {
             let result = send(
                 &router,
                 Method::POST,
@@ -249,16 +256,14 @@ pub async fn run_reports(router: Arc<Router>) {
                 Duration::from_secs(10),
             )
             .await;
-            if !matches!(&result, Ok(r) if (200..300).contains(&r.status)) {
-                match result {
-                    Ok(r) => tracing::warn!(status = r.status, "stats report refused; sending it with the next one"),
-                    Err(e) => tracing::debug!(error = %e, "stats report failed"),
-                }
-                // Count them in the next report instead, and keep the rest
-                // of this one for it too.
-                failed = true;
-                sent.into_iter().for_each(Collected::restore);
+            match result {
+                Ok(r) if (200..300).contains(&r.status) => continue,
+                Ok(r) => tracing::warn!(status = r.status, "stats report refused; sending it with the next one"),
+                Err(e) => tracing::debug!(error = %e, "stats report failed"),
             }
+            // Counted in the next report instead. What this one did not come to is still where it was.
+            entries.into_iter().chain(reports.left.take()).for_each(Collected::restore);
+            break;
         }
     }
 }
@@ -303,21 +308,26 @@ mod tests {
     #[test]
     fn large_reports_are_split_and_every_entry_is_sent_once() {
         let reg = registry_with_events(12, 2000);
-        let entries = reg.collect(|_| true);
-        let bodies = report_bodies(&entries, "0.4.0", MAX_REPORT_BODY);
-        assert!(bodies.len() >= 2, "12 × 2 000 events fit in {} report(s)", bodies.len());
+        let states: Vec<_> = (0..12).map(|i| reg.get(&format!("svc-{i}"))).collect();
+        let waiting = || states.iter().filter(|s| !s.analytics.lock().unwrap().is_empty()).count();
+        let mut reports = Reports::new(reg.collect(|_| true), "0.4.0", MAX_REPORT_BODY);
         let mut ids = Vec::new();
-        for (body, count) in &bodies {
+        let mut bodies = 0;
+        while let Some((body, entries)) = reports.next_report() {
+            bodies += 1;
+            // The services after this report's still have their events, but for the one that did not fit in.
+            assert_eq!(waiting(), 12 - ids.len() - entries.len() - usize::from(reports.left.is_some()));
             assert!(body.len() <= MAX_REPORT_BODY, "a report of {} bytes", body.len());
-            let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(v["router_version"], "0.4.0");
             let services = v["services"].as_array().unwrap();
-            assert_eq!(services.len(), *count);
+            assert_eq!(services.len(), entries.len());
             for s in services {
                 assert_eq!(s["analytics"].as_array().unwrap().len(), 2000);
                 ids.push(s["id"].as_str().unwrap().to_owned());
             }
         }
+        assert!(bodies >= 2, "12 × 2 000 events fit in {bodies} report(s)");
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), 12);
@@ -325,10 +335,10 @@ mod tests {
 
     #[test]
     fn a_report_without_services_is_still_sent() {
-        let bodies = report_bodies(&[], "0.4.0", MAX_REPORT_BODY);
-        assert_eq!(bodies.len(), 1);
-        assert_eq!(bodies[0].1, 0);
-        let v: serde_json::Value = serde_json::from_slice(&bodies[0].0).unwrap();
+        let mut reports = Reports::new(std::iter::empty(), "0.4.0", MAX_REPORT_BODY);
+        let (body, entries) = reports.next_report().unwrap();
+        assert!(entries.is_empty() && reports.next_report().is_none());
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v, serde_json::json!({ "router_version": "0.4.0", "services": [] }));
     }
 

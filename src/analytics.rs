@@ -11,15 +11,16 @@
 //! Costs: a request to any other path pays one length-and-prefix check.
 //! An event costs its body (≤ 4 KiB) and the event itself, and has its place
 //! among the requests in flight (`router.requests`) before its body is read.
-//! Memory is bounded: a buffer holds at most [`MAX_EVENTS`] events (beyond that every
-//! n-th event is kept with a weight), and the per-address limit table holds
-//! at most [`LIMIT_TABLE_CAP`] entries.
+//! Memory is bounded: a buffer holds at most [`MAX_EVENTS`] events, and all of them together what
+//! [`Room`] has (beyond either every n-th event is kept with a weight), and the per-address limit
+//! table holds at most [`LIMIT_TABLE_CAP`] entries.
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::net::IpAddr;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -262,6 +263,19 @@ pub struct Event {
     pub v2: Option<Box<V2>>,
 }
 
+/// The bytes of an optional text.
+fn len(text: &Option<Box<str>>) -> usize {
+    text.as_ref().map_or(0, |t| t.len())
+}
+
+impl Event {
+    /// About what it holds while it waits for its report.
+    fn size(&self) -> usize {
+        let texts = [&self.name, &self.path, &self.referrer, &self.utm_source, &self.utm_medium, &self.utm_campaign];
+        size_of::<Self>() + texts.into_iter().map(len).sum::<usize>() + self.v2.as_ref().map_or(0, |v| v.size())
+    }
+}
+
 /// What an event of an analytics v2 service carries besides v1's fields
 /// (insights.md "Ingest"). The control plane parses the `User-Agent` and
 /// looks the address up, then drops both; it keeps only the identity
@@ -299,6 +313,24 @@ pub struct V2 {
     pub ttfb_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<Box<str>>,
+}
+
+impl V2 {
+    fn size(&self) -> usize {
+        let texts = [
+            &self.host,
+            &self.ua,
+            &self.net,
+            &self.language,
+            &self.title,
+            &self.utm_term,
+            &self.utm_content,
+            &self.identity,
+        ];
+        // A property: its place in the map, its name and its text.
+        let props = self.props.iter().flatten().map(|(k, v)| 128 + k.len() + v.as_str().map_or(0, str::len));
+        size_of::<Self>() + texts.into_iter().map(len).sum::<usize>() + props.sum::<usize>()
+    }
 }
 
 /// The request an event came in (v2 only).
@@ -711,13 +743,52 @@ pub fn now_secs() -> u64 {
 
 // ---- the per-service buffer ---------------------------------------------------
 
-/// A service's events since the last report: at most [`MAX_EVENTS`]. When
-/// it is full, neighbouring events are merged (one kept, weights added) and
-/// from then on every n-th event is kept, the ones between adding to its
-/// weight: totals stay exact, the mix of pages and sources is sampled.
+/// What the events of all services hold while they wait for their reports. Any service may use it until it is full.
+/// From then on each keeps to an equal part of it, and one that has less may still fill its own: so no service takes
+/// another's room, and all of them together hold twice as much at the very most.
+#[derive(Debug)]
+pub struct Room {
+    bytes: usize,
+    used: AtomicUsize,
+    part: AtomicUsize,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self::new(usize::MAX)
+    }
+}
+
+impl Room {
+    pub fn new(bytes: usize) -> Self {
+        Self { bytes, used: AtomicUsize::new(0), part: AtomicUsize::new(bytes) }
+    }
+
+    /// Parts for `services` that collect.
+    pub fn divide(&self, services: usize) {
+        self.part.store(self.bytes / services.max(1), Ordering::Relaxed);
+    }
+
+    pub fn part(&self) -> usize {
+        self.part.load(Ordering::Relaxed)
+    }
+
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+}
+
+/// A service's events since the last report: at most [`MAX_EVENTS`], and no
+/// more than its [`Room`] lets it have. When it is full, neighbouring events
+/// are merged (one kept, weights added) and from then on every n-th event is
+/// kept, the ones between adding to its weight: totals stay exact, the mix of
+/// pages and sources is sampled.
 #[derive(Debug, Default)]
 pub struct Buffer {
     events: Vec<Event>,
+    /// What `events` hold ([`Event::size`]), counted in `room`.
+    bytes: usize,
+    room: Arc<Room>,
     /// Keep one event in `stride` (0 and 1: every event).
     stride: u32,
     /// Events added to the last kept one since it was kept.
@@ -727,12 +798,28 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    pub fn new(room: Arc<Room>) -> Self {
+        Self { room, ..Self::default() }
+    }
+
     pub fn len(&self) -> usize {
         self.events.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.events.is_empty()
+    }
+
+    /// Its events hold `bytes` now.
+    fn hold(&mut self, bytes: usize) {
+        self.room.used.fetch_add(bytes, Ordering::Relaxed);
+        self.room.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.bytes = bytes;
+    }
+
+    /// Whether `more` bytes are too many: nothing is left for all, and it has its part.
+    fn full(&self, more: usize) -> bool {
+        self.room.used().saturating_add(more) > self.room.bytes && self.bytes + more > self.room.part()
     }
 
     pub fn push(&mut self, event: Event) -> Result<(), Dropped> {
@@ -748,17 +835,32 @@ impl Buffer {
         self.keep(event)
     }
 
-    /// Stores `event` (with its weight) as an entry of its own.
+    /// Stores `event` (with its weight) as an entry of its own. Where there is room for one entry only, that one
+    /// gets its weight.
     fn keep(&mut self, event: Event) -> Result<(), Dropped> {
-        if self.events.len() >= MAX_EVENTS && !self.compact() {
-            self.dropped += u64::from(event.weight);
-            return Err(Dropped::Full);
+        let size = event.size();
+        while self.events.len() >= MAX_EVENTS || (self.events.len() > 1 && self.full(size)) {
+            if !self.compact() {
+                self.dropped += u64::from(event.weight);
+                return Err(Dropped::Full);
+            }
+        }
+        if self.full(size)
+            && let Some(last) = self.events.last_mut()
+        {
+            if last.weight + event.weight > MAX_WEIGHT {
+                self.dropped += u64::from(event.weight);
+                return Err(Dropped::Full);
+            }
+            last.weight += event.weight;
+            return Ok(());
         }
         if self.events.capacity() == 0 {
             // Most services see a few events per report: grow from a small
             // allocation, not straight to the cap.
             self.events.reserve(16);
         }
+        self.hold(self.bytes + size);
         self.events.push(event);
         self.since_kept = 0;
         Ok(())
@@ -784,6 +886,7 @@ impl Buffer {
             len += 1;
         }
         self.events.truncate(len);
+        self.hold(self.events.iter().map(Event::size).sum());
         self.stride = stride * 2;
         true
     }
@@ -792,18 +895,17 @@ impl Buffer {
     pub fn take(&mut self) -> Vec<Event> {
         self.stride = 1;
         self.since_kept = 0;
+        self.hold(0);
         std::mem::take(&mut self.events)
     }
 
     /// Puts back the events of a report that was not delivered.
     pub fn restore(&mut self, events: Vec<Event>) {
         if self.events.is_empty() {
+            // They were in it, so they are not more than it takes; but others may have filled the room since.
+            self.hold(events.iter().map(Event::size).sum());
             self.events = events;
-            while self.events.len() > MAX_EVENTS {
-                if !self.compact() {
-                    self.events.truncate(MAX_EVENTS);
-                }
-            }
+            while self.events.len() > 1 && self.full(0) && self.compact() {}
             return;
         }
         for event in events {
@@ -1247,6 +1349,99 @@ mod tests {
         b.restore(taken);
         assert!(b.len() <= MAX_EVENTS);
         assert_eq!(weights(&b), (MAX_EVENTS + 10_000 + 1) as u64);
+    }
+
+    /// A page view as long as one may be, in characters of four bytes.
+    fn longest(i: usize) -> Event {
+        let wide = |n: usize| "\u{1F600}".repeat(n);
+        let body = serde_json::json!({
+            "path": format!("/{i:05}{}", wide(194)),
+            "referrer": format!("{}.example", "r".repeat(192)),
+            "utm_source": wide(60),
+            "utm_medium": wide(60),
+            "utm_campaign": wide(60),
+        });
+        event(body.to_string().as_bytes(), &collect(&[]), Some(Visitor(1)), 0).unwrap()
+    }
+
+    /// What its events hold, counted again.
+    fn held(b: &Buffer) -> usize {
+        b.events.iter().map(Event::size).sum()
+    }
+
+    #[test]
+    fn a_full_room_is_shared_in_equal_parts() {
+        const ALL: usize = 400 << 10;
+        let room = Arc::new(Room::new(ALL));
+        room.divide(4);
+        let size = longest(0).size();
+        assert!((1_800..2_000).contains(&size), "{size} bytes");
+        // Alone it may have all of it, one event for one.
+        let mut first = Buffer::new(room.clone());
+        for i in 0..ALL / size {
+            first.push(longest(i)).unwrap();
+        }
+        assert_eq!((first.len(), room.used()), (ALL / size, held(&first)));
+        // The others still fill their parts, and it makes room with its next event.
+        let mut others: Vec<Buffer> = (0..3).map(|_| Buffer::new(room.clone())).collect();
+        for i in 0..5_000 {
+            for b in &mut others {
+                b.push(longest(i)).unwrap();
+                assert!(b.bytes <= room.part());
+            }
+            assert!(room.used() <= 2 * ALL);
+        }
+        for i in ALL / size..5_000 {
+            first.push(longest(i)).unwrap();
+        }
+        assert!(room.used() <= ALL);
+        others.push(first);
+        assert_eq!(others.iter().map(held).sum::<usize>(), room.used());
+        let path = |e: &Event| e.path.as_deref().unwrap()[1..6].parse::<usize>().unwrap();
+        for b in &mut others {
+            // From the first to the last, and nothing is lost in the totals.
+            assert!(b.len() * size > room.part() / 4, "{} events", b.len());
+            assert!(path(&b.events[0]) == 0 && path(b.events.last().unwrap()) > 4_500);
+            assert_eq!(weights(b), 5_000);
+            // Back after a failed report, beside a new one.
+            let taken = b.take();
+            assert_eq!((b.bytes, b.len()), (0, 0));
+            b.push(longest(7)).unwrap();
+            b.restore(taken);
+            assert_eq!((held(b), weights(b)), (b.bytes, 5_001));
+        }
+        assert!(room.used() <= 2 * ALL);
+        // Into a part that is smaller by now.
+        room.divide(40);
+        room.used.fetch_add(ALL, Ordering::Relaxed);
+        let taken = others[0].take();
+        others[0].restore(taken);
+        assert!(others[0].bytes <= room.part());
+        assert_eq!(weights(&others[0]), 5_001);
+    }
+
+    #[test]
+    fn one_event_always_has_room() {
+        let room = Arc::new(Room::new(1));
+        let mut b = Buffer::new(room.clone());
+        for i in 0..MAX_WEIGHT as usize {
+            b.push(pageview(&format!("/{i}"))).unwrap();
+        }
+        assert_eq!((b.len(), weights(&b)), (1, u64::from(MAX_WEIGHT)));
+        assert_eq!(b.push(pageview("/more")), Err(Dropped::Full));
+        assert_eq!(b.dropped, 1);
+        assert_eq!(b.take().len(), 1);
+        assert_eq!(room.used(), 0);
+    }
+
+    #[test]
+    fn an_events_properties_count() {
+        let v2 = Collect { v2: true, ..collect(&[]) };
+        let props: serde_json::Map<String, serde_json::Value> =
+            (0..30).map(|i| (format!("p{i}"), serde_json::json!("x".repeat(20)))).collect();
+        let body = serde_json::json!({ "path": "/", "props": props }).to_string();
+        let plain = event(br#"{"path":"/"}"#, &v2, None, 0).unwrap().size();
+        assert!(event(body.as_bytes(), &v2, None, 0).unwrap().size() >= plain + 30 * (56 + 2 + 20));
     }
 
     #[test]

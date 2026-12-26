@@ -26,6 +26,8 @@ struct State {
     /// Reports are answered `503 overloaded` (and not recorded).
     reports_refused: AtomicBool,
     refused_reports: AtomicUsize,
+    /// How long a report waits for its answer.
+    report_delay: Mutex<Duration>,
     client_uris: Mutex<Vec<String>>,
 }
 
@@ -53,6 +55,7 @@ impl FakeCp {
             down: AtomicBool::new(false),
             reports_refused: AtomicBool::new(false),
             refused_reports: AtomicUsize::new(0),
+            report_delay: Mutex::new(Duration::ZERO),
             client_uris: Mutex::new(Vec::new()),
         });
         let st = state.clone();
@@ -112,6 +115,16 @@ impl FakeCp {
 
     pub fn reports(&self) -> Vec<Value> {
         self.state.reports.lock().unwrap().clone()
+    }
+
+    /// The reports since the last call, without keeping them.
+    pub fn take_reports(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.state.reports.lock().unwrap())
+    }
+
+    /// Reports are answered only after `delay`.
+    pub fn set_report_delay(&self, delay: Duration) {
+        *self.state.report_delay.lock().unwrap() = delay;
     }
 
     pub fn clear_reports(&self) {
@@ -186,6 +199,8 @@ async fn handle(st: Arc<State>, req: Req) -> http::Response<http_body_util::Full
         }
         ("POST", "/agent/v1/http-router/report") => match serde_json::from_slice::<Value>(&req.body) {
             Ok(v) => {
+                let delay = *st.report_delay.lock().unwrap();
+                tokio::time::sleep(delay).await;
                 st.reports.lock().unwrap().push(v);
                 empty_response(204)
             }

@@ -124,6 +124,12 @@ pub const CONNECTION_COST: usize = 72 << 10;
 pub fn connections_of_one(all: usize) -> usize {
     (all * 2 + 1) / 3
 }
+/// What the analytics events of all services may hold while they wait for a report: a thirty-second of the limit
+/// ([`crate::analytics::Room`]), about 18 000 usual ones with 128 MiB. The one report that is being sent is beside it
+/// (crate::cpclient).
+pub fn events_of(memory_bytes: usize) -> usize {
+    memory_bytes / 32
+}
 /// How many of `all` client connections may be WebSockets: three quarters. One may stay for days, and so that a busy
 /// app leaves room for every other one of the server, the rest is for those that come and go.
 pub fn websockets_of(all: usize) -> usize {

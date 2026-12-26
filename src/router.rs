@@ -6,7 +6,7 @@ use std::time::Duration;
 use rustls::ServerConfig;
 use tokio::sync::watch;
 
-use crate::analytics::Limiter;
+use crate::analytics::{Limiter, Room};
 use crate::config::Config;
 use crate::identity::IdentityStore;
 use crate::limits::Limit;
@@ -73,7 +73,7 @@ impl Router {
             waker: Arc::new(Waker::new(identity.clone())),
             identity,
             pool: Arc::new(pool),
-            services: ServiceRegistry::default(),
+            services: ServiceRegistry::new(Room::new(crate::config::events_of(config.memory_bytes))),
             analytics_limit: Limiter::default(),
             tls: Arc::new(tls),
             connections: Limit::with_alone(
@@ -100,6 +100,7 @@ impl Router {
     pub fn apply_snapshot(&self, snapshot: Snapshot, skipped: &Skipped) {
         let (generation, hosts, services, certificates) =
             (snapshot.generation, snapshot.hosts.len(), snapshot.services.len(), snapshot.certificate_count());
+        self.services.events.divide(snapshot.services.values().filter(|s| s.analytics.is_some()).count());
         self.routes.replace(snapshot);
         for entry in &skipped.0 {
             tracing::warn!(generation, entry = %entry, "routes snapshot entry skipped");
