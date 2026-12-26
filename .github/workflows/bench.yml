@@ -29,10 +29,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - memory: 256
-            only: form-1k:60,new-connections:60,websocket:60,websocket:600
-          - memory: 128
-            only: http2:600,small:60
+          - { copy: 1, memory: 128, only: 'http2:600,app-closes:600' }
+          - { copy: 2, memory: 128, only: 'http2:600,app-closes:600' }
+          - { copy: 3, memory: 128, only: 'http2:600,app-closes:600' }
+          - { copy: 4, memory: 128, only: 'http2:600,app-closes:600' }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -115,7 +115,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: success() || failure()
         with:
-          name: speed-${{ matrix.memory }}
+          name: speed-${{ matrix.copy }}
           path: |
             speed.txt
             medians.md
