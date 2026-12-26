@@ -28,6 +28,9 @@
 //!   request really holds (`REQUEST_HEAD_COST`);
 //! - `events`: 200 connections from four addresses that send events of the analytics path, a
 //!   byte at a time;
+//! - `reports`: ten apps that collect analytics, each sent nearly as many events between two reports as its buffer
+//!   takes, every one as long as an event may be; `reports-full`: the same beside as many connections as the router
+//!   lets in; `reports-slow`, `reports-slow-full`: the control plane takes 9 s to answer a report;
 //! - `small-frames`: as many HTTP/2 connections as four addresses are let in, each with an upload
 //!   in frames of one byte to an app that reads it, and open afterwards;
 //! - `untaken`: as many HTTP/2 connections as four addresses are let in, each with a hundred small requests whose
@@ -156,6 +159,10 @@ fn args() -> Args {
             "beside",
             "echo",
             "events",
+            "reports",
+            "reports-full",
+            "reports-slow",
+            "reports-slow-full",
             "small-frames",
             "untaken",
             "bursts",
@@ -973,6 +980,115 @@ async fn events(https: SocketAddr, tls: TlsOptions, end: Instant) -> String {
         let _ = t.await;
     }
     format!("events of 4 KiB a byte at a time on 200 connections: {}", tally.line())
+}
+
+/// The apps that collect analytics in [`reports`].
+const COLLECTING: usize = 10;
+/// The addresses that send each of them events: 600 a minute from one address are kept, so between
+/// two reports (10 s) 1 900 come in, and a buffer takes 2 000.
+const EVENT_SENDERS: u8 = 19;
+
+fn collecting_host(app: usize) -> String {
+    format!("events-{app}.apps.oxarium.test")
+}
+
+/// A page view as long as one may be: characters of four bytes in every field that takes them.
+fn longest_event() -> Bytes {
+    let wide = |n: usize| "\u{1F600}".repeat(n);
+    let event = serde_json::json!({
+        "path": format!("/{}", wide(199)),
+        "referrer": format!("{}.example", "r".repeat(192)),
+        "utm_source": wide(60),
+        "utm_medium": wide(60),
+        "utm_campaign": wide(60),
+    });
+    Bytes::from(event.to_string())
+}
+
+/// Sends `app` ten events a second from `from`, on one connection.
+async fn send_events(app: usize, from: IpAddr, https: SocketAddr, tls: TlsOptions, end: Instant, tally: Tally) {
+    let (host, event) = (collecting_host(app), longest_event());
+    let mut every = tokio::time::interval(Duration::from_millis(100));
+    let mut conn = None;
+    while Instant::now() < end {
+        every.tick().await;
+        let mut c = match conn.take() {
+            Some(c) => c,
+            None => match H1::tls_from(from, https, &host, &tls).await {
+                Ok(c) => c,
+                Err(_) => {
+                    tally.add("refused");
+                    continue;
+                }
+            },
+        };
+        let request = client::request(Method::POST, &host, "/_oxarium/e")
+            .header("origin", format!("https://{host}"))
+            .header("user-agent", "Mozilla/5.0")
+            .body(client::body(event.clone()))
+            .unwrap();
+        match c.send(request).await {
+            Ok(r) => {
+                tally.add(format!("status {}", r.status));
+                conn = Some(c);
+            }
+            Err(_) => tally.add("connection ended"),
+        }
+    }
+}
+
+/// Ten apps are sent events until the end, `full`: beside as many connections as the router lets
+/// in, with uploads nobody reads. Then how many of the events came in reports.
+async fn reports(cp: &FakeCp, https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64, full: bool) -> String {
+    cp.clear_reports();
+    let tally = Tally::default();
+    let senders: Vec<_> = (0..COLLECTING)
+        .flat_map(|app| (1..=EVENT_SENDERS).map(move |i| (app, IpAddr::V4(Ipv4Addr::new(127, 0, 7, i)))))
+        .map(|(app, from)| tokio::spawn(send_events(app, from, https, tls.clone(), end, tally.clone())))
+        .collect();
+    let mut holders = Vec::new();
+    if full {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let addresses: Vec<IpAddr> = (1..=6).map(|i| IpAddr::V4(Ipv4Addr::new(127, 0, 8, i))).collect();
+        let most = usize::try_from((memory_mb << 20) / 2 / CONNECTION_COST).unwrap_or(usize::MAX);
+        for conn in open_all(&addresses, https, &tls.clone().h2(), most).await {
+            holders.push(tokio::spawn(hold_upload(conn, 4 << 20, end, Tally::default())));
+        }
+    }
+    let beside = holders.len();
+    let (mut arrived, mut bodies) = (0, 0);
+    let mut count = || {
+        for report in cp.take_reports() {
+            bodies += 1;
+            for service in report["services"].as_array().into_iter().flatten() {
+                let events = service["analytics"].as_array().into_iter().flatten();
+                arrived += events.map(|e| e["weight"].as_u64().unwrap_or(1)).sum::<u64>();
+            }
+        }
+        arrived
+    };
+    while Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        count();
+    }
+    for s in senders {
+        let _ = s.await;
+    }
+    for h in holders {
+        h.abort();
+    }
+    // What is in the buffers goes with the next report.
+    let kept = tally.count("status 202");
+    let wait = Instant::now() + Duration::from_secs(12);
+    while count() < kept && Instant::now() < wait {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    format!(
+        "{COLLECTING} apps, events of {} bytes from {EVENT_SENDERS} addresses beside {beside} connections with uploads: \
+         {}; {arrived} arrived in {bodies} reports",
+        longest_event().len(),
+        tally.line()
+    )
 }
 
 /// As many HTTP/2 connections as four addresses are let in; each uploads 1 000 bytes in frames of
@@ -1861,10 +1977,17 @@ async fn main() {
         let events = ServiceSpec::new("events", "env-a", "events").analytics("proj-events", None);
         r.service(events.upstream(UpstreamSpec::running("events-1", app_addr)));
         r.host(EVENTS_HOST, "events", Some("wild"));
+        for app in 0..COLLECTING {
+            let id = format!("events-{app}");
+            let service = ServiceSpec::new(&id, "env-a", &id).analytics(&format!("proj-{id}"), None);
+            r.service(service.upstream(UpstreamSpec::running(&format!("{id}-1"), app_addr)));
+            r.host(&collecting_host(app), &id, Some("wild"));
+        }
     });
     let tls = TlsOptions::new(sites.roots());
     let mut passed = true;
     for name in args.scenarios.clone() {
+        cp.set_report_delay(Duration::from_secs(if name.starts_with("reports-slow") { 9 } else { 0 }));
         let router = Router::start(&args, &cp, &fleet).await;
         // The largest anon and sock seen, and the peak of a container that dies with its cgroup
         // (every 20 ms: a router killed by its socket buffers dies within a second).
@@ -1916,6 +2039,8 @@ async fn main() {
             "beside" => beside(https, t.h2(), end, args.memory_mb, false).await,
             "echo" => beside(https, t.h2(), end, args.memory_mb, true).await,
             "events" => (events(https, t, end).await, true),
+            "reports" | "reports-slow" => (reports(&cp, https, t, end, args.memory_mb, false).await, true),
+            "reports-full" | "reports-slow-full" => (reports(&cp, https, t, end, args.memory_mb, true).await, true),
             "small-frames" => (small_frames(https, t.h2(), end, args.memory_mb).await, true),
             "untaken" => (untaken(https, t.h2(), end, args.memory_mb).await, true),
             "bursts" => (bursts(https, t.h2(), end, args.memory_mb).await, true),
