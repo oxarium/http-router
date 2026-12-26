@@ -5,8 +5,9 @@
 //! writer does not take is kept, in a buffer of the tunnel's own until it is written. A
 //! direction reads again only once its last read is written and flushed whole, so a tunnel
 //! never holds more than one read each way: [`TUNNEL_COST`], which the tunnel's share counts
-//! from its start to its end (the request's share, shrunk to it). A quiet WebSocket costs
-//! little more than its connection, and a moving one allocates nothing.
+//! from its start to its end (the request's share, shrunk to it), beside the place of the
+//! connection that it was. A quiet WebSocket costs little more than its connection, and a
+//! moving one allocates nothing.
 
 use std::future::poll_fn;
 use std::io;

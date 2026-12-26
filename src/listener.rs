@@ -162,17 +162,19 @@ fn serve(router: &Arc<Router>, stream: TcpStream, peer: SocketAddr, kind: Kind) 
     if let Err(error) = socket2::SockRef::from(&stream).set_tcp_user_timeout(user_timeout) {
         tracing::warn!(%error, "cannot set the TCP user timeout of a client");
     }
-    let router = router.clone();
+    let (router, serving) = (router.clone(), router.serving.clone());
     tokio::spawn(async move {
-        let _slot = slot;
+        let _serving = serving;
+        // The connection's until it ends, and the WebSocket's that it may become (crate::proxy).
+        let place = Arc::new(slot);
         // A router that just started (a replacement next to the old one) has no hosts and no
         // certificates yet: hold the connection until the first snapshot instead of failing it.
         if !router.routes.has_snapshot() {
             router.routes.first_snapshot(FIRST_SNAPSHOT_WAIT).await;
         }
         match kind {
-            Kind::Https => https_connection(router, stream, peer).await,
-            Kind::Http | Kind::Internal => plain_connection(router, stream, peer, kind).await,
+            Kind::Https => https_connection(router, stream, peer, &place).await,
+            Kind::Http | Kind::Internal => plain_connection(router, stream, peer, kind, &place).await,
         }
     });
 }
@@ -195,7 +197,7 @@ fn h1_builder(router: &Router) -> http1::Builder {
     builder
 }
 
-async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAddr) {
+async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAddr, place: &Arc<Slot>) {
     let config = &router.config;
     let acceptor = TlsAcceptor::from(router.tls.clone());
     let tls = match tokio::time::timeout(config.tls_handshake_timeout, acceptor.accept(stream)).await {
@@ -236,14 +238,14 @@ async fn https_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAd
         // hyper ends the connection.
         serve_h2(router.clone(), io, info).await;
     } else {
-        let info = ConnInfo::new(peer, listener);
+        let info = ConnInfo::new(peer, listener).with_place(place.clone());
         let io = TokioIo::new(IdleStream::new(tls, config.idle_stream_timeout));
         serve_h1(&router, io, &info, Kind::Https).await;
     }
 }
 
-async fn plain_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAddr, kind: Kind) {
-    let info = ConnInfo::new(peer, Listener::Internal);
+async fn plain_connection(router: Arc<Router>, stream: TcpStream, peer: SocketAddr, kind: Kind, place: &Arc<Slot>) {
+    let info = ConnInfo::new(peer, Listener::Internal).with_place(place.clone());
     let io = TokioIo::new(IdleStream::new(stream, router.config.idle_stream_timeout));
     serve_h1(&router, io, &info, kind).await;
 }
