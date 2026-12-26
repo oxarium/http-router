@@ -471,6 +471,34 @@ async fn tunnels(
             let _all = now.acquire().await;
             if path == "/ws-quiet" {
                 tally.add(if part_of_a_record(&mut s).await.is_ok() { "sent" } else { "closed by the router" });
+            } else if path == "/ws-echo" {
+                // Reads what comes back for ten seconds, so that all buffers on the way grow, then no more, and goes on
+                // sending until nothing is taken.
+                let (mut back, mut to) = tokio::io::split(s);
+                let reading = tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 << 10];
+                    let mut n = 0u64;
+                    let read = async {
+                        while let Ok(k @ 1..) = back.read(&mut buf).await {
+                            n += k as u64;
+                        }
+                    };
+                    let _ = tokio::time::timeout(Duration::from_secs(10), read).await;
+                    (back, n)
+                });
+                let frame = upstream::ws_frame(&[b'e'; 16 << 10], Some([1, 2, 3, 4]));
+                while Instant::now() < end
+                    && matches!(tokio::time::timeout(Duration::from_secs(5), to.write_all(&frame)).await, Ok(Ok(())))
+                {
+                }
+                let back = reading.await;
+                tally.add(match &back {
+                    Ok((_, n)) if *n > 1 << 20 => "sent all that is taken after more than 1 MiB came back",
+                    _ => "sent all that is taken",
+                });
+                tokio::time::sleep(left(end)).await;
+                drop((back, to));
+                return;
             } else {
                 let data = [0u8; 16 << 10];
                 while Instant::now() < end
@@ -2497,6 +2525,7 @@ async fn main() {
             "tunnels" => (tunnels(&router, t, end, args.memory_mb, "/ws-quiet", false).await, true),
             "tunnels-beside" => (tunnels(&router, t, end, args.memory_mb, "/ws-quiet", true).await, true),
             "tunnels-unread" => (tunnels(&router, t, end, args.memory_mb, "/ws", false).await, true),
+            "tunnels-echo" => (tunnels(&router, t, end, args.memory_mb, "/ws-echo", false).await, true),
             "tunnels-unread-beside" => (tunnels(&router, t, end, args.memory_mb, "/ws", true).await, true),
             "stalled-budget" => (stalled_budget(&router, t, end, args.memory_mb).await, true),
             "windows" => (windows(https, t.h2(), end, args.memory_mb).await, true),
