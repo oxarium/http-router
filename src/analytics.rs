@@ -797,9 +797,16 @@ pub struct Buffer {
     pub dropped: u64,
 }
 
+/// A service that is no longer routed may still get an event: what it holds goes back with it.
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.hold(0);
+    }
+}
+
 impl Buffer {
     pub fn new(room: Arc<Room>) -> Self {
-        Self { room, ..Self::default() }
+        Self { events: Vec::new(), bytes: 0, room, stride: 0, since_kept: 0, dropped: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -1433,6 +1440,11 @@ mod tests {
         assert_eq!(b.dropped, 1);
         assert_eq!(b.take().len(), 1);
         assert_eq!(room.used(), 0);
+        // What it holds when its service is gone goes back too.
+        b.push(pageview("/last")).unwrap();
+        assert!(room.used() > 0);
+        drop(b);
+        assert_eq!(room.used(), 0);
     }
 
     #[test]
@@ -1449,7 +1461,9 @@ mod tests {
     fn a_buffer_whose_weights_are_full_drops_and_counts() {
         let mut heavy = pageview("/");
         heavy.weight = MAX_WEIGHT;
-        let mut b = Buffer { events: vec![heavy; MAX_EVENTS], stride: 8192, ..Buffer::default() };
+        let mut b = Buffer::new(Arc::default());
+        b.events = vec![heavy; MAX_EVENTS];
+        b.stride = 8192;
         assert_eq!(b.push(pageview("/x")), Err(Dropped::Full));
         assert_eq!(b.dropped, 1);
         assert_eq!(b.len(), MAX_EVENTS);
