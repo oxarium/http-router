@@ -1035,6 +1035,13 @@ async fn send_events(app: usize, from: IpAddr, https: SocketAddr, tls: TlsOption
     }
 }
 
+/// How many events are in `reports`, with their weights.
+fn events_in(reports: &[serde_json::Value]) -> u64 {
+    let services = reports.iter().flat_map(|r| r["services"].as_array().into_iter().flatten());
+    let events = services.flat_map(|s| s["analytics"].as_array().into_iter().flatten());
+    events.map(|e| e["weight"].as_u64().unwrap_or(1)).sum()
+}
+
 /// Ten apps are sent events until the end, `full`: beside as many connections as the router lets
 /// in, with uploads nobody reads. Then how many of the events came in reports.
 async fn reports(cp: &FakeCp, https: SocketAddr, tls: TlsOptions, end: Instant, memory_mb: u64, full: bool) -> String {
@@ -1056,13 +1063,9 @@ async fn reports(cp: &FakeCp, https: SocketAddr, tls: TlsOptions, end: Instant, 
     let beside = holders.len();
     let (mut arrived, mut bodies) = (0, 0);
     let mut count = || {
-        for report in cp.take_reports() {
-            bodies += 1;
-            for service in report["services"].as_array().into_iter().flatten() {
-                let events = service["analytics"].as_array().into_iter().flatten();
-                arrived += events.map(|e| e["weight"].as_u64().unwrap_or(1)).sum::<u64>();
-            }
-        }
+        let reports = cp.take_reports();
+        bodies += reports.len();
+        arrived += events_in(&reports);
         arrived
     };
     while Instant::now() < end {
@@ -1367,11 +1370,30 @@ const WRK_RESULT: &str = "function done(summary, latency)
 end
 ";
 
+/// Page views of 2 000 visitors in turn, each by its address in `X-Forwarded-For` (the router has to believe
+/// 127.0.0.0/8): so none is left out for coming too often from one address.
+const WRK_EVENTS: &str = r#"local ready, next = {}, 0
+function init()
+  for i = 1, 2000 do
+    ready[i] = wrk.format("POST", "/_oxarium/e", {
+      ["Origin"] = "https://events.apps.oxarium.test",
+      ["User-Agent"] = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36",
+      ["X-Forwarded-For"] = string.format("10.7.%d.%d", i / 200, i % 200 + 1)
+    }, '{"name":"pageview","path":"/products/' .. i .. '","referrer":"www.google.com"}')
+  end
+end
+function request()
+  next = next % 2000 + 1
+  return ready[next]
+end
+"#;
+
 /// Answers a second as a browser or an API client sees them, a line per load:
 /// `speed <load> <clients> <answers/s> <p50 ms> <p95 ms> <p99 ms> <refused> <broken>
 /// <connections opened to the app per 1 000 answers> <router CPU µs per answer>`.
 async fn request_speed(
     router: &Router,
+    cp: &FakeCp,
     app: &Upstream,
     tls: &TlsOptions,
     seconds: u64,
@@ -1379,29 +1401,33 @@ async fn request_speed(
 ) -> (String, bool) {
     let script = router.dir.join("result.lua");
     std::fs::write(&script, WRK_RESULT).unwrap();
+    let events_script = router.dir.join("events.lua");
+    std::fs::write(&events_script, format!("{WRK_EVENTS}{WRK_RESULT}")).unwrap();
     let port = router.https.port();
     let cpu = || router.cgroup().map_or(0, |d| cpu_usec(&d));
     let mut clean = true;
     // The warm-up: connections to the app, the router's allocator, its CPU caches.
-    let loads: [(&str, &str, &[u32]); 7] = [
+    let loads: [(&str, &str, &[u32]); 9] = [
         ("small", "/", &[10, 60, 600]),
         ("wait", "/wait", &[10, 60, 600]),
-        ("64-kib", "/bytes/65536", &[60]),
+        ("64-kib", "/bytes/65536", &[10, 60, 600]),
         ("new-connections", "/", &[10, 60, 300]),
         // Each answer ends the app's connection: the router opens one for every request.
         ("app-closes", "/close", &[10, 60, 600]),
         ("http2", "/", &[10, 60, 600]),
+        ("http2-64-kib", "/bytes/65536", &[10, 60, 600]),
+        ("events", "/_oxarium/e", &[10, 60, 600]),
         // Small messages on open tunnels, each answered by the app (a chat, a game).
         ("websocket", "/ws-echo", &[60, 600]),
     ];
     for (load, path, clients) in loads {
-        let url = format!("https://{HOST}:{port}{path}");
+        let url = format!("https://{}:{port}{path}", if load == "events" { EVENTS_HOST } else { HOST });
         for &n in clients {
             if only.is_some_and(|only| !only.iter().any(|o| *o == format!("{load}:{n}"))) {
                 continue;
             }
             let run = |seconds: u64| {
-                let (h2, close) = (load == "http2", load == "new-connections");
+                let (h2, close) = (load.starts_with("http2"), load == "new-connections");
                 let mut c = tokio::process::Command::new(if h2 { "h2load" } else { "wrk" });
                 if h2 {
                     // Ten streams on each connection, as a browser that loads a page.
@@ -1412,7 +1438,7 @@ async fn request_speed(
                     }
                 } else {
                     c.args(["-t", "2", "-c", &n.to_string(), "-d", &format!("{seconds}s"), "--timeout", "10s"]);
-                    c.arg("-s").arg(&script);
+                    c.arg("-s").arg(if load == "events" { &events_script } else { &script });
                     if close {
                         c.args(["-H", "Connection: close"]);
                     }
@@ -1425,13 +1451,13 @@ async fn request_speed(
                 println!("speed websocket {n} {}", line.trim_end_matches(" ok"));
                 continue;
             }
+            cp.clear_reports();
             let _ = run(1).await.expect("wrk and h2load are installed");
             let (cpu_before, opened, asked) = (cpu(), app.connections(), app.requests());
             let out = run(seconds).await.unwrap();
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
             let (cpu_us, opened, answers) = (cpu() - cpu_before, app.connections() - opened, app.requests() - asked);
-            let answers = answers.max(1) as f64;
-            let result: Vec<f64> = if load == "http2" {
+            let result: Vec<f64> = if load.starts_with("http2") {
                 h2load_result(&text)
             } else {
                 let line = text.lines().find_map(|l| l.strip_prefix("RESULT ")).unwrap_or("");
@@ -1449,6 +1475,14 @@ async fn request_speed(
                 continue;
             };
             clean &= refused + broken == 0.0;
+            // The app is not asked for an event.
+            let answers = if load == "events" { rate * seconds as f64 } else { answers.max(1) as f64 };
+            if load == "events" {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let arrived = events_in(&cp.take_reports());
+                println!("events {n}: {arrived} arrived, {answers:.0} were counted");
+                clean &= arrived as f64 >= answers * 0.99;
+            }
             println!(
                 "speed {load} {n} {rate:.0} {p50:.3} {p95:.3} {p99:.3} {refused:.0} {broken:.0} {:.2} {:.1}",
                 opened as f64 * 1000.0 / answers,
@@ -2062,7 +2096,7 @@ async fn main() {
                 (lines.join("; "), true)
             }
             "request-speed" => match &app {
-                Some(app) => request_speed(&router, app, &t, args.seconds, args.only.as_deref()).await,
+                Some(app) => request_speed(&router, &cp, app, &t, args.seconds, args.only.as_deref()).await,
                 None => ("not with --veth".to_owned(), false),
             },
             "upload-speed" => (upload_speed(https, t.h2()).await, true),
