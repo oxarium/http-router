@@ -24,30 +24,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - router: d5e7de68c61725b94d6a842431945bd5ba4f62a0
+          - router: 48e1bb2883573ec9bfac0dad6aa91770f0d7f0ca
             memory: 128
             kernel: 91
             scenarios: tunnels tunnels-unread tunnels-echo
-          - router: d5e7de68c61725b94d6a842431945bd5ba4f62a0
+          - router: 48e1bb2883573ec9bfac0dad6aa91770f0d7f0ca
             memory: 128
             kernel: 91
             scenarios: tunnels-beside tunnels-unread-beside
-          - router: d5e7de68c61725b94d6a842431945bd5ba4f62a0
+          - router: 48e1bb2883573ec9bfac0dad6aa91770f0d7f0ca
             memory: 256
             kernel: 182
             scenarios: tunnels tunnels-unread tunnels-echo
-          - router: d5e7de68c61725b94d6a842431945bd5ba4f62a0
+          - router: 48e1bb2883573ec9bfac0dad6aa91770f0d7f0ca
             memory: 256
             kernel: 182
             scenarios: tunnels-beside tunnels-unread-beside
-          - router: 2d06dda
-            memory: 128
-            kernel: 91
-            scenarios: tunnels-echo
-          - router: 2d06dda
-            memory: 256
-            kernel: 182
-            scenarios: tunnels-echo
     env:
       DOCKER_BUILD_RECORD_UPLOAD: "false"
     steps:
