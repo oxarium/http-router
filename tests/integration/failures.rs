@@ -484,7 +484,7 @@ async fn client_connections_are_capped_per_address_and_in_all() {
 /// WebSockets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websockets_have_their_place_among_the_connections() {
-    use tokio::io::AsyncWriteExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let stack = Stack::start(&[("OXARIUM_HTTP_ROUTER_MAX_CLIENT_CONNECTIONS", "30")]).await;
     let (chat, site) = (Upstream::start(ws_echo("ws")).await, Upstream::start(echo("a")).await);
     let (chat, site) = (stack.app("chat", chat.addr).await, stack.app("alpha", site.addr).await);
@@ -503,7 +503,8 @@ async fn websockets_have_their_place_among_the_connections() {
     assert_eq!(stack.router.connections.used(), 22);
     ws_roundtrip(&mut websockets[0], b"hello").await;
 
-    // Another address has its connection, but the router no room for one more WebSocket. The other site goes on.
+    // Another address has its connection, but the router no room for one more WebSocket: a whole answer that says when to
+    // try again, and the connection goes on.
     let mut third = connect(3).await.unwrap();
     let handshake = format!(
         "GET /socket HTTP/1.1\r\nHost: {chat}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -511,18 +512,23 @@ async fn websockets_have_their_place_among_the_connections() {
     );
     third.write_all(handshake.as_bytes()).await.unwrap();
     let head = client::read_head(&mut third).await.unwrap().to_ascii_lowercase();
-    assert!(head.starts_with("http/1.1 503 ") && head.contains("x-oxarium-error: overloaded"), "{head}");
+    assert!(head.starts_with("http/1.1 503 ") && head.contains("\r\nx-oxarium-error: overloaded\r\n"), "{head}");
+    assert!(head.contains("\r\nretry-after: 2\r\n") && !head.contains("\r\nconnection: close"), "{head}");
+    let length = head.lines().find_map(|line| line.strip_prefix("content-length: ")).expect("a length");
+    let mut page = vec![0; length.parse().unwrap()];
+    third.read_exact(&mut page).await.unwrap();
+    assert!(page.ends_with(b"</html>\n"), "{}", String::from_utf8_lossy(&page));
+    // The other site goes on.
     let mut visitor = H1::tls_from(local(4), stack.https, &site, &stack.tls()).await.unwrap();
     assert_eq!(visitor.get(&site, "/").await.unwrap().status, 200);
-    drop((third, visitor));
+    drop(visitor);
 
-    // One that ends gives both of its places back.
+    // One that ends gives both of its places back, and who was refused gets in on the same connection.
     drop(websockets.pop());
     eventually("the places of a WebSocket that ended", Duration::from_secs(20), || async {
-        (stack.router.connections.used(), stack.router.websockets.used()) == (21, 21)
+        (stack.router.connections.used(), stack.router.websockets.used()) == (22, 21)
     })
     .await;
-    let mut third = connect(3).await.unwrap();
     ws_handshake(&mut third, &chat).await;
     ws_roundtrip(&mut third, b"hello").await;
 }
