@@ -10,7 +10,8 @@
 //! That a connection is open says little about the app behind it. Many apps close one after some
 //! idle seconds, perhaps in this very moment, and one that was ended from outside (it was out of
 //! memory, for example) has closed none of them: the router hears of it from the next request. A
-//! request that is sent only once therefore takes one only within [`SURE_FOR`].
+//! request that is sent only once therefore takes one only within [`SURE_FOR`], and the new one
+//! that it opens otherwise takes the place of the oldest.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -397,6 +398,8 @@ impl Pool {
                     } else if idle.len() > first {
                         idle.pop_back()
                     } else {
+                        // An app that gets a form every few seconds would have one more after each of them.
+                        gone += usize::from(idle.pop_front().is_some());
                         None
                     };
                 }
@@ -730,17 +733,16 @@ mod tests {
     #[tokio::test]
     async fn a_request_that_is_sent_only_once_takes_none_that_has_been_idle_for_long() {
         let ((addr, opened), pool) = (app().await, pool(100, LONG, LONG));
-        let used = [get(&pool, addr).await, get(&pool, addr).await];
+        let used = [get(&pool, addr).await, get(&pool, addr).await, get(&pool, addr).await];
         used.into_iter().for_each(Conn::put_back);
         let conn = pool.checkout(addr, true).await.unwrap();
         tokio::time::sleep(SURE_FOR + Duration::from_millis(20)).await;
         assert!(pool.checkout(addr, true).await.is_none());
-        assert_eq!(counts(&pool), (2, 1, 1), "it stays for one that may be sent again");
+        assert_eq!(counts(&pool), (2, 1, 1), "the one that is opened now takes the place of the oldest");
+        let old = pool.checkout(addr, false).await.unwrap();
+        assert_eq!((counts(&pool), opened.load(Relaxed)), ((2, 2, 0), 3), "one that may be sent again takes it");
         conn.put_back();
         let conn = pool.checkout(addr, true).await.unwrap();
-        assert!(pool.checkout(addr, true).await.is_none());
-        let old = pool.checkout(addr, false).await.unwrap();
-        assert_eq!((counts(&pool), opened.load(Relaxed)), ((2, 2, 0), 2));
         drop((conn, old));
     }
 }
