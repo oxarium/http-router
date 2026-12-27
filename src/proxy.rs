@@ -29,7 +29,7 @@ use crate::pages::{self, Reason};
 use crate::pool::Conn;
 use crate::relay;
 use crate::router::Router;
-use crate::routes::{RouteStore, Service, ServiceStatus, Upstream, UpstreamState};
+use crate::routes::{Platform, RouteStore, Service, ServiceStatus, Upstream, UpstreamState};
 use crate::stats::ServiceState;
 use crate::wake::WakeOutcome;
 
@@ -293,6 +293,15 @@ async fn serve(
             return refuse(Reason::Overloaded);
         };
         place.keep(slot);
+    }
+    // The server's own registry is made for few at a time. Whoever finds no place waits for one, as long as for an
+    // answer: a server that starts again pulls much at once.
+    if service.platform == Some(Platform::Registry) {
+        let wait = service.limits.response_head_timeout.unwrap_or(config.response_head_timeout);
+        match tokio::time::timeout(wait, router.registry.take_in_turn(place.source(), 1)).await {
+            Ok(slot) => place.with(slot),
+            Err(_) => return refuse(Reason::TooManyRequests),
+        }
     }
     let forwarding =
         Forwarding { peer, trusted, proto, host: &host.raw, request_id: &request_id, prefix: prefix.as_ref() };

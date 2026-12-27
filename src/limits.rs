@@ -135,7 +135,7 @@ impl Limit {
         }
         used.all = all;
         self.note(all);
-        Some(Slot { limit: self.clone(), source, amount })
+        Some(Slot { limit: self.clone(), source, amount, with: None })
     }
 
     /// [`Self::take`], or `None` with `waiting` queued: `waker` is woken once the share may
@@ -275,6 +275,8 @@ pub struct Slot {
     limit: Arc<Limit>,
     source: Option<Source>,
     amount: usize,
+    /// What goes back with it ([`Self::with`]).
+    with: Option<Box<Self>>,
 }
 
 impl Slot {
@@ -285,6 +287,11 @@ impl Slot {
 
     pub fn amount(&self) -> usize {
         self.amount
+    }
+
+    /// `other`, which another limit counts, goes back when this one does.
+    pub fn with(&mut self, other: Self) {
+        self.with = Some(Box::new(other));
     }
 
     /// Counts `to` from now on, no more than now; what it gave back wakes who then fits.
@@ -319,6 +326,7 @@ impl Drop for Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{REGISTRY_REQUESTS, REGISTRY_REQUESTS_OF_ONE};
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -418,6 +426,38 @@ mod tests {
         drop(others);
         assert_eq!(limit.used(), 0);
         assert!(limit.take(one, 50).is_some(), "nothing is left for the address");
+    }
+
+    #[test]
+    fn a_slot_goes_back_with_the_one_that_has_it() {
+        let (requests, registry) = (Limit::new(100), Limit::new(10));
+        let mut slot = requests.take(None, 5).unwrap();
+        slot.with(registry.take(None, 1).unwrap());
+        // Its upload has it too.
+        let slot = Arc::new(slot);
+        let upload = slot.clone();
+        drop(slot);
+        assert_eq!((requests.used(), registry.used()), (5, 1));
+        drop(upload);
+        assert_eq!((requests.used(), registry.used()), (0, 0));
+        // Joined to another.
+        let (mut one, mut other) = (requests.take(None, 5).unwrap(), requests.take(None, 5).unwrap());
+        other.with(registry.take(None, 1).unwrap());
+        assert!(one.join(other).is_none());
+        drop(one);
+        assert_eq!((requests.used(), registry.used()), (0, 0));
+    }
+
+    #[test]
+    fn the_registrys_places_leave_some_for_the_next_address() {
+        let limit = Limit::with_alone(REGISTRY_REQUESTS, REGISTRY_REQUESTS_OF_ONE);
+        let mut held = Vec::new();
+        let most = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(|last| {
+            let (source, before) = (Some(Source::of(IpAddr::from([192, 0, 2, last]))), held.len());
+            held.extend(std::iter::from_fn(|| limit.take(source, 1)));
+            held.len() - before
+        });
+        assert_eq!(most, [32, 25, 20, 16, 13, 11, 8, 7, 5, 4]);
     }
 
     #[test]

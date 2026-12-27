@@ -7,7 +7,7 @@ use rustls::ServerConfig;
 use tokio::sync::watch;
 
 use crate::analytics::{Limiter, Room};
-use crate::config::Config;
+use crate::config::{Config, REGISTRY_REQUESTS, REGISTRY_REQUESTS_OF_ONE};
 use crate::identity::IdentityStore;
 use crate::limits::Limit;
 use crate::pool::Pool;
@@ -40,6 +40,8 @@ pub struct Router {
     /// Requests that wait for their share of [`Self::requests`], counted at
     /// [`crate::config::LINE_PLACE`] each: a thirty-second of the limit (crate::proxy).
     pub line: Arc<Limit>,
+    /// Requests at the server's own registry ([`crate::routes::Platform::Registry`]).
+    pub registry: Arc<Limit>,
     /// What memory is really used (crate::pressure).
     pub pressure: Arc<Pressure>,
     /// The HTTP/2 connections' gates, for the watcher (crate::h2gate).
@@ -84,6 +86,7 @@ impl Router {
             serving: Arc::default(),
             requests: Limit::new(config.request_budget_bytes),
             line: Limit::new(config.memory_bytes / 32),
+            registry: Limit::with_alone(REGISTRY_REQUESTS, REGISTRY_REQUESTS_OF_ONE),
             pressure,
             gates: std::sync::Mutex::default(),
             overloaded: std::sync::atomic::AtomicU64::new(0),

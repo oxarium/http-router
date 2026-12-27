@@ -118,6 +118,11 @@ pub const MAX_CONNECTIONS: usize = 20_000;
 /// two with that.
 pub const CONNECTION_COST: usize = 72 << 10;
 
+/// Requests at once at the server's own registry, which is made for few: its other places are for the server itself.
+/// One address gets at most 32 of them, the next ones less (crate::limits).
+pub const REGISTRY_REQUESTS: usize = 160;
+pub const REGISTRY_REQUESTS_OF_ONE: usize = 32;
+
 /// What one client address gets of `all` connections while less than that is in use, a quarter of what is free after
 /// that: two thirds, rounded, so that 600 clients of one address (an office, a proxy that nobody declared, a load
 /// test) fit into a router of 128 MiB with a connection each, as their requests do.

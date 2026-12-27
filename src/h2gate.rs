@@ -341,6 +341,13 @@ impl Place {
         self.slot = Some(Taken::Own(slot));
     }
 
+    /// `slot`, which another limit counts, goes back with the place. Before its upload has it too.
+    pub fn with(&mut self, slot: Slot) {
+        if let Some(Taken::Own(own)) = &mut self.slot {
+            own.with(slot);
+        }
+    }
+
     /// The place for something else of the request: it is given back when both are over.
     pub fn shared(&mut self) -> Option<Arc<Slot>> {
         let slot = self.slot.take()?.shared();

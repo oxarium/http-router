@@ -5,11 +5,14 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use http::Method;
-use oxarium_http_router_testkit::client;
+use bytes::Bytes;
+use http::{Method, Response};
+use http_body_util::BodyExt;
+use oxarium_http_router_testkit::client::{self, H1, H2};
 use oxarium_http_router_testkit::fakeagent::{FakeAgent, WakeReply};
 use oxarium_http_router_testkit::routes::{CertSpec, ServiceSpec, UpstreamSpec};
-use oxarium_http_router_testkit::upstream::{Reserved, Upstream, echo, full, handler};
+use oxarium_http_router_testkit::upstream::{ChannelBody, Reserved, Upstream, echo, full, handler};
+use tokio::sync::mpsc;
 
 use crate::harness::{APPS_DOMAIN, Stack, app_host, eventually};
 
@@ -304,4 +307,87 @@ async fn the_registry_is_served_under_the_consoles_host_only() {
         crate::harness::logs().contains(&format!("host {app}: path route to a platform service on a tenant host")),
         "the skipped entry is logged"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_registrys_places_are_shared_out() {
+    let stack = Stack::start(&[]).await;
+    // Its answers begin at once and end when the test lets go of them.
+    let answers: Arc<Mutex<Vec<mpsc::Sender<Bytes>>>> = Arc::default();
+    let registry = {
+        let answers = answers.clone();
+        Upstream::start(handler(move |_| {
+            let (end, body) = ChannelBody::new(1);
+            answers.lock().unwrap().push(end);
+            async move { Response::new(body.boxed()) }
+        }))
+        .await
+    };
+    let console = Upstream::start(echo("console")).await;
+    let host = "console.registry-share.example.test";
+    let cert = stack.sites.site(&[host]);
+    let routes = |wait_s: u64| {
+        let mut service =
+            ServiceSpec::platform("registry", "registry").upstream(UpstreamSpec::running("reg-1", registry.addr));
+        service.response_head_timeout_s = Some(wait_s);
+        service
+    };
+    stack
+        .update(|r| {
+            r.certificate(CertSpec::new("console", &[host], &cert));
+            r.service(
+                ServiceSpec::platform("console", "console").upstream(UpstreamSpec::running("cp-1", console.addr)),
+            );
+            r.service(routes(60));
+            r.host(host, "console", Some("console"));
+            r.path(host, "/v2", "registry");
+        })
+        .await;
+    let local = |last: u8| std::net::IpAddr::from([127, 0, 0, last]);
+    let blob = || client::request(Method::GET, host, "/v2/acme/web/blobs/x").body(client::no_body()).unwrap();
+    let wait = Duration::from_secs(20);
+    let taken = || stack.router.registry.used();
+
+    // One address has 32 at once.
+    let mut open = Vec::new();
+    for _ in 0..32 {
+        let mut conn = H1::tls_from(local(1), stack.https, host, &stack.tls()).await.unwrap();
+        let answer = conn.start(blob()).await.unwrap();
+        open.push((conn, answer));
+    }
+    // Its next one waits. Others are served meanwhile, and so is it by the console.
+    let mut next = H1::tls_from(local(1), stack.https, host, &stack.tls()).await.unwrap();
+    let (request, in_flight) = (blob(), stack.router.requests.used());
+    let next = tokio::spawn(async move { next.send(request).await.unwrap() });
+    eventually("the next one to come", wait, || async { stack.router.requests.used() > in_flight }).await;
+    let mut other = H1::tls_from(local(2), stack.https, host, &stack.tls()).await.unwrap();
+    let from_other = other.start(blob()).await.unwrap();
+    assert_eq!(from_other.status(), 200);
+    let mut same = H1::tls_from(local(1), stack.https, host, &stack.tls()).await.unwrap();
+    assert_eq!(same.get(host, "/v1/me").await.unwrap().json()["name"], "console");
+    assert_eq!((registry.requests(), taken()), (33, 33));
+    assert!(!next.is_finished());
+    // It comes when one of its own has ended.
+    drop(answers.lock().unwrap().remove(0));
+    eventually("its turn", wait, || async { answers.lock().unwrap().len() == 33 }).await;
+    answers.lock().unwrap().clear();
+    assert_eq!(next.await.unwrap().status, 200);
+    eventually("the places to be back", wait, || async { taken() == 0 }).await;
+
+    // The same over one HTTP/2 connection, and who waits too long is told so.
+    stack.update(|r| _ = r.service(routes(2))).await;
+    let conn = H2::tls_from(local(1), stack.https, host, &stack.tls()).await.unwrap();
+    let mut open = Vec::new();
+    for _ in 0..32 {
+        let request = H2::request(Method::GET, host, "/v2/acme/web/blobs/x").body(client::no_body()).unwrap();
+        open.push(conn.handle().send_request(request).await.unwrap());
+    }
+    assert_eq!((registry.requests(), taken()), (66, 32));
+    let mut late = H1::tls_from(local(1), stack.https, host, &stack.tls()).await.unwrap();
+    let refused = late.send(blob()).await.unwrap();
+    assert_eq!((refused.status, refused.header("x-oxarium-error")), (503, Some("too_many_requests")));
+    assert_eq!(refused.header("retry-after"), Some("2"));
+    answers.lock().unwrap().clear();
+    eventually("the places to be back", wait, || async { taken() == 0 }).await;
+    assert_eq!(registry.requests(), 66);
 }
