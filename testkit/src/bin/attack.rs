@@ -56,7 +56,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -199,8 +199,15 @@ fn args() -> Args {
     out
 }
 
+/// A port that nobody listens on, and below those that the kernel gives to outgoing connections: one of these could
+/// have it before the router does.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let first = u16::try_from(std::process::id() % 20_000).unwrap_or_default();
+    (0..20_000)
+        .map(|_| 12_000 + (first + NEXT.fetch_add(1, Ordering::Relaxed) % 20_000) % 20_000)
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port below 32000")
 }
 
 /// The app behind the router: `/` a small answer, `/wait` the same after 2 to 5 ms (an app that
