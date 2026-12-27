@@ -3,7 +3,7 @@
 #
 # - workflow_dispatch (any ref): builds and uploads the binary as a workflow artifact. Publishes nothing.
 # - tag v*: also pushes ghcr.io/<repo>:<version> and makes a GitHub release with the binary and
-#   SHA256SUMS, marked pre-release while the version is 0.x.
+#   SHA256SUMS. A version with a suffix (v0.1.0-rc.1) is a pre-release.
 #
 # The repo's Dockerfile is the build (cargo-chef, static musl, FROM scratch), so CI and a local
 # `docker build` make the same binary. amd64 only: the installer accepts x86_64.
@@ -57,7 +57,7 @@ jobs:
             version="0.0.0-edge.${GITHUB_SHA::7}"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [[ "$version" == 0.* ]]; then echo "prerelease=--prerelease" >> "$GITHUB_OUTPUT"; fi
+          if [[ "$version" == *-* ]]; then echo "prerelease=--prerelease" >> "$GITHUB_OUTPUT"; fi
 
       # The Dockerfile's last stage is `FROM scratch` holding /$BIN only.
       - name: Build (release, static musl) and export the binary
