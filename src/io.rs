@@ -1,7 +1,7 @@
 //! I/O wrappers: the idle timeout of client connections, byte counting
 //! for upgraded (WebSocket) streams and the TLS buffer that follows the memory's pressure.
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -117,8 +117,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleStream<S> {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let flushed = Pin::new(&mut this.inner).poll_flush(cx);
-        if let Some(unsent) = &this.unsent {
-            unsent.flushed(flushed.is_ready());
+        if this.unsent.as_ref().is_some_and(|unsent| unsent.flushed(flushed.is_ready())) {
+            // A request that was sent ahead may wait for this, and nothing else wakes its connection.
+            cx.waker().wake_by_ref();
         }
         flushed
     }
@@ -132,24 +133,22 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleStream<S> {
 #[derive(Default)]
 pub struct Unsent {
     waits: AtomicBool,
-    left: Notify,
 }
 
 impl Unsent {
-    /// Resolves when all of it has left. For the task that writes: nothing is written between its look and its wait.
+    /// Resolves when all of it has left. For what is a part of the connection's own task, which is woken then
+    /// ([`IdleStream`]).
     pub async fn left(&self) {
-        while self.waits.load(Ordering::Relaxed) {
-            self.left.notified().await;
-        }
+        poll_fn(|_| if self.waits.load(Ordering::Relaxed) { Poll::Pending } else { Poll::Ready(()) }).await;
     }
 
-    fn flushed(&self, all: bool) {
-        if self.waits.load(Ordering::Relaxed) == all {
+    /// `true`: something has waited, and now all of it has left.
+    fn flushed(&self, all: bool) -> bool {
+        let changed = self.waits.load(Ordering::Relaxed) == all;
+        if changed {
             self.waits.store(!all, Ordering::Relaxed);
-            if all {
-                self.left.notify_waiters();
-            }
         }
+        changed && all
     }
 }
 

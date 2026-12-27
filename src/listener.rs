@@ -419,24 +419,28 @@ mod tests {
             ("OXARIUM_ADVERTISE_ADDRESS", "203.0.113.5"),
         ];
         let router = Router::new(Config::from_env(&env).unwrap()).unwrap();
-        let info = ConnInfo::new("192.0.2.1:1".parse().unwrap(), Listener::Internal);
         let bodies =
             ["\r\n", "content-length: 4\r\n\r\nbody", "transfer-encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n"];
         for body in bodies {
             for (method, text) in [("POST", false), ("POST", true), ("HEAD", true)] {
                 for reads in [false, true] {
                     let case = format!("{method}, {body:?}, an answer with text: {text}, the body is read: {reads}");
-                    let served = &AtomicUsize::new(0);
-                    let answer = |request: Request<Incoming>| async move {
-                        served.fetch_add(1, Ordering::Relaxed);
-                        let path = HeaderValue::from_str(request.uri().path()).unwrap();
-                        if reads {
-                            request.into_body().collect().await.unwrap();
+                    let served = Arc::new(AtomicUsize::new(0));
+                    let count = served.clone();
+                    let answer = move |request: Request<Incoming>| {
+                        let count = count.clone();
+                        async move {
+                            count.fetch_add(1, Ordering::Relaxed);
+                            let path = HeaderValue::from_str(request.uri().path()).unwrap();
+                            if reads {
+                                request.into_body().collect().await.unwrap();
+                            }
+                            let mut answer =
+                                if text { pages::text(StatusCode::OK, "text") } else { pages::redirect("/") };
+                            answer.headers_mut().insert("path", path);
+                            answer.headers_mut().insert("long", HeaderValue::from_bytes(&[b'x'; ROOM]).unwrap());
+                            answer
                         }
-                        let mut answer = if text { pages::text(StatusCode::OK, "text") } else { pages::redirect("/") };
-                        answer.headers_mut().insert("path", path);
-                        answer.headers_mut().insert("long", HeaderValue::from_bytes(&[b'x'; ROOM]).unwrap());
-                        answer
                     };
                     let (mut client, server) = tokio::io::duplex(ROOM);
                     let requests = format!(
@@ -444,15 +448,22 @@ mod tests {
                          {method} /2 HTTP/1.1\r\nhost: a\r\nconnection: close\r\n{body}"
                     );
                     client.write_all(requests.as_bytes()).await.unwrap();
-                    let takes = async {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        assert_eq!(served.load(Ordering::Relaxed), 1, "nobody took the first answer yet: {case}");
-                        let mut answers = String::new();
-                        client.read_to_string(&mut answers).await.unwrap();
-                        answers
-                    };
                     let stream = IdleStream::new(server, Duration::from_secs(300));
-                    let (answers, ()) = tokio::join!(takes, serve_h1(&router, stream, &info, answer));
+                    let router = router.clone();
+                    // A task of its own, as with the listeners: only what wakes it brings it further.
+                    let connection = tokio::spawn(async move {
+                        let info = ConnInfo::new("192.0.2.1:1".parse().unwrap(), Listener::Internal);
+                        serve_h1(&router, stream, &info, answer).await;
+                    });
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    assert!(!connection.is_finished(), "{case}");
+                    assert_eq!(served.load(Ordering::Relaxed), 1, "nobody took the first answer yet: {case}");
+                    let mut answers = String::new();
+                    // Sooner than the idle time of a stream, which would end it too.
+                    let read = client.read_to_string(&mut answers);
+                    let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+                    assert!(matches!(read, Ok(Ok(_))), "{case}: {read:?}, {answers}");
+                    connection.await.unwrap();
                     let paths: Vec<&str> = answers.lines().filter_map(|line| line.strip_prefix("path: ")).collect();
                     assert_eq!(paths, ["/1", "/2"], "{case}: {answers}");
                 }
