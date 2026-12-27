@@ -7,8 +7,7 @@ requests by `Host` to app instances, wakes sleeping instances through the node a
 `<service>.internal` to the instances themselves. The node agent runs it; routes and certificates
 come from the control plane and live in memory only.
 
-**Status:** early development, version 0.1, with no release yet. APIs, configuration and the
-self-host layout may still change before 1.0.
+APIs, configuration and the self-host layout may still change before 1.0.
 
 Using Oxarium? Start at **[oxarium/oxarium](https://github.com/oxarium/oxarium)**: installation, documentation and issues.
 
