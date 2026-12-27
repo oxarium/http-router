@@ -1,6 +1,7 @@
 //! The failure mapping and the limits of `compute.md`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use http::Method;
@@ -214,46 +215,87 @@ async fn a_single_failing_replica_gives_502_after_one_retry() {
     assert_eq!(r.header("x-oxarium-error"), Some("upstream_failed"));
 }
 
+/// An instance with three connections from the router, idle since they gave their answers.
+struct Restarts {
+    host: String,
+    clients: [H1; 3],
+    restarted: Arc<AtomicBool>,
+    connections: Arc<AtomicUsize>,
+}
+
+impl Restarts {
+    async fn start(stack: &Stack) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (restarted, connections) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (state, count) = (restarted.clone(), connections.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { continue };
+                count.fetch_add(1, Ordering::SeqCst);
+                let state = state.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let old = !state.load(Ordering::SeqCst);
+                    let mut seen = Vec::new();
+                    while stream.read_buf(&mut seen).await.is_ok_and(|n| n > 0) {
+                        if old && state.load(Ordering::SeqCst) {
+                            return; // closed without an answer
+                        }
+                        let whole = |(head, body): (&str, &str)| head.starts_with("GET ") || body == "x=1";
+                        if !String::from_utf8_lossy(&seen).split_once("\r\n\r\n").is_some_and(whole) {
+                            continue;
+                        }
+                        seen.clear();
+                        // Long enough for three requests to be under way at the same time.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await;
+                    }
+                });
+            }
+        });
+        let host = stack.app("restarts", addr).await;
+        let (mut a, mut b, mut c) = (stack.h1(&host).await, stack.h1(&host).await, stack.h1(&host).await);
+        let (x, y, z) = tokio::join!(a.get(&host, "/"), b.get(&host, "/"), c.get(&host, "/"));
+        assert_eq!([x.unwrap().status, y.unwrap().status, z.unwrap().status], [200; 3]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(connections.load(Ordering::SeqCst), 3);
+        Self { host, clients: [a, b, c], restarted, connections }
+    }
+
+    /// Its old connections end with the next bytes that they get, and until then the router sees nothing of it.
+    fn restart(&self) {
+        self.restarted.store(true, Ordering::SeqCst);
+    }
+}
+
 /// An instance that restarts closes all its connections at once, one of them with a request on its
 /// way. The retry of a GET takes none of the others, which end as well: it opens a new connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_retry_of_a_get_takes_no_other_old_connection() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let stack = Stack::start(&[]).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let restarted = Arc::new(AtomicBool::new(false));
-    let state = restarted.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else { continue };
-            let state = state.clone();
-            tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let old = !state.load(Ordering::SeqCst);
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = stream.read(&mut buf).await {
-                    if n == 0 || old && state.load(Ordering::SeqCst) {
-                        return; // closed without an answer
-                    }
-                    // Long enough for three requests to be under way at the same time.
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await;
-                }
-            });
-        }
-    });
-    let host = stack.app("restarts", addr).await;
-    let (mut a, mut b, mut c) = (stack.h1(&host).await, stack.h1(&host).await, stack.h1(&host).await);
-    // Three connections to the instance, idle afterwards.
-    let (x, y, z) = tokio::join!(a.get(&host, "/"), b.get(&host, "/"), c.get(&host, "/"));
-    assert_eq!([x.unwrap().status, y.unwrap().status, z.unwrap().status], [200; 3]);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    restarted.store(true, Ordering::SeqCst);
-    let r = a.get(&host, "/").await.unwrap();
+    let mut app = Restarts::start(&stack).await;
+    app.restart();
+    let r = app.clients[0].get(&app.host, "/").await.unwrap();
     assert_eq!(r.status, 200, "{:?}", r.header("x-oxarium-error"));
+}
+
+/// An instance that was ended from outside, out of memory for example, has closed none of its connections. A form is sent
+/// only once, so it takes none that may be one of those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_form_takes_no_connection_of_an_instance_that_was_ended() {
+    let stack = Stack::start(&[]).await;
+    let mut app = Restarts::start(&stack).await;
+    app.restart();
+    // None is back in less than a second.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (host, [a, b, c]) = (&app.host, &mut app.clients);
+    let (x, y, z) = tokio::join!(post(a, host, "/1"), post(b, host, "/2"), post(c, host, "/3"));
+    assert_eq!([x.status, y.status, z.status], [200; 3], "{:?}", x.header("x-oxarium-error"));
+    // The connections that they opened are as good as new for the next ones.
+    let (x, y) = tokio::join!(post(a, host, "/4"), post(b, host, "/5"));
+    assert_eq!([x.status, y.status], [200; 2]);
+    assert_eq!(app.connections.load(Ordering::SeqCst), 6);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

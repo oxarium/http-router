@@ -6,6 +6,11 @@
 //! once lately: an idle one then takes the memory its last request had. A burst that comes back
 //! together is so not closed and opened again (each closing leaves a port in TIME_WAIT for a
 //! minute and an entry in the kernel's connection table).
+//!
+//! That a connection is open says little about the app behind it. Many apps close one after some
+//! idle seconds, perhaps in this very moment, and one that was ended from outside (it was out of
+//! memory, for example) has closed none of them: the router hears of it from the next request. A
+//! request that is sent only once therefore takes one only within [`SURE_FOR`].
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -261,6 +266,9 @@ impl Conn {
 const PEAK_WINDOW: Duration = Duration::from_secs(15);
 /// How many of the connections that came back last are asked whether they are ready.
 const ASKED: usize = 4;
+/// How long after its last answer a connection is as good as a new one. Apps keep an idle one for
+/// two seconds and more.
+const SURE_FOR: Duration = Duration::from_secs(1);
 /// How long a request waits at most for a connection that has not yet seen the end of its last
 /// answer.
 const READY_WAIT: Duration = Duration::from_millis(100);
@@ -367,8 +375,9 @@ impl Pool {
 
     /// An idle connection to `addr`: the newest that is ready among the last few, else the
     /// oldest if it is (its task has long seen the end of its last answer), else the newest.
+    /// For a request that is sent only `once`, one of those that came back within [`SURE_FOR`].
     /// Never walks the whole list: a busy app has hundreds, and every request comes here.
-    fn take(&self, addr: SocketAddr) -> Option<(SendRequest<Box<UpBody>>, Lease, Arc<AppEnd>)> {
+    fn take(&self, addr: SocketAddr, once: bool) -> Option<(SendRequest<Box<UpBody>>, Lease, Arc<AppEnd>)> {
         let home = self.addrs.read().unwrap_or_else(PoisonError::into_inner).get(&addr)?.clone();
         let now = Instant::now();
         let mut gone = 0;
@@ -378,13 +387,17 @@ impl Pool {
                 idle.pop_front();
                 gone += 1;
             }
+            // The oldest is the first.
+            let first = if once { idle.partition_point(|e| now.duration_since(e.since) >= SURE_FOR) } else { 0 };
             let (mut i, mut asked) = (idle.len(), 0);
             loop {
-                if i == 0 || asked == ASKED {
-                    break if idle.front().is_some_and(|e| e.sender.is_ready()) {
-                        idle.pop_front()
-                    } else {
+                if i == first || asked == ASKED {
+                    break if idle.get(first).is_some_and(|e| e.sender.is_ready()) {
+                        idle.remove(first)
+                    } else if idle.len() > first {
                         idle.pop_back()
+                    } else {
+                        None
                     };
                 }
                 i -= 1;
@@ -407,9 +420,10 @@ impl Pool {
         idle.sender.is_closed() || now.duration_since(idle.since) >= self.idle_timeout
     }
 
-    /// An idle connection to `addr` that is still open.
-    pub async fn checkout(&self, addr: SocketAddr) -> Option<Conn> {
-        while let Some((mut sender, lease, end)) = self.take(addr) {
+    /// An idle connection to `addr` that is still open, for a request that is sent only `once` or
+    /// may be sent again.
+    pub async fn checkout(&self, addr: SocketAddr, once: bool) -> Option<Conn> {
+        while let Some((mut sender, lease, end)) = self.take(addr, once) {
             // Not ready: its task has not yet noticed the end of the last answer; that takes
             // one scheduling round.
             let ready = match sender.is_ready() {
@@ -540,7 +554,7 @@ mod tests {
     const LONG: Duration = Duration::from_secs(60);
 
     async fn get(pool: &Pool, addr: SocketAddr) -> Conn {
-        match pool.checkout(addr).await {
+        match pool.checkout(addr, false).await {
             Some(conn) => conn,
             None => pool.connect(addr).await.unwrap(),
         }
@@ -685,10 +699,10 @@ mod tests {
             busy.put_back();
         }
         let started = Instant::now();
-        let conn = pool.checkout(addr).await.unwrap();
+        let conn = pool.checkout(addr, false).await.unwrap();
         assert!(conn.sender.is_ready() && started.elapsed() < READY_WAIT, "no wait for one that is busy");
         // Only busy ones are left: one is waited for, once, and the others stay.
-        assert!(pool.checkout(addr).await.is_none());
+        assert!(pool.checkout(addr, false).await.is_none());
         assert!((READY_WAIT..READY_WAIT * 5).contains(&started.elapsed()));
         assert_eq!((counts(&pool), opened.load(Relaxed)), ((1 + ASKED, 1, ASKED), 2 + ASKED));
         drop((conn, answers));
@@ -701,7 +715,7 @@ mod tests {
         one.put_back();
         two.put_back();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(pool.checkout(addr).await.is_none());
+        assert!(pool.checkout(addr, false).await.is_none());
         assert_eq!(counts(&pool), (0, 0, 0));
         // The address is forgotten with its last connection.
         assert_eq!(pool.reap(), 0);
@@ -711,5 +725,22 @@ mod tests {
         assert!(pool.addrs.read().unwrap().contains_key(&addr), "kept while one is in use");
         drop(conn);
         assert_eq!(counts(&pool), (0, 0, 0), "dropped: closed");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_is_sent_only_once_takes_none_that_has_been_idle_for_long() {
+        let ((addr, opened), pool) = (app().await, pool(100, LONG, LONG));
+        let used = [get(&pool, addr).await, get(&pool, addr).await];
+        used.into_iter().for_each(Conn::put_back);
+        let conn = pool.checkout(addr, true).await.unwrap();
+        tokio::time::sleep(SURE_FOR + Duration::from_millis(20)).await;
+        assert!(pool.checkout(addr, true).await.is_none());
+        assert_eq!(counts(&pool), (2, 1, 1), "it stays for one that may be sent again");
+        conn.put_back();
+        let conn = pool.checkout(addr, true).await.unwrap();
+        assert!(pool.checkout(addr, true).await.is_none());
+        let old = pool.checkout(addr, false).await.unwrap();
+        assert_eq!((counts(&pool), opened.load(Relaxed)), ((2, 2, 0), 2));
+        drop((conn, old));
     }
 }
