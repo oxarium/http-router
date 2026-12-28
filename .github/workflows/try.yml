@@ -1,0 +1,50 @@
+# A throwaway branch: what `ci` does without the attack, on one machine, and the commit before by itself.
+name: try
+
+on:
+  push:
+    branches: ["try/sandboxes-ports"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: try-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  try:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { fetch-depth: 4 }
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+          sudo sysctl -w net.ipv4.tcp_migrate_req=1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with: { cache-on-failure: true }
+      - name: Formatting and clippy
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --workspace --no-fail-fast
+      - name: Apps that vanish without a word
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --test integration -- --ignored --nocapture
+      - name: The commit before by itself
+        if: ${{ !cancelled() }}
+        run: |
+          git checkout -q HEAD~2
+          git log --oneline -1
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --test integration -- sandboxes
+          cargo test --locked --lib -- sandbox routes
