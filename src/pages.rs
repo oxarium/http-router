@@ -39,6 +39,8 @@ pub enum Reason {
     Overloaded,
     /// The upstream refused, reset or answered garbage.
     UpstreamFailed,
+    /// The port of a sandbox takes no connection.
+    NothingListens,
     /// The upstream did not send a response head in time.
     UpstreamTimeout,
 }
@@ -58,6 +60,7 @@ impl Reason {
             Self::TooManyRequests => "too_many_requests",
             Self::Overloaded => "overloaded",
             Self::UpstreamFailed => "upstream_failed",
+            Self::NothingListens => "nothing_listens",
             Self::UpstreamTimeout => "upstream_timeout",
         }
     }
@@ -73,7 +76,7 @@ impl Reason {
             Self::WakingTimeout | Self::NoUpstream | Self::Suspended | Self::TooManyRequests | Self::Overloaded => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
-            Self::UpstreamFailed => StatusCode::BAD_GATEWAY,
+            Self::UpstreamFailed | Self::NothingListens => StatusCode::BAD_GATEWAY,
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
         }
     }
@@ -97,6 +100,9 @@ impl Reason {
             Self::TooManyRequests => "The application is busy. Try again in a moment.",
             Self::Overloaded => "Too many requests at once. Try again in a moment.",
             Self::UpstreamFailed => "The application did not answer correctly.",
+            Self::NothingListens => {
+                "Nothing listens on this port of the sandbox. A program there has to listen on 0.0.0.0, not on 127.0.0.1."
+            }
             Self::UpstreamTimeout => "The application took too long to answer.",
         }
     }
@@ -138,6 +144,16 @@ pub fn redirect(location: &str) -> Response<RespBody> {
 pub fn moved(location: &str) -> Response<RespBody> {
     let mut response = redirect_with(StatusCode::TEMPORARY_REDIRECT, location);
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// `303 See Other` to an address without the key that has opened it, which `cookie` says from now on.
+pub fn let_in(location: &str, cookie: HeaderValue) -> Response<RespBody> {
+    let mut response = redirect_with(StatusCode::SEE_OTHER, location);
+    let headers = response.headers_mut();
+    headers.insert(header::SET_COOKIE, cookie);
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 

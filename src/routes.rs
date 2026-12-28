@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 
 use crate::analytics::{Collect, Exclusion, Salt};
 use crate::config::Cidr;
+use crate::sandbox::Port;
 use crate::stats::{ServiceRegistry, ServiceState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +69,7 @@ pub struct Limits {
     pub response_head_timeout: Option<Duration>,
 }
 
-/// A service the platform runs itself (`services[].platform`).
+/// What is no app of somebody's: a service the platform runs itself (`services[].platform`), or a sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
     /// The auth runtime behind the sign-in hosts (`auth.md`).
@@ -81,6 +82,8 @@ pub enum Platform {
     /// The data API of the projects' databases, under their API hosts at `/rest/v1`
     /// (`fleet-protocol.md`).
     Data,
+    /// A port of a sandbox (`sandboxes[]`, crate::sandbox). Nothing waits for it.
+    Sandbox,
 }
 
 pub struct Service {
@@ -156,6 +159,8 @@ pub struct Host {
     /// A name the server had before: the origin (`https://<host>[:<port>]`)
     /// of its new one, where whoever opens a page is sent.
     pub moved_to: Option<Box<str>>,
+    /// The name of a sandbox's port, which opens with a key only.
+    pub port: Option<Box<Port>>,
     certificate: Option<Arc<CertifiedKey>>,
 }
 
@@ -232,6 +237,12 @@ impl Snapshot {
         self.wildcard_names.get(parent).cloned()
     }
 
+    /// The apps domain, present or former, that `hostname` is or is under.
+    fn apps_domain_of(&self, hostname: &str) -> Option<Arc<str>> {
+        let is_under = |d: &str| hostname.strip_suffix(d).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+        self.apps_domains.iter().find(|d| is_under(d)).cloned()
+    }
+
     /// The environment an instance address belongs to.
     pub fn environment_of(&self, source: IpAddr) -> Option<&str> {
         self.sources.get(&source.to_canonical()).map(|e| &**e)
@@ -272,6 +283,9 @@ struct RawSnapshot {
     services: Vec<RawService>,
     #[serde(default)]
     environments: Vec<RawEnvironment>,
+    /// The names of sandboxes' ports.
+    #[serde(default)]
+    sandboxes: Vec<RawSandbox>,
     /// From iteration 7: the day's salt of visitor hashes.
     #[serde(default)]
     analytics: Option<RawSalt>,
@@ -367,6 +381,18 @@ struct RawService {
     analytics: Option<RawCollect>,
 }
 
+#[derive(Deserialize)]
+struct RawSandbox {
+    hostname: String,
+    #[serde(default)]
+    certificate_id: Option<String>,
+    address: String,
+    port: u16,
+    key_sha256: String,
+    #[serde(default)]
+    limits: RawLimits,
+}
+
 #[derive(Deserialize, Default)]
 struct RawLimits {
     #[serde(default)]
@@ -375,6 +401,16 @@ struct RawLimits {
     max_body_bytes: Option<u64>,
     #[serde(default)]
     response_head_timeout_s: Option<u64>,
+}
+
+impl From<RawLimits> for Limits {
+    fn from(raw: RawLimits) -> Self {
+        Self {
+            max_requests: raw.max_requests.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+            max_body_bytes: raw.max_body_bytes,
+            response_head_timeout: raw.response_head_timeout_s.filter(|s| *s > 0).map(Duration::from_secs),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -582,11 +618,6 @@ fn parse_service(
         Some(n) => Some(normalize_hostname(&n, false).ok_or_else(|| err("invalid internal_name"))?),
         None => None,
     };
-    let limits = Limits {
-        max_requests: raw.limits.max_requests.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
-        max_body_bytes: raw.limits.max_body_bytes,
-        response_head_timeout: raw.limits.response_head_timeout_s.filter(|s| *s > 0).map(Duration::from_secs),
-    };
     // Platform services never collect.
     let analytics = match raw.analytics {
         Some(c) if platform.is_none() => parse_collect(c, skipped, &printable(&raw.id)),
@@ -601,13 +632,45 @@ fn parse_service(
             environment_id: raw.environment_id.into(),
             name: raw.name.into(),
             status,
-            limits,
+            limits: raw.limits.into(),
             upstreams,
             analytics,
             state,
         },
         internal_name,
     ))
+}
+
+/// What requests to a port of a sandbox go to, and what lets them in. `hostname` is its name, which stands for nothing
+/// else ever.
+fn parse_sandbox(raw: RawSandbox, hostname: &str, registry: &ServiceRegistry) -> Result<(Service, Port), RouteError> {
+    let port = Port::parse(&raw.key_sha256).ok_or_else(|| err("key_sha256 must be base64 of 32 bytes"))?;
+    let ip: IpAddr = raw.address.parse().map_err(|_| err("address must be an IP address"))?;
+    if raw.port == 0 {
+        return Err(err("without a port"));
+    }
+    let upstream = Upstream {
+        instance_id: hostname.into(),
+        node_id: "".into(),
+        addr: SocketAddr::new(ip, raw.port),
+        state: UpstreamState::Running,
+        wake: None,
+    };
+    // Counted for its limits, and reported to nobody.
+    let state = registry.get(hostname);
+    state.set_platform(true);
+    let service = Service {
+        id: hostname.into(),
+        platform: Some(Platform::Sandbox),
+        environment_id: "".into(),
+        name: "".into(),
+        status: ServiceStatus::Active,
+        limits: raw.limits.into(),
+        upstreams: vec![upstream],
+        analytics: None,
+        state,
+    };
+    Ok((service, port))
 }
 
 /// Parses a snapshot body. `previous` lends its parsed certificates;
@@ -733,15 +796,54 @@ pub fn parse_snapshot(
         }
         // Longest first: the first match is the longest one.
         paths.sort_by_key(|p| std::cmp::Reverse(p.prefix.len()));
-        let is_under = |d: &str| hostname.strip_suffix(d).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
-        let apps_domain = snapshot.apps_domains.iter().find(|d| is_under(d)).cloned();
+        let apps_domain = snapshot.apps_domain_of(&hostname);
         if hostname.parse::<Ipv4Addr>().is_ok() {
             snapshot.address_host = Some(hostname.as_str().into());
         }
         snapshot.hosts.insert(
             hostname.into(),
-            Host { service, paths: paths.into_boxed_slice(), apps_domain, redirect_to, moved_to, certificate },
+            Host {
+                service,
+                paths: paths.into_boxed_slice(),
+                apps_domain,
+                redirect_to,
+                moved_to,
+                port: None,
+                certificate,
+            },
         );
+    }
+
+    for mut s in raw.sandboxes {
+        let Some(hostname) = normalize_hostname(&s.hostname, false) else {
+            skipped.push(format!("sandbox {}: invalid hostname", printable(&s.hostname)));
+            continue;
+        };
+        if snapshot.hosts.contains_key(hostname.as_str()) {
+            skipped.push(format!("sandbox {hostname}: the name of a host"));
+            continue;
+        }
+        let certificate = s.certificate_id.take();
+        let certificate = certificate.and_then(|id| Some(snapshot.certificates.get(id.as_str())?.key.clone()));
+        let (service, port) = match parse_sandbox(s, &hostname, registry) {
+            Ok((service, port)) => (Arc::new(service), Box::new(port)),
+            Err(e) => {
+                skipped.push(format!("sandbox {hostname}: {e}"));
+                continue;
+            }
+        };
+        // Its count goes on from snapshot to snapshot, as that of every service in this list.
+        snapshot.services.insert(service.id.clone(), service.clone());
+        let host = Host {
+            service: Some(service),
+            paths: Box::default(),
+            apps_domain: snapshot.apps_domain_of(&hostname),
+            redirect_to: None,
+            moved_to: None,
+            port: Some(port),
+            certificate,
+        };
+        snapshot.hosts.insert(hostname.into(), host);
     }
 
     for env in raw.environments {
@@ -1134,6 +1236,47 @@ mod tests {
         // control plane never sends one; the rule is about who may name a platform service).
         assert_eq!(on("console.example.com", "/docs/x"), Some("web".into()));
         assert_eq!(skipped.0.len(), 3, "{skipped:?}");
+    }
+
+    #[test]
+    fn ports_of_sandboxes_are_hosts_that_open_with_a_key() {
+        let port = |name: &str, change: serde_json::Value| {
+            let mut port = serde_json::json!({
+                "hostname": format!("{name}.apps.example.com"), "certificate_id": null, "address": "10.90.28.122",
+                "port": 5173, "key_sha256": "u2Iu6quo1D5MfLsbt2T2SMsJWpi0qkh5iP8iiIJb8+o=", "as_localhost": false,
+                "limits": { "max_requests": 64, "max_body_bytes": 104_857_600, "response_head_timeout_s": 60 }
+            });
+            let change = change.as_object().unwrap().clone();
+            port.as_object_mut().unwrap().extend(change);
+            port
+        };
+        let (s, skipped) = parse(serde_json::json!({
+            "generation": 1,
+            "apps_domain": "apps.example.com",
+            "services": [ { "id": "web", "environment_id": "e", "status": "active", "port": 80 } ],
+            "hosts": [ { "hostname": "sbx-taken.apps.example.com", "service_id": "web" } ],
+            "sandboxes": [
+                port("sbx-good", serde_json::json!({})),
+                port("sbx-taken", serde_json::json!({})),
+                port("sbx-hash", serde_json::json!({ "key_sha256": "c2hvcnQ=" })),
+                port("sbx-address", serde_json::json!({ "address": "localhost" })),
+                port("sbx-port", serde_json::json!({ "port": 0 })),
+                port("sbx bad", serde_json::json!({}))
+            ]
+        }));
+        let host = &s.hosts["sbx-good.apps.example.com"];
+        assert!(host.port.is_some() && host.apps_domain.as_deref() == Some("apps.example.com"));
+        let service = host.route("/any").0.unwrap();
+        assert_eq!((service.platform, service.status), (Some(Platform::Sandbox), ServiceStatus::Active));
+        assert_eq!(service.upstreams[0].addr, "10.90.28.122:5173".parse().unwrap());
+        assert_eq!((service.limits.max_requests, service.limits.max_body_bytes), (Some(64), Some(104_857_600)));
+        assert_eq!(service.limits.response_head_timeout, Some(Duration::from_secs(60)));
+        assert!(service.state.is_platform());
+        assert!(Arc::ptr_eq(service, &s.services["sbx-good.apps.example.com"]));
+        // A name that an app has is the app's, and an entry that cannot be read leads nowhere.
+        let taken = &s.hosts["sbx-taken.apps.example.com"];
+        assert!(taken.port.is_none() && &*taken.route("/").0.unwrap().id == "web");
+        assert_eq!((s.hosts.len(), s.services.len(), skipped.0.len()), (2, 2, 5), "{skipped:?}");
     }
 
     #[test]

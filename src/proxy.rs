@@ -30,6 +30,7 @@ use crate::pool::Conn;
 use crate::relay;
 use crate::router::Router;
 use crate::routes::{Platform, RouteStore, Service, ServiceStatus, Upstream, UpstreamState};
+use crate::sandbox::{self, Visit};
 use crate::stats::ServiceState;
 use crate::wake::WakeOutcome;
 
@@ -197,7 +198,7 @@ fn overloaded(router: &Router, parts: &http::request::Parts, line: Option<Slot>,
 async fn serve(
     router: &Arc<Router>,
     conn: &ConnInfo,
-    parts: http::request::Parts,
+    mut parts: http::request::Parts,
     body: Incoming,
     mut place: Place,
 ) -> Response<RespBody> {
@@ -237,6 +238,15 @@ async fn serve(
                 && headers::opens_page(&parts)
             {
                 return pages::moved(&format!("{origin}{}", path_and_query(&parts.uri)));
+            }
+            if let Some(port) = &route.port {
+                match port.visit(&parts, &host.name) {
+                    Visit::Stranger => return refuse(Reason::UnknownHost),
+                    Visit::First { path, cookie } => {
+                        return pages::let_in(&https_address(&host.name, config.public_https_port, &path), cookie);
+                    }
+                    Visit::Guest => sandbox::take_key(&mut parts.headers),
+                }
             }
             // A path route serves its own (mounted) service: waking, holds,
             // limits and reports are that service's.
@@ -424,7 +434,10 @@ fn host_for_log(host: &RequestHost) -> &str {
 
 /// `https://<host>[:port]<path and query>`.
 pub fn https_location(host: &str, port: u16, uri: &Uri) -> String {
-    let path = path_and_query(uri);
+    https_address(host, port, path_and_query(uri))
+}
+
+fn https_address(host: &str, port: u16, path: &str) -> String {
     if port == 443 { format!("https://{host}{path}") } else { format!("https://{host}:{port}{path}") }
 }
 
@@ -706,6 +719,7 @@ async fn forward(
     client: &ConnInfo,
 ) -> Response<RespBody> {
     let config = &router.config;
+    let of_sandbox = service.platform == Some(Platform::Sandbox);
     let has_body = !body.is_end_stream();
     // An upload has the place too: the app may answer before it is over.
     let mut upload = if has_body { request.shared() } else { None };
@@ -850,6 +864,10 @@ async fn forward(
                 }
                 continue;
             }
+            Choice::None if of_sandbox => {
+                let nothing_listens = !attempts.refused.is_empty() && attempts.nothing_sent();
+                return refuse(if nothing_listens { Reason::NothingListens } else { Reason::UpstreamFailed });
+            }
             Choice::None => {
                 // Every upstream refused the connection: the service is
                 // restarting. Wait for it (or for new routes), then try again.
@@ -993,6 +1011,9 @@ async fn forward(
                 // Never the cookie itself: names and values are the app's.
                 tracing::debug!(service = %service.id, dropped, "dropped Set-Cookie for the apps domain");
             }
+        }
+        if of_sandbox {
+            sandbox::keep_cookie(&mut response_headers);
         }
         track.add_bytes_out(headers::head_len(15, &response_headers));
 

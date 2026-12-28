@@ -173,6 +173,35 @@ impl CertSpec {
     }
 }
 
+/// A port of a sandbox at a name of its own (`sandboxes[]`).
+#[derive(Clone, Debug)]
+pub struct SandboxSpec {
+    pub hostname: String,
+    pub addr: SocketAddr,
+    /// What opens it; the routes have its SHA-256.
+    pub key: String,
+    pub max_requests: Option<u64>,
+    pub max_body_bytes: Option<u64>,
+}
+
+impl SandboxSpec {
+    pub fn new(hostname: &str, addr: SocketAddr, key: &str) -> Self {
+        Self { hostname: hostname.into(), addr, key: key.into(), max_requests: None, max_body_bytes: None }
+    }
+
+    fn to_json(&self) -> Value {
+        let sha256 = ring::digest::digest(&ring::digest::SHA256, self.key.as_bytes());
+        json!({
+            "hostname": self.hostname,
+            "certificate_id": null,
+            "address": self.addr.ip().to_string(),
+            "port": self.addr.port(),
+            "key_sha256": data_encoding::BASE64.encode(sha256.as_ref()),
+            "limits": { "max_requests": self.max_requests, "max_body_bytes": self.max_body_bytes },
+        })
+    }
+}
+
 /// Everything a snapshot carries except its generation.
 #[derive(Clone, Default)]
 pub struct RoutesSpec {
@@ -188,6 +217,8 @@ pub struct RoutesSpec {
     pub analytics: Option<(String, String)>,
     /// `control_plane.key` (base64 of 32 bytes); omitted when `None`.
     pub control_plane_key: Option<String>,
+    /// Omitted when empty, as from a control plane that predates it.
+    pub sandboxes: Vec<SandboxSpec>,
 }
 
 impl RoutesSpec {
@@ -230,6 +261,13 @@ impl RoutesSpec {
         self
     }
 
+    /// Adds or replaces a port of a sandbox.
+    pub fn sandbox(&mut self, sandbox: SandboxSpec) -> &mut Self {
+        self.sandboxes.retain(|s| s.hostname != sandbox.hostname);
+        self.sandboxes.push(sandbox);
+        self
+    }
+
     pub fn environment(&mut self, id: &str, sources: &[&str]) -> &mut Self {
         self.environments.retain(|(e, _)| e != id);
         self.environments.push((id.into(), sources.iter().map(|s| (*s).to_owned()).collect()));
@@ -243,6 +281,9 @@ impl RoutesSpec {
         }
         if let Some((day, salt)) = &self.analytics {
             v["analytics"] = json!({ "day": day, "salt": salt });
+        }
+        if !self.sandboxes.is_empty() {
+            v["sandboxes"] = self.sandboxes.iter().map(SandboxSpec::to_json).collect();
         }
         v
     }

@@ -18,7 +18,7 @@ pub const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 pub const X_OXARIUM_SOURCE: HeaderName = HeaderName::from_static("x-oxarium-source");
 pub const CF_CONNECTING_IP: HeaderName = HeaderName::from_static("cf-connecting-ip");
 const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
-const SEC_FETCH_MODE: HeaderName = HeaderName::from_static("sec-fetch-mode");
+pub const SEC_FETCH_MODE: HeaderName = HeaderName::from_static("sec-fetch-mode");
 const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
 
@@ -294,12 +294,16 @@ fn covers_apps_domain(domain: &[u8], apps_domain: &[u8]) -> bool {
 
 /// Drops every `Set-Cookie` whose `Domain` is `apps_domain` itself or one of
 /// its parent domains (case-insensitive, leading dot ignored): such a cookie
-/// would reach every app of every owner. Returns how many were dropped. No
-/// allocation unless one is dropped.
+/// would reach every app of every owner. Returns how many were dropped.
 pub fn drop_apps_domain_cookies(headers: &mut HeaderMap, apps_domain: &str) -> u64 {
-    let for_apps =
-        |v: &HeaderValue| cookie_domain(v.as_bytes()).is_some_and(|d| covers_apps_domain(d, apps_domain.as_bytes()));
-    if !headers.get_all(header::SET_COOKIE).iter().any(for_apps) {
+    drop_set_cookies(headers, |v| {
+        cookie_domain(v.as_bytes()).is_some_and(|d| covers_apps_domain(d, apps_domain.as_bytes()))
+    })
+}
+
+/// Drops every `Set-Cookie` that is `unwanted`, and says how many were. No allocation unless one is.
+pub fn drop_set_cookies(headers: &mut HeaderMap, unwanted: impl Fn(&HeaderValue) -> bool) -> u64 {
+    if !headers.get_all(header::SET_COOKIE).iter().any(&unwanted) {
         return 0;
     }
     let mut dropped = 0;
@@ -308,7 +312,7 @@ pub fn drop_apps_domain_cookies(headers: &mut HeaderMap, apps_domain: &str) -> u
             .remove_entry_mult()
             .1
             .filter(|v| {
-                let drop = for_apps(v);
+                let drop = unwanted(v);
                 dropped += u64::from(drop);
                 !drop
             })
