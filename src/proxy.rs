@@ -221,7 +221,7 @@ async fn serve(
     };
     let peer = conn.peer.ip().to_canonical();
     let snapshot = router.routes.snapshot();
-    let (service, proto, trusted, prefix, cookie_domain) = match &conn.listener {
+    let (service, proto, trusted, prefix, cookie_domain, local) = match &conn.listener {
         Listener::Https { sni } => {
             if host.name != **sni {
                 return refuse(Reason::Misdirected);
@@ -266,7 +266,8 @@ async fn serve(
                 return answer.unwrap_or_else(|| refuse(Reason::Overloaded));
             }
             let prefix = path_route.map(|p| p.header.clone());
-            (service.clone(), "https", trusted, prefix, route.apps_domain.clone())
+            let local = route.port.as_ref().and_then(|port| port.local);
+            (service.clone(), "https", trusted, prefix, route.apps_domain.clone(), local)
         }
         Listener::Internal => {
             // An instance is known by its address; the control plane, which is
@@ -281,7 +282,7 @@ async fn serve(
             let Some(service) = snapshot.internal_service(environment, &host.name) else {
                 return refuse(Reason::UnknownHost);
             };
-            (service.clone(), "http", false, None, None)
+            (service.clone(), "http", false, None, None, None)
         }
     };
     drop(snapshot);
@@ -314,7 +315,7 @@ async fn serve(
         }
     }
     let forwarding =
-        Forwarding { peer, trusted, proto, host: &host.raw, request_id: &request_id, prefix: prefix.as_ref() };
+        Forwarding { peer, trusted, proto, host: &host.raw, request_id: &request_id, prefix: prefix.as_ref(), local };
     // What the log line needs, only if there is one: all threads write to the count of a service.
     let logged = tracing::enabled!(tracing::Level::DEBUG).then(|| (service.clone(), parts.method.clone()));
     let response =
@@ -1014,6 +1015,9 @@ async fn forward(
         }
         if of_sandbox {
             sandbox::keep_cookie(&mut response_headers);
+        }
+        if let Some(port) = forwarding.local {
+            sandbox::lead_back(&mut response_headers, forwarding.host, port);
         }
         track.add_bytes_out(headers::head_len(15, &response_headers));
 

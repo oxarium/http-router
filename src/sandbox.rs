@@ -8,7 +8,7 @@ use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, request};
 
 use crate::analytics::{base64_decode, same_origin};
-use crate::headers::{SEC_FETCH_MODE, drop_set_cookies};
+use crate::headers::{SEC_FETCH_MODE, X_FORWARDED_HOST, X_FORWARDED_PROTO, drop_set_cookies};
 
 /// A program says the key here.
 pub const X_OXARIUM_SANDBOX_KEY: HeaderName = HeaderName::from_static("x-oxarium-sandbox-key");
@@ -22,6 +22,8 @@ const KEY_LEN: RangeInclusive<usize> = 32..=128;
 /// What opens a port's address: the SHA-256 of its key is all that the router knows.
 pub struct Port {
     key_sha256: [u8; 32],
+    /// The port, when the program there is asked as `localhost`: some development servers answer for no other name.
+    pub local: Option<u16>,
 }
 
 /// Who comes with a request.
@@ -40,9 +42,9 @@ pub enum Visit {
 
 impl Port {
     /// `key_sha256` is standard base64 of 32 bytes.
-    pub fn parse(key_sha256: &str) -> Option<Self> {
+    pub fn parse(key_sha256: &str, local: Option<u16>) -> Option<Self> {
         let mut bytes = [0u8; 32];
-        (base64_decode(key_sha256.as_bytes(), &mut bytes)? == 32).then_some(Self { key_sha256: bytes })
+        (base64_decode(key_sha256.as_bytes(), &mut bytes)? == 32).then_some(Self { key_sha256: bytes, local })
     }
 
     /// How long the comparison takes tells something of the hash at most, and nobody finds a key by that.
@@ -132,6 +134,49 @@ pub fn keep_cookie(headers: &mut HeaderMap) {
     });
 }
 
+/// What a program is asked for that listens at `port` of the machine of whoever writes it.
+fn local_name(port: u16) -> String {
+    if port == 80 { "localhost".to_owned() } else { format!("localhost:{port}") }
+}
+
+/// Makes a request for `host` one for `localhost`. Nothing says the real name any more: Rails looks at
+/// `X-Forwarded-Host` too for the names it answers for, and Next.js compares it with `Origin`.
+pub fn ask_as_localhost(headers: &mut HeaderMap, host: &HeaderValue, port: u16) {
+    let local = local_name(port);
+    headers.remove(X_FORWARDED_HOST);
+    headers.remove(X_FORWARDED_PROTO);
+    if let Ok(host) = host.to_str() {
+        let (real, local) = (format!("https://{host}"), format!("http://{local}"));
+        rename(headers, &header::ORIGIN, &real, &local);
+        rename(headers, &header::REFERER, &real, &local);
+    }
+    if let Ok(local) = HeaderValue::from_str(&local) {
+        headers.insert(header::HOST, local);
+    }
+}
+
+/// Where the answer of a program that was asked as `localhost` leads there, it leads to `host`.
+pub fn lead_back(headers: &mut HeaderMap, host: &HeaderValue, port: u16) {
+    let Ok(host) = host.to_str() else { return };
+    let (real, local) = (format!("https://{host}"), local_name(port));
+    for scheme in ["http", "https"] {
+        rename(headers, &header::LOCATION, &format!("{scheme}://{local}"), &real);
+    }
+}
+
+/// Puts the origin `to` in the place of `from` in a field whose value is a URL of that one.
+fn rename(headers: &mut HeaderMap, field: &HeaderName, from: &str, to: &str) {
+    let Some(url) = headers.get_mut(field) else { return };
+    let renamed = url.to_str().ok().and_then(|url| {
+        let (origin, rest) = url.split_at_checked(from.len())?;
+        let whole = rest.is_empty() || rest.starts_with(['/', '?', '#']);
+        (whole && origin.eq_ignore_ascii_case(from)).then(|| HeaderValue::from_str(&format!("{to}{rest}")).ok())?
+    });
+    if let Some(renamed) = renamed {
+        *url = renamed;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,7 +188,7 @@ mod tests {
     const SHA256: &str = "u2Iu6quo1D5MfLsbt2T2SMsJWpi0qkh5iP8iiIJb8+o=";
 
     fn port() -> Port {
-        Port::parse(SHA256).unwrap()
+        Port::parse(SHA256, None).unwrap()
     }
 
     fn asks(method: Method, path: &str, headers: &[(&str, &str)]) -> request::Parts {
@@ -291,9 +336,42 @@ mod tests {
     }
 
     #[test]
+    fn only_urls_of_the_address_get_another_name() {
+        let renamed = |url: &str| {
+            let mut headers = HeaderMap::from_iter([(header::LOCATION, HeaderValue::from_str(url).unwrap())]);
+            lead_back(&mut headers, &HeaderValue::from_static("x.example.com:8443"), 5173);
+            headers[header::LOCATION].to_str().unwrap().to_owned()
+        };
+        for (url, there) in [
+            ("http://localhost:5173", ""),
+            ("http://localhost:5173/", "/"),
+            ("https://localhost:5173/a?b=http://localhost:5173/", "/a?b=http://localhost:5173/"),
+            ("HTTP://LocalHost:5173?a", "?a"),
+            ("http://localhost:5173#a", "#a"),
+        ] {
+            assert_eq!(renamed(url), format!("https://x.example.com:8443{there}"), "{url}");
+        }
+        for url in [
+            "/a",
+            "a",
+            "http://localhost/",
+            "http://localhost:51730/",
+            "http://localhost:5173.example.com/",
+            "http://localhost:5173@example.com/",
+            "http://127.0.0.1:5173/",
+            "//localhost:5173/",
+            "http://localhost:517",
+        ] {
+            assert_eq!(renamed(url), url);
+        }
+        // Without its port as browsers leave it out.
+        assert_eq!((local_name(80), local_name(8080)), ("localhost".to_owned(), "localhost:8080".to_owned()));
+    }
+
+    #[test]
     fn a_hash_is_32_bytes() {
         for wrong in ["", "x", "c2hvcnQ=", KEY, &SHA256[..40], &format!("{SHA256}AAAA")] {
-            assert!(Port::parse(wrong).is_none(), "{wrong}");
+            assert!(Port::parse(wrong, None).is_none(), "{wrong}");
         }
     }
 }

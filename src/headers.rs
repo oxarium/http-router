@@ -179,6 +179,8 @@ pub struct Forwarding<'a> {
     pub request_id: &'a HeaderValue,
     /// The matched path route's prefix (`X-Forwarded-Prefix`).
     pub prefix: Option<&'a HeaderValue>,
+    /// The program is asked as `localhost` at this port (crate::sandbox).
+    pub local: Option<u16>,
 }
 
 /// The headers sent to the upstream for a request with headers `src`.
@@ -247,6 +249,9 @@ pub fn upstream_headers(src: &HeaderMap, fwd: &Forwarding<'_>, websocket: bool) 
     if websocket {
         out.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         out.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    }
+    if let Some(port) = fwd.local {
+        crate::sandbox::ask_as_localhost(&mut out, fwd.host, port);
     }
     out
 }
@@ -407,7 +412,15 @@ mod tests {
     }
 
     fn fwd<'a>(peer: &str, trusted: bool, host: &'a HeaderValue, id: &'a HeaderValue) -> Forwarding<'a> {
-        Forwarding { peer: peer.parse().unwrap(), trusted, proto: "https", host, request_id: id, prefix: None }
+        Forwarding {
+            peer: peer.parse().unwrap(),
+            trusted,
+            proto: "https",
+            host,
+            request_id: id,
+            prefix: None,
+            local: None,
+        }
     }
 
     #[test]

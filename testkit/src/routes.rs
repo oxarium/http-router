@@ -180,13 +180,21 @@ pub struct SandboxSpec {
     pub addr: SocketAddr,
     /// What opens it; the routes have its SHA-256.
     pub key: String,
+    pub as_localhost: bool,
     pub max_requests: Option<u64>,
     pub max_body_bytes: Option<u64>,
 }
 
 impl SandboxSpec {
     pub fn new(hostname: &str, addr: SocketAddr, key: &str) -> Self {
-        Self { hostname: hostname.into(), addr, key: key.into(), max_requests: None, max_body_bytes: None }
+        Self {
+            hostname: hostname.into(),
+            addr,
+            key: key.into(),
+            as_localhost: false,
+            max_requests: None,
+            max_body_bytes: None,
+        }
     }
 
     fn to_json(&self) -> Value {
@@ -197,6 +205,7 @@ impl SandboxSpec {
             "address": self.addr.ip().to_string(),
             "port": self.addr.port(),
             "key_sha256": data_encoding::BASE64.encode(sha256.as_ref()),
+            "as_localhost": self.as_localhost,
             "limits": { "max_requests": self.max_requests, "max_body_bytes": self.max_body_bytes },
         })
     }

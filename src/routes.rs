@@ -390,6 +390,8 @@ struct RawSandbox {
     port: u16,
     key_sha256: String,
     #[serde(default)]
+    as_localhost: bool,
+    #[serde(default)]
     limits: RawLimits,
 }
 
@@ -644,7 +646,8 @@ fn parse_service(
 /// What requests to a port of a sandbox go to, and what lets them in. `hostname` is its name, which stands for nothing
 /// else ever.
 fn parse_sandbox(raw: RawSandbox, hostname: &str, registry: &ServiceRegistry) -> Result<(Service, Port), RouteError> {
-    let port = Port::parse(&raw.key_sha256).ok_or_else(|| err("key_sha256 must be base64 of 32 bytes"))?;
+    let port = Port::parse(&raw.key_sha256, raw.as_localhost.then_some(raw.port))
+        .ok_or_else(|| err("key_sha256 must be base64 of 32 bytes"))?;
     let ip: IpAddr = raw.address.parse().map_err(|_| err("address must be an IP address"))?;
     if raw.port == 0 {
         return Err(err("without a port"));
@@ -1257,6 +1260,7 @@ mod tests {
             "hosts": [ { "hostname": "sbx-taken.apps.example.com", "service_id": "web" } ],
             "sandboxes": [
                 port("sbx-good", serde_json::json!({})),
+                port("sbx-local", serde_json::json!({ "as_localhost": true })),
                 port("sbx-taken", serde_json::json!({})),
                 port("sbx-hash", serde_json::json!({ "key_sha256": "c2hvcnQ=" })),
                 port("sbx-address", serde_json::json!({ "address": "localhost" })),
@@ -1265,7 +1269,9 @@ mod tests {
             ]
         }));
         let host = &s.hosts["sbx-good.apps.example.com"];
-        assert!(host.port.is_some() && host.apps_domain.as_deref() == Some("apps.example.com"));
+        let local = |name: &str| s.hosts[name].port.as_ref().unwrap().local;
+        assert_eq!((local("sbx-good.apps.example.com"), local("sbx-local.apps.example.com")), (None, Some(5173)));
+        assert_eq!(host.apps_domain.as_deref(), Some("apps.example.com"));
         let service = host.route("/any").0.unwrap();
         assert_eq!((service.platform, service.status), (Some(Platform::Sandbox), ServiceStatus::Active));
         assert_eq!(service.upstreams[0].addr, "10.90.28.122:5173".parse().unwrap());
@@ -1276,7 +1282,7 @@ mod tests {
         // A name that an app has is the app's, and an entry that cannot be read leads nowhere.
         let taken = &s.hosts["sbx-taken.apps.example.com"];
         assert!(taken.port.is_none() && &*taken.route("/").0.unwrap().id == "web");
-        assert_eq!((s.hosts.len(), s.services.len(), skipped.0.len()), (2, 2, 5), "{skipped:?}");
+        assert_eq!((s.hosts.len(), s.services.len(), skipped.0.len()), (3, 3, 5), "{skipped:?}");
     }
 
     #[test]

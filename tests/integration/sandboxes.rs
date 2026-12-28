@@ -131,6 +131,58 @@ async fn the_page_of_another_sandbox_cannot_use_the_cookie() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_can_be_asked_as_localhost() {
+    let stack = Stack::start(&[]).await;
+    let describes = echo("sandbox");
+    let app = Upstream::start(handler(move |request| {
+        let describes = describes.clone();
+        async move {
+            // `/go?<url>` leads there.
+            match request.uri().query().map(str::to_owned) {
+                Some(url) => Response::builder().status(302).header("location", url).body(upstream::empty()).unwrap(),
+                None => describes(request).await,
+            }
+        }
+    }))
+    .await;
+    let host = opened(&stack, app.addr).await;
+    let (real, local) = (format!("https://{host}"), format!("localhost:{}", app.addr.port()));
+    let page = format!("{real}/page?a=1");
+    let from_its_page = [SAYS_KEY[0], ("origin", &*real), ("referer", &*page)];
+    let asked = async |fields: &[(&str, &str)]| {
+        let seen = asks(&stack, Method::POST, &host, "/", fields).await.json();
+        let field = |name: &str| seen["headers"][name][0].as_str().map(str::to_owned);
+        ["host", "origin", "referer", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-for"].map(field)
+    };
+    let said = |fields: [Option<&str>; 6]| fields.map(|f| f.map(str::to_owned));
+    let usual = [Some(&*host), Some(&*real), Some(&*page), Some(&*host), Some("https"), Some("127.0.0.1")];
+    assert_eq!(asked(&from_its_page).await, said(usual));
+
+    let mut port = SandboxSpec::new(&host, app.addr, KEY);
+    port.as_localhost = true;
+    stack
+        .update(|r| {
+            r.sandbox(port);
+        })
+        .await;
+    let (origin, page) = (format!("http://{local}"), format!("http://{local}/page?a=1"));
+    let as_local = [Some(&*local), Some(&*origin), Some(&*page), None, None, Some("127.0.0.1")];
+    assert_eq!(asked(&from_its_page).await, said(as_local));
+    // Who asks from elsewhere is not hidden from it.
+    let elsewhere = [SAYS_KEY[0], ("origin", "https://shop.example.com")];
+    assert_eq!(asked(&elsewhere).await[1].as_deref(), Some("https://shop.example.com"));
+
+    for (to, leads) in [
+        (format!("http://{local}/login?next=/"), format!("{real}/login?next=/")),
+        ("/login".to_owned(), "/login".to_owned()),
+        ("http://localhost:1/".to_owned(), "http://localhost:1/".to_owned()),
+    ] {
+        let r = asks(&stack, Method::GET, &host, &format!("/go?{to}"), &SAYS_KEY).await;
+        assert_eq!((r.status, r.header("location")), (302, Some(&*leads)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_program_there_cannot_take_the_cookie_away() {
     let stack = Stack::start(&[]).await;
     let app = Upstream::start(handler(|_| async {
