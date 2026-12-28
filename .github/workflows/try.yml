@@ -1,0 +1,20 @@
+# One machine: the tests that take an app off the network, against the router of this branch.
+name: try
+on:
+  push:
+    branches: ["try/quiet-ends-before"]
+permissions:
+  contents: read
+jobs:
+  unplugged:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust
+        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: test
+      - name: Apps that vanish without a word
+        run: cargo test --locked --test integration -- --ignored --nocapture
