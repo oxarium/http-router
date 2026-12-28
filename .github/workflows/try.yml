@@ -1,0 +1,44 @@
+# A throwaway branch: the tests of one repair, without it and with it.
+name: try
+
+on:
+  push:
+    branches: ["try/refused-retry"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: try-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  try:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { fetch-depth: 4 }
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with: { cache-on-failure: true }
+      - name: Without the repair
+        continue-on-error: true
+        run: |
+          git checkout -q HEAD~2
+          git log --oneline -1
+          cargo test --locked --test integration -- --nocapture a_retry_that_is_refused
+      - name: With it
+        run: |
+          git checkout -q "$GITHUB_SHA"
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --test integration -- --nocapture a_retry_that_is_refused
+          cargo test --locked --no-fail-fast
