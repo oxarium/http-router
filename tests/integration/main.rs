@@ -4,7 +4,8 @@
 //! identity directory per router.
 //!
 //! `cargo test --test integration [-- <name filter>]`. Set
-//! `OXARIUM_TEST_LOG=1` to see the routers' logs.
+//! `OXARIUM_TEST_LOG=1` to see the routers' logs. Those of `unplugged` change
+//! this machine's firewall with `sudo` and run only with `-- --ignored`.
 
 // Test code: panicking is how a test reports.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
@@ -22,4 +23,5 @@ mod security;
 mod stopping;
 mod streaming;
 mod tls;
+mod unplugged;
 mod wake;

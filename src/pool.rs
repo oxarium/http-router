@@ -9,9 +9,10 @@
 //!
 //! That a connection is open says little about the app behind it. Many apps close one after some
 //! idle seconds, perhaps in this very moment, and one that was ended from outside (it was out of
-//! memory, for example) has closed none of them: the router hears of it from the next request. A
-//! request that is sent only once therefore takes one only within [`SURE_FOR`], and the new one
-//! that it opens otherwise takes the place of the oldest.
+//! memory, for example) has closed none of them: the router hears of it from the next request, or
+//! when the connection was quiet for [`QUIET`]. A request that is sent only once therefore takes
+//! one only within [`SURE_FOR`], and the new one that it opens otherwise takes the place of the
+//! oldest.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -168,6 +169,25 @@ pub const APP_RECEIVE_BUFFER: u32 = 64 << 10;
 /// How long an app may leave unread what the router sent it: as long as a stream may be idle. The
 /// router keeps what it still has for the app meanwhile, also when the app has answered.
 const STANDS_STILL: Duration = Duration::from_secs(300);
+
+/// When so long nothing has come on a connection, the app's network is asked whether it still
+/// knows it, and so long later again (TCP keepalive). The network of an app is in its sandbox and
+/// ends with it, without a word to anybody: a request that the app had taken would wait for its
+/// whole minute and a stream for five, although the app has long been started again. Its new start
+/// does not know the connection, and says so when it is asked. The app sees nothing of a question,
+/// and none keeps it awake: what counts for that is an open connection, not a packet on it.
+const QUIET: Duration = Duration::from_secs(5);
+/// So many questions in a row without an answer end a connection, a minute after the last sign of
+/// life. An answer may take as long to begin, so an app that stands still for a while (its disk is
+/// being copied, its server has no memory left) loses no request that it would have answered.
+const UNANSWERED: u32 = 11;
+
+fn ask_when_quiet(app: &TcpStream) {
+    let ask = socket2::TcpKeepalive::new().with_time(QUIET).with_interval(QUIET).with_retries(UNANSWERED);
+    if let Err(error) = socket2::SockRef::from(app).set_tcp_keepalive(&ask) {
+        tracing::warn!(%error, "cannot set the TCP keepalive of an app");
+    }
+}
 
 /// Connects to an app; while memory is tight with [`APP_RECEIVE_BUFFER`], set before `connect`
 /// so that the window scale fits it. In calm the kernel sizes it as it likes.
@@ -448,6 +468,7 @@ impl Pool {
     pub async fn connect(&self, addr: SocketAddr) -> io::Result<Conn> {
         let stream = reach(addr, self.pressure.tight(), self.connect_timeout).await?;
         let _ = stream.set_nodelay(true);
+        ask_when_quiet(&stream);
         let end = Arc::new(AppEnd::default());
         let io = AppStream::new(stream, self.pressure.clone(), end.clone(), self.closer.clone());
         let (sender, conn) = http1::Builder::new()
@@ -588,6 +609,18 @@ mod tests {
         let more = vec![0; 256 << 10];
         while tokio::time::timeout(Duration::from_millis(200), io.write_all(&more)).await.is_ok() {}
         assert_eq!(limit(&io), Some(STANDS_STILL));
+    }
+
+    /// A minute without an answer, and not less: `tests/integration/unplugged.rs` takes apps off the network for it.
+    #[tokio::test]
+    async fn a_connection_is_given_up_after_a_minute_without_a_sign_of_life() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        ask_when_quiet(&stream);
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        let (first, next) = (socket.tcp_keepalive_time().unwrap(), socket.tcp_keepalive_interval().unwrap());
+        assert_eq!(first + next * socket.tcp_keepalive_retries().unwrap(), Duration::from_secs(60));
     }
 
     /// The app's queue of new connections is full: its kernel drops the next one without a word.

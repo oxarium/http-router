@@ -73,6 +73,8 @@ jobs:
         run: sudo sysctl -w net.ipv4.tcp_migrate_req=1
       - name: Integration tests
         run: cargo test --locked --test integration
+      - name: Apps that vanish without a word, by rules in this machine's firewall
+        run: cargo test --locked --test integration -- --ignored --nocapture
 
   # Attacks on the router's memory (fleet-protocol.md "The routers bound themselves"): the release image in a container
   # with its real limit, while a normal client must stay served (testkit attack). main first, for the numbers before.
