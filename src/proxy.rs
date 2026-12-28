@@ -554,10 +554,11 @@ fn choose<'a>(service: &'a Service, attempts: &Attempts, spread: bool, wake_cach
     }
 
     // 3. The retry of a `GET`/`HEAD` when there is no other replica: the
-    //    same one, on a new connection.
+    //    same one, on a new connection. Once that is refused, nobody is
+    //    there to try again.
     if spread
         && attempts.retried
-        && let Some(upstream) = running().find(|u| listed(&attempts.failed, u))
+        && let Some(upstream) = running().find(|u| listed(&attempts.failed, u) && !listed(&attempts.refused, u))
     {
         return Choice::Send(upstream.addr, upstream);
     }
@@ -852,7 +853,9 @@ async fn forward(
             Choice::None => {
                 // Every upstream refused the connection: the service is
                 // restarting. Wait for it (or for new routes), then try again.
-                let deadline = started + config.refused_hold;
+                // An app whose agent was asked for it has the time of a wake.
+                let hold_for = if attempts.asleep.is_empty() { config.refused_hold } else { config.wake_hold };
+                let deadline = started + hold_for;
                 if !attempts.refused.is_empty() && attempts.nothing_sent() && Instant::now() < deadline {
                     if hold.is_none() {
                         match Hold::begin(state, config.max_held) {
@@ -1122,6 +1125,10 @@ mod tests {
 
         let single = service("active", serde_json::json!([up("a", 1, "running")]));
         assert_eq!(sent_to(choose(&single, &attempts, true, CACHE)), "send:a");
+        // It has ended, and takes no new connection yet.
+        attempts.failed.push("a".into());
+        attempts.refused.push("a".into());
+        assert_eq!(sent_to(choose(&single, &attempts, true, CACHE)), "none");
     }
 
     #[test]
