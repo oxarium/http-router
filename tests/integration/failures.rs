@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use http::Method;
 use http_body_util::BodyExt;
 use oxarium_http_router_testkit::client::{self, H1, Resp};
+use oxarium_http_router_testkit::fakeagent::{FakeAgent, WakeFn, WakeReply};
 use oxarium_http_router_testkit::routes::{ServiceSpec, UpstreamSpec};
 use oxarium_http_router_testkit::upstream::{self, ChannelBody, Reserved, Resetting, Upstream, echo, handler, ws_echo};
 
-use crate::harness::{Stack, app_host, eventually};
+use crate::harness::{Stack, app_host, eventually, logs};
 use crate::streaming::{ws_handshake, ws_roundtrip};
 
 async fn post(conn: &mut H1, host: &str, path: &str) -> Resp {
@@ -165,6 +166,54 @@ async fn requests_wait_while_every_upstream_refuses() {
     assert_eq!(r.header("x-oxarium-error"), Some("upstream_failed"));
     let elapsed = started.elapsed();
     assert!(elapsed >= Duration::from_millis(3000) && elapsed < Duration::from_secs(10), "{elapsed:?}");
+}
+
+/// An app that ends with the request it has just got, and is not back yet: the one retry of a GET is refused. Then it
+/// waits as every request does that finds nobody, and does not ask without a pause until the app is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_that_is_refused_waits_like_any_other_request() {
+    let holds = [("OXARIUM_HTTP_ROUTER_REFUSED_HOLD_MS", "1500"), ("OXARIUM_HTTP_ROUTER_WAKE_HOLD_MS", "1500")];
+    let stack = Stack::start(&holds).await;
+    let ends_with_its_first_request = async || {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut [0u8; 1024]).await;
+        });
+        addr
+    };
+    // Its agent cannot wake it either: it has not taken it back yet.
+    let too_slow: WakeFn = Arc::new(|_| Box::pin(async { WakeReply::Error(503, "wake_timeout") }));
+    let agent = FakeAgent::start(&stack.fleet, "node-7", too_slow).await;
+    let (alone, asked) = (ends_with_its_first_request().await, ends_with_its_first_request().await);
+    let never = Reserved::new();
+    let wakes = |name: &str, addr| UpstreamSpec::running(name, addr).wake(&agent.node_id, agent.wake_url(name));
+    let mut seen = Vec::new();
+    for (label, upstream) in [
+        ("ends-alone", UpstreamSpec::running("ends-alone-1", alone)),
+        ("ends-asked", wakes("ends-asked-1", asked)),
+        ("never-there", wakes("never-there-1", never.addr)),
+    ] {
+        let host = app_host(label);
+        stack
+            .update(|r| {
+                r.service(ServiceSpec::new(label, "env-a", label).upstream(upstream));
+                r.host(&host, label, Some("wild"));
+            })
+            .await;
+        let mut conn = stack.h1(&host).await;
+        let started = Instant::now();
+        let answer = tokio::time::timeout(Duration::from_secs(8), conn.get(&host, "/")).await;
+        let tried = format!("service={label} ");
+        let tried = logs().lines().filter(|l| l.contains("upstream connect failed") && l.contains(&tried)).count();
+        let status = answer.map(|r| r.unwrap().status).ok();
+        let good = matches!(status, Some(502 | 503)) && started.elapsed() >= Duration::from_millis(1_500) && tried < 20;
+        seen.push((good, format!("{label}: {status:?} after {:?}, {tried} connections refused", started.elapsed())));
+    }
+    assert!(seen.iter().all(|(good, _)| *good), "{seen:#?}");
+    seen.iter().for_each(|(_, what)| eprintln!("{what}"));
 }
 
 /// `REFUSED_HOLD_MS=0`: a refusing service answers `502` at once.
